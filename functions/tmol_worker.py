@@ -46,6 +46,10 @@ def select_tmol_device(device_spec=None):
     On Apple Silicon, ``tmol`` requires poses on ``cpu`` and automatically offloads
     supported terms and simulated annealing to Metal/MPS.
     """
+    if device_spec is None:
+        env_device = os.environ.get("BINDCRAFT_TMOL_DEVICE", "").strip()
+        if env_device:
+            device_spec = env_device
     if device_spec is None or str(device_spec).lower() == "auto":
         if torch.cuda.is_available() and tmol.has_cuda():
             return torch.device("cuda")

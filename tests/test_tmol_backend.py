@@ -227,6 +227,108 @@ class TmolBackendCliAndRoutingTests(unittest.TestCase):
                 self.assertEqual(aa, {"A": 1})
                 self.assertEqual(res_ids, "B4")
 
+    def test_strict_env_hooks_disable_fallbacks_enforce_device_and_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src_pdb = _extract_sample_pdb(tmp_path)
+            out_pdb = tmp_path / "strict_out.pdb"
+            out_pdb2 = tmp_path / "strict_out2.pdb"
+
+            # BINDCRAFT_TMOL_NO_FALLBACK=1 causes relax, relax_batch, and score to fail fast
+            with patch.dict(
+                os.environ,
+                {
+                    "BINDCRAFT_TMOL_NO_FALLBACK": "1",
+                    "BINDCRAFT_TMOL_DEVICE": "cuda",
+                    "BINDCRAFT_TMOL_TIMEOUT_SECONDS": "45",
+                },
+                clear=False,
+            ):
+                captured = {}
+
+                def _fake_invoke(command, payload, timeout=None, persistent=None):
+                    captured[command] = (dict(payload), timeout)
+                    raise RuntimeError("simulated worker error")
+
+                with patch.object(tmol_utils, "_invoke_tmol_worker", side_effect=_fake_invoke), \
+                     patch.object(tmol_utils.alt, "openmm_relax_subprocess") as mock_openmm:
+                    with self.assertRaisesRegex(RuntimeError, "simulated worker error"):
+                        tmol_utils.tmol_relax_subprocess(str(src_pdb), str(out_pdb))
+                    mock_openmm.assert_not_called()
+                    self.assertEqual(captured["relax"][0]["device"], "cuda")
+                    self.assertEqual(captured["relax"][1], 45.0)
+
+                    with self.assertRaisesRegex(RuntimeError, "simulated worker error"):
+                        tmol_utils.tmol_relax_batch_subprocess(
+                            [(str(src_pdb), str(out_pdb)), (str(src_pdb), str(out_pdb2))]
+                        )
+                    self.assertEqual(captured["relax_batch"][0]["device"], "cuda")
+                    self.assertEqual(captured["relax_batch"][1], 45.0)
+
+                sentinel_scores = {"interface_dSASA": 100.0, "interface_nres": 10}
+                with patch.object(
+                    tmol_utils.alt,
+                    "pr_alternative_score_interface",
+                    return_value=(dict(sentinel_scores), {"A": 1}, "B4"),
+                ), patch.object(tmol_utils, "_invoke_tmol_worker", side_effect=_fake_invoke):
+                    with self.assertRaisesRegex(RuntimeError, "simulated worker error"):
+                        tmol_utils.tmol_score_interface_subprocess(str(src_pdb), binder_chain="B")
+                    self.assertEqual(captured["score"][0]["device"], "cuda")
+                    self.assertEqual(captured["score"][1], 45.0)
+
+                # Device mismatch reported by worker must raise even if worker returned ok
+                with patch.object(
+                    tmol_utils.alt,
+                    "pr_alternative_score_interface",
+                    return_value=(dict(sentinel_scores), {"A": 1}, "B4"),
+                ), patch.object(
+                    tmol_utils,
+                    "_invoke_tmol_worker",
+                    return_value={
+                        "device": "cpu",
+                        "binder_score": -100.0,
+                        "interface_dG": -20.0,
+                        "interface_interface_hbonds": 4,
+                    },
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "expected 'cuda'"):
+                        tmol_utils.tmol_score_interface_subprocess(str(src_pdb), binder_chain="B")
+
+            # Invalid timeout values fail fast instead of becoming unbounded
+            for bad_timeout in ("0", "-5", "nan", "inf", "abc"):
+                with self.subTest(bad_timeout=bad_timeout), \
+                     patch.dict(os.environ, {"BINDCRAFT_TMOL_TIMEOUT_SECONDS": bad_timeout}, clear=False):
+                    with self.assertRaises(ValueError):
+                        tmol_utils._resolve_tmol_timeout(None)
+
+            # Invalid device value fails fast
+            with patch.dict(os.environ, {"BINDCRAFT_TMOL_DEVICE": "tpu"}, clear=False):
+                with self.assertRaises(ValueError):
+                    tmol_utils._resolve_tmol_device(None)
+
+    def test_strict_backend_blocks_pyrosetta_downgrade_and_import_is_lazy(self):
+        with patch.object(pyrosetta_utils, "PYROSETTA_AVAILABLE", False), \
+             patch.dict(os.environ, {"BINDCRAFT_STRICT_BACKEND": "1"}, clear=False):
+            with self.assertRaisesRegex(RuntimeError, "BINDCRAFT_STRICT_BACKEND=1"):
+                pyrosetta_utils.resolve_scoring_backend(use_pyrosetta=True, backend="pyrosetta")
+            with self.assertRaisesRegex(RuntimeError, "BINDCRAFT_STRICT_BACKEND=1"):
+                pyrosetta_utils.resolve_scoring_backend(use_pyrosetta=True, backend=None)
+            self.assertEqual(pyrosetta_utils.resolve_scoring_backend(use_pyrosetta=False, backend="tmol"), "tmol")
+            self.assertEqual(pyrosetta_utils.resolve_scoring_backend(use_pyrosetta=False, backend="openmm"), "openmm")
+
+        # Importing functions.pyrosetta_utils must not eagerly import pyrosetta into sys.modules
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, functions.pyrosetta_utils as pu; assert 'pyrosetta' not in sys.modules",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
     def test_linux_activate_preserves_host_driver_dir_and_strips_cuda_toolkit(self):
         activate = ROOT / "installation/linux-activate.sh"
         deactivate = ROOT / "installation/linux-deactivate.sh"
