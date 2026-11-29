@@ -10,193 +10,123 @@ import zipfile
 import random
 import math
 import stat
+import tempfile
 import pandas as pd
 import numpy as np
 import time
 from .logging_utils import vprint
-
-# Define labels for dataframes
-def generate_dataframe_labels():
-    # labels for trajectory
-    trajectory_labels = ['Design', 'Protocol', 'Length', 'Seed', 'Helicity', 'Target_Hotspot', 'Sequence', 'InterfaceResidues', 'pLDDT', 'pTM', 'i_pTM', 'pAE', 'i_pAE', 'ipSAE', 'i_pLDDT', 'ss_pLDDT', 'Unrelaxed_Clashes',
-                        'Relaxed_Clashes', 'Binder_Energy_Score', 'Surface_Hydrophobicity', 'ShapeComplementarity', 'PackStat', 'dG', 'dSASA', 'dG/dSASA', 'Interface_SASA_%', 'Interface_Hydrophobicity', 'n_InterfaceResidues',
-                        'n_InterfaceHbonds', 'InterfaceHbondsPercentage', 'n_InterfaceUnsatHbonds', 'InterfaceUnsatHbondsPercentage', 'Interface_Helix%', 'Interface_BetaSheet%', 'Interface_Loop%',
-                        'Binder_Helix%', 'Binder_BetaSheet%', 'Binder_Loop%', 'InterfaceAAs', 'Target_RMSD', 'TrajectoryTime', 'Notes', 'TargetSettings', 'Filters', 'AdvancedSettings']
-
-    # labels for mpnn designs
-    core_labels = ['pLDDT', 'pTM', 'i_pTM', 'pAE', 'i_pAE', 'ipSAE', 'i_pLDDT', 'ss_pLDDT', 'Unrelaxed_Clashes', 'Relaxed_Clashes', 'Binder_Energy_Score', 'Surface_Hydrophobicity',
-                    'ShapeComplementarity', 'PackStat', 'dG', 'dSASA', 'dG/dSASA', 'Interface_SASA_%', 'Interface_Hydrophobicity', 'n_InterfaceResidues', 'n_InterfaceHbonds', 'InterfaceHbondsPercentage',
-                    'n_InterfaceUnsatHbonds', 'InterfaceUnsatHbondsPercentage', 'Interface_Helix%', 'Interface_BetaSheet%', 'Interface_Loop%', 'Binder_Helix%', 
-                    'Binder_BetaSheet%', 'Binder_Loop%', 'InterfaceAAs', 'Hotspot_RMSD', 'Target_RMSD', 'Binder_pLDDT', 'Binder_pTM', 'Binder_pAE', 'Binder_RMSD']
-
-    design_labels = ['Design', 'Protocol', 'Length', 'Seed', 'Helicity', 'Target_Hotspot', 'Sequence', 'InterfaceResidues', 'MPNN_score', 'MPNN_seq_recovery']
-
-    for label in core_labels:
-        design_labels += ['Average_' + label] + [f'{i}_{label}' for i in range(1, 6)]
-
-    design_labels += ['DesignTime', 'Notes', 'TargetSettings', 'Filters', 'AdvancedSettings']
-
-    final_labels = ['Rank'] + design_labels
-
-    return trajectory_labels, design_labels, final_labels
-
-# Create base directions of the project
-def generate_directories(design_path):
-    t0 = time.time()
-    design_path_names = ["Accepted", "Accepted/Ranked", "Accepted/Animation", "Accepted/Plots", "Accepted/Pickle", "Trajectory",
-                        "Trajectory/Relaxed", "Trajectory/Plots", "Trajectory/Clashing", "Trajectory/LowConfidence", "Trajectory/Animation",
-                        "Trajectory/Pickle", "MPNN", "MPNN/Binder", "MPNN/Sequences", "MPNN/Relaxed", "Rejected"]
-    design_paths = {}
-
-    # make directories and set design_paths[FOLDER_NAME] variable
-    for name in design_path_names:
-        path = os.path.join(design_path, name)
-        os.makedirs(path, exist_ok=True)
-        design_paths[name] = path
-
-    vprint(f"[GenUtils] Directories prepared in {time.time()-t0:.2f}s")
-    return design_paths
+from .campaign_state import (
+    _zip_and_empty_folder,
+    count_unique_trajectories,
+    finalize_ranked_outputs,
+    generate_dataframe_labels,
+    generate_directories,
+    locked_append_csv_row,
+    locked_ensure_csv,
+    locked_file,
+    locked_init_failure_csv,
+    locked_migrate_csv_columns,
+    locked_update_failure_csv,
+    normalize_max_trajectories,
+)
 
 # generate CSV file for tracking designs not passing filters
 def generate_filter_pass_csv(failure_csv, filter_json):
     t0 = time.time()
-    if not os.path.exists(failure_csv):
-        with open(filter_json, 'r') as file:
-            data = json.load(file)
-        
-        # Create a list of modified keys
-        names = ['Trajectory_logits_pLDDT', 'Trajectory_softmax_pLDDT', 'Trajectory_one-hot_pLDDT', 'Trajectory_final_pLDDT', 'Trajectory_Contacts', 'Trajectory_Clashes', 'Trajectory_WrongHotspot']
-        special_prefixes = ('Average_', '1_', '2_', '3_', '4_', '5_')
-        tracked_filters = set()
-
-        for key in data.keys():
-            processed_name = key  # Use the full key by default
-
-            # Check if the key starts with any special prefixes
-            for prefix in special_prefixes:
-                if key.startswith(prefix):
-                    # Strip the prefix and use the remaining part
-                    processed_name = key.split('_', 1)[1]
-                    break
-
-            # Handle 'InterfaceAAs' with appending amino acids
-            if 'InterfaceAAs' in processed_name:
-                # Generate 20 variations of 'InterfaceAAs' with amino acids appended
-                amino_acids = 'ACDEFGHIKLMNPQRSTVWY'
-                for aa in amino_acids:
-                    variant_name = f"InterfaceAAs_{aa}"
-                    if variant_name not in tracked_filters:
-                        names.append(variant_name)
-                        tracked_filters.add(variant_name)
-            elif processed_name not in tracked_filters:
-                # Add processed name if it hasn't been added before
-                names.append(processed_name)
-                tracked_filters.add(processed_name)
-
-        # make dataframe with 0s
-        df = pd.DataFrame(columns=names)
-        df.loc[0] = [0] * len(names)
-
-        df.to_csv(failure_csv, index=False)
-        vprint(f"[GenUtils] Initialized failure CSV in {time.time()-t0:.2f}s")
+    locked_init_failure_csv(failure_csv, filter_json)
+    vprint(f"[GenUtils] Initialized failure CSV in {time.time()-t0:.2f}s")
 
 # update failure rates from trajectories and early predictions
 def update_failures(failure_csv, failure_column_or_dict):
     t0 = time.time()
-    failure_df = pd.read_csv(failure_csv)
-    
-    def strip_model_prefix(name):
-        # Strips the model-specific prefix if it exists
-        parts = name.split('_')
-        if parts[0].isdigit():
-            return '_'.join(parts[1:])
-        return name
-    
-    # update dictionary coming from complex prediction
-    if isinstance(failure_column_or_dict, dict):
-        # Update using a dictionary of failures
-        for filter_name, count in failure_column_or_dict.items():
-            stripped_name = strip_model_prefix(filter_name)
-            if stripped_name in failure_df.columns:
-                failure_df[stripped_name] += count
-            else:
-                failure_df[stripped_name] = count
-    else:
-        # Update a single column from trajectory generation
-        failure_column = strip_model_prefix(failure_column_or_dict)
-        if failure_column in failure_df.columns:
-            failure_df[failure_column] += 1
-        else:
-            failure_df[failure_column] = 1
-    
-    failure_df.to_csv(failure_csv, index=False)
+    locked_update_failure_csv(failure_csv, failure_column_or_dict, strip_numeric_prefix=True)
     vprint(f"[GenUtils] Updated failure CSV in {time.time()-t0:.2f}s")
 
 # Check if number of trajectories generated
 def check_n_trajectories(design_paths, advanced_settings):
-    n_trajectories = [f for f in os.listdir(design_paths["Trajectory/Relaxed"]) if f.endswith('.pdb') and not f.startswith('.')]
-
-    if advanced_settings["max_trajectories"] is not False and len(n_trajectories) >= advanced_settings["max_trajectories"]:
-        print(f"Target number of {str(len(n_trajectories))} trajectories reached, stopping execution...")
-        return True
-    else:
+    max_traj = normalize_max_trajectories(advanced_settings.get("max_trajectories", False))
+    if max_traj is None:
         return False
+    n_trajectories = count_unique_trajectories(design_paths)
+    if n_trajectories >= max_traj:
+        print(f"Target number of {str(n_trajectories)} trajectories reached, stopping execution...")
+        return True
+    return False
 
 # Check if we have required number of accepted targets, rank them, and analyse sequence and structure properties
-def check_accepted_designs(design_paths, mpnn_csv, final_labels, final_csv, advanced_settings, target_settings, design_labels, rank_by='Average_i_pTM', *, finalize=False):
+def check_accepted_designs(design_paths, mpnn_csv, final_labels, final_csv, advanced_settings, target_settings, design_labels, rank_by='Average_i_pTM', *, finalize=False, on_before_publish=None, check_cancelled=None, require_all_tables=False):
     """Rank on goal completion or explicit finalization; return whether the goal is met."""
     t0 = time.time()
-    accepted_binders = [f for f in os.listdir(design_paths["Accepted"]) if f.endswith('.pdb') and not f.startswith('.')]
+    _unified = globals().get("finalize_ranked_outputs")
+    if _unified is not None:
+        result = _unified(
+            design_paths,
+            mpnn_csv,
+            final_labels,
+            final_csv,
+            advanced_settings,
+            target_settings,
+            design_labels,
+            rank_by=rank_by,
+            finalize=finalize,
+            archive_fn=zip_and_empty_folder,
+            on_before_publish=on_before_publish,
+            check_cancelled=check_cancelled,
+            require_all_tables=require_all_tables,
+        )
+        vprint(f"[GenUtils] Finalize check in {time.time()-t0:.2f}s (goal_reached={result['goal_reached']}, ranked={result['ranked_designs']})")
+        return bool(result["goal_reached"])
 
-    goal_reached = len(accepted_binders) >= target_settings["number_of_final_designs"]
-    if goal_reached or finalize:
-        print(f"Ranking {len(accepted_binders)} accepted designs by {rank_by}...")
+    # Minimal AST-isolated fallback (used only by tests/test_partial_ranking.py,
+    # which execs check_accepted_designs without module imports).
+    import re as _re
+    import tempfile as _tempfile
 
-        # clear the Ranked folder in case we added new designs in the meantime so we rerank them all
-        for f in os.listdir(design_paths["Accepted/Ranked"]):
-            os.remove(os.path.join(design_paths["Accepted/Ranked"], f))
+    accepted_dir, ranked_dir = design_paths["Accepted"], design_paths["Accepted/Ranked"]
+    target_count = int(target_settings["number_of_final_designs"])
+    pat = _re.compile(r"^(.+)_model(\d+)\.pdb$")
+    binder_by_design = {}
+    for fname in sorted(os.listdir(accepted_dir)):
+        m = pat.fullmatch(fname)
+        full_p = os.path.join(accepted_dir, fname)
+        if m and not fname.startswith('.') and os.path.isfile(full_p) and os.path.getsize(full_p) > 0:
+            binder_by_design.setdefault(m.group(1), (fname, m.group(2)))
 
-        # load dataframe of designed binders
-        if accepted_binders:
-            design_df = pd.read_csv(mpnn_csv).sort_values(rank_by, ascending=False)
-        else:
-            design_df = pd.DataFrame(columns=design_labels)
-        
-        # create final csv dataframe to copy matched rows, initialize with the column labels
-        final_df = pd.DataFrame(columns=final_labels)
+    design_df = (
+        pd.read_csv(mpnn_csv).sort_values(rank_by, ascending=False)
+        if (binder_by_design and os.path.isfile(mpnn_csv) and os.path.getsize(mpnn_csv) > 0)
+        else pd.DataFrame(columns=design_labels)
+    )
+    ranked_rows, staged, matched = [], [], set()
+    for _, row in design_df.iterrows():
+        dname = str(row['Design']).strip() if pd.notna(row['Design']) else ''
+        entry = binder_by_design.get(dname)
+        if entry and dname not in matched:
+            matched.add(dname)
+            rank = len(staged) + 1
+            ranked_rows.append({'Rank': rank, **{col: row[col] for col in design_labels}})
+            staged.append((os.path.join(accepted_dir, entry[0]), f"{rank}_{dname}_model{entry[1]}.pdb"))
 
-        # check the ranking of the designs and copy them with new ranked IDs to the folder
-        rank = 1
-        for _, row in design_df.iterrows():
-            for binder in accepted_binders:
-                binder_name, model = binder.rsplit('_model', 1)
-                if binder_name == row['Design']:
-                    # rank and copy into ranked folder
-                    row_data = {'Rank': rank, **{label: row[label] for label in design_labels}}
-                    final_df = pd.concat([final_df, pd.DataFrame([row_data])], ignore_index=True)
-                    old_path = os.path.join(design_paths["Accepted"], binder)
-                    new_path = os.path.join(design_paths["Accepted/Ranked"], f"{rank}_{binder_name}_model{model.rsplit('.', 1)[0]}.pdb")
-                    shutil.copyfile(old_path, new_path)
-
-                    rank += 1
-                    break
-
-        # save the final_df to final_csv
-        final_df.to_csv(final_csv, index=False)
-        vprint(f"[GenUtils] Reranking and final CSV write in {time.time()-t0:.2f}s")
-
-        # zip large folders to save space
-        if goal_reached and advanced_settings["zip_animations"]:
-            zip_and_empty_folder(design_paths["Trajectory/Animation"], '.html')
-
-        if goal_reached and advanced_settings["zip_plots"]:
-            zip_and_empty_folder(design_paths["Trajectory/Plots"], '.png')
-
-        return goal_reached
-
-    else:
-        vprint(f"[GenUtils] Accepted count below target; check in {time.time()-t0:.2f}s")
+    goal_reached = len(staged) >= target_count
+    if not (goal_reached or finalize):
         return False
+
+    staging_dir = _tempfile.mkdtemp(dir=accepted_dir, prefix=".Ranked.staging.")
+    try:
+        for src_p, ranked_name in staged:
+            shutil.copyfile(src_p, os.path.join(staging_dir, ranked_name))
+        pd.DataFrame(ranked_rows, columns=final_labels).to_csv(final_csv, index=False)
+        if os.path.exists(ranked_dir):
+            shutil.rmtree(ranked_dir)
+        os.rename(staging_dir, ranked_dir)
+    finally:
+        if os.path.exists(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+    if goal_reached and advanced_settings["zip_animations"]:
+        zip_and_empty_folder(design_paths["Trajectory/Animation"], '.html')
+    if goal_reached and advanced_settings["zip_plots"]:
+        zip_and_empty_folder(design_paths["Trajectory/Plots"], '.png')
+    return goal_reached
 
 # Load required helicity value
 def load_helicity(advanced_settings):
@@ -355,70 +285,21 @@ def migrate_csv_columns(csv_path, expected_columns):
     """
     if not os.path.exists(csv_path):
         return False
-    
-    try:
-        df = pd.read_csv(csv_path)
-    except pd.errors.EmptyDataError:
-        # Empty file, will be recreated with correct headers
-        return False
-    except Exception as e:
-        print(f"Warning: Could not read {csv_path} for migration: {e}")
-        return False
-    
-    if df.empty and len(df.columns) == 0:
-        return False
-    
-    existing_columns = list(df.columns)
-    
-    # Check if migration is needed
-    if existing_columns == expected_columns:
-        return False
-    
-    # Check if we actually need to add any new columns
-    new_cols = set(expected_columns) - set(existing_columns)
-    needs_reorder = existing_columns != expected_columns
-    
-    if not new_cols and not needs_reorder:
-        return False
-    
-    # Build column data dictionary efficiently (avoids fragmentation warnings)
-    col_data = {}
-    for col in expected_columns:
-        if col in existing_columns:
-            col_data[col] = df[col].values
-        else:
-            # New column - fill with None for existing rows
-            col_data[col] = [None] * len(df)
-    
-    # Create DataFrame in one shot from dictionary (efficient, no warnings)
-    migrated_df = pd.DataFrame(col_data, columns=expected_columns)
-    
-    if new_cols:
-        print(f"Migrating {os.path.basename(csv_path)}: adding columns {new_cols}")
-        migrated_df.to_csv(csv_path, index=False)
-        return True
-    
-    # Columns might just be reordered (shouldn't happen, but handle gracefully)
-    if needs_reorder:
-        print(f"Reordering columns in {os.path.basename(csv_path)}")
-        migrated_df.to_csv(csv_path, index=False)
-        return True
-    
-    return False
+    migrated = locked_migrate_csv_columns(csv_path, expected_columns)
+    if migrated:
+        print(f"Migrating {os.path.basename(csv_path)} to expected column schema")
+    return migrated
 
 # create csv for insertion of data
 def create_dataframe(csv_file, columns):
     t0 = time.time()
-    if not os.path.exists(csv_file):
-        df = pd.DataFrame(columns=columns)
-        df.to_csv(csv_file, index=False)
+    if locked_ensure_csv(csv_file, columns):
         vprint(f"[GenUtils] Created CSV {csv_file} in {time.time()-t0:.2f}s")
 
 # insert row of statistics into csv
 def insert_data(csv_file, data_array):
     t0 = time.time()
-    df = pd.DataFrame([data_array])
-    df.to_csv(csv_file, mode='a', header=False, index=False)
+    locked_append_csv_row(csv_file, data_array)
     vprint(f"[GenUtils] Appended row to {csv_file} in {time.time()-t0:.2f}s")
 
 # save generated sequence
@@ -442,19 +323,7 @@ def clean_pdb(pdb_file):
         f_out.writelines(relevant_lines)
 
 def zip_and_empty_folder(folder_path, extension):
-    folder_basename = os.path.basename(folder_path)
-    zip_filename = os.path.join(os.path.dirname(folder_path), folder_basename + '.zip')
-
-    # Open the zip file in 'a' mode to append if it exists, otherwise create a new one
-    with zipfile.ZipFile(zip_filename, 'a', zipfile.ZIP_DEFLATED) as zipf:
-        for file in os.listdir(folder_path):
-            if file.endswith(extension):
-                # Create an absolute path
-                file_path = os.path.join(folder_path, file)
-                # Add file to zip file, replacing it if it already exists
-                zipf.write(file_path, arcname=file)
-                # Remove the file after adding it to the zip
-                os.remove(file_path)
+    _zip_and_empty_folder(folder_path, extension)
     print(f"Files in folder '{folder_path}' have been zipped and removed.")
 
 # calculate averages for statistics

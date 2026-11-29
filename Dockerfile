@@ -3,7 +3,7 @@ FROM nvidia/cuda:12.9.1-base-ubuntu22.04
 
 LABEL org.opencontainers.image.source="https://github.com/cytokineking/FreeBindCraft"
 LABEL org.opencontainers.image.description="FreeBindCraft GPU (no PyRosetta)"
-LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.licenses="Elastic-2.0"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Etc/UTC

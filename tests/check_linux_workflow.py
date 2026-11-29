@@ -181,7 +181,7 @@ def replay_main(folder, forwarded):
     metrics = {name: float(row['Average_' + field]) for name, field in
                [('plddt','pLDDT'), ('ptm','pTM'), ('i_ptm','i_pTM'), ('pae','pAE'), ('i_pae','i_pAE')]}
     def replay(design_name, starting_pdb, chain, hotspots, length, seed, helicity,
-               models, advanced, paths, failure_csv):
+               models, advanced, paths, failure_csv, runtime=None):
         assert length == 65
         shutil.copy2(folder / 'trajectory-reference.pdb', Path(paths['Trajectory']) / (design_name + '.pdb'))
         print('WORKFLOW CHECK: replaying the published PDL1 trajectory boundary.', flush=True)
