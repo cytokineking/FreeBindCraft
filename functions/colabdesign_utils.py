@@ -358,12 +358,23 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
             soft_iterations = advanced_settings["soft_iterations"]
             temporary_iterations = advanced_settings["temporary_iterations"]
             if advanced_settings["optimise_beta"]:
-                # temporarily dump model to assess secondary structure
-                af_model.save_pdb(model_pdb_path)
-                t_dssp = time.time()
-                _, beta, *_ = calc_ss_percentage(model_pdb_path, advanced_settings, 'B')
-                os.remove(model_pdb_path)
-                vprint(f"[AF2] Beta assessment via DSSP in {time.time()-t_dssp:.2f}s")
+                # temporarily dump model to a hidden scratch PDB to assess secondary structure
+                # so an abrupt kill cannot leave a fake canonical trajectory PDB on disk
+                beta_tmp_pdb = os.path.join(
+                    os.path.dirname(model_pdb_path),
+                    f".{os.path.basename(model_pdb_path)}.beta_check.pdb",
+                )
+                try:
+                    af_model.save_pdb(beta_tmp_pdb)
+                    t_dssp = time.time()
+                    _, beta, *_ = calc_ss_percentage(beta_tmp_pdb, advanced_settings, 'B')
+                    vprint(f"[AF2] Beta assessment via DSSP in {time.time()-t_dssp:.2f}s")
+                finally:
+                    if os.path.exists(beta_tmp_pdb):
+                        try:
+                            os.remove(beta_tmp_pdb)
+                        except OSError:
+                            pass
 
                 # if beta sheeted trajectory is detected then choose to optimise
                 if float(beta) > 15:
@@ -434,14 +445,27 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
             print("Initial trajectory pLDDT too low to continue: "+str(initial_plddt))
 
     else:
-        print("ERROR: No valid design model selected")
-        exit()
-        return
+        raise ValueError(
+            f"No valid design_algorithm selected: {advanced_settings.get('design_algorithm')!r}"
+        )
 
-    ### save trajectory PDB
+    ### save trajectory PDB atomically via hidden sibling temp file so an abrupt kill
+    ### mid-write never leaves a partial canonical trajectory PDB on disk
     final_plddt = get_best_plddt(af_model, length)
     t_save = time.time()
-    af_model.save_pdb(model_pdb_path)
+    tmp_traj_pdb = os.path.join(
+        os.path.dirname(model_pdb_path),
+        f".{os.path.basename(model_pdb_path)}.{os.getpid()}.tmp.pdb",
+    )
+    try:
+        af_model.save_pdb(tmp_traj_pdb)
+        os.replace(tmp_traj_pdb, model_pdb_path)
+    finally:
+        if os.path.exists(tmp_traj_pdb):
+            try:
+                os.remove(tmp_traj_pdb)
+            except OSError:
+                pass
     vprint(f"[AF2] Saved trajectory PDB in {time.time()-t_save:.2f}s")
     af_model.aux["log"]["terminate"] = ""
 

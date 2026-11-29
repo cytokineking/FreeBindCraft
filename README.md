@@ -4,7 +4,7 @@
   <img src="./free-bindcraft.png" alt="FreeBindCraft" width="720" />
 </p>
 
-This repository contains a modified version of Martin Pacesa's BindCraft (v1.52). It adds two **PyRosetta-free** scoring/relaxation engines (`--backend tmol` using PyTorch/[tmol](https://github.com/RosettaCommons/tmol) and `--backend openmm` / `--no-pyrosetta` using OpenMM + FASPR + `sc-rs`), `ipSAE` scoring, exact-length trajectory/validation caching, and native Apple Silicon (MetalJAX/OpenCL/MPS) support.
+This repository contains a modified version of Martin Pacesa's BindCraft (v1.52). It adds two **PyRosetta-free** scoring/relaxation engines (`--backend tmol` using PyTorch/[tmol](https://github.com/RosettaCommons/tmol) and `--backend openmm` / `--no-pyrosetta` using OpenMM + FASPR + `sc-rs`), `ipSAE` scoring, exact-length trajectory/validation caching, coordinated multi-GPU execution with single-owner ranking and exhaustion tracking, and native Apple Silicon (MetalJAX/OpenCL/MPS) support.
 
 For comprehensive details on the original BindCraft pipeline, features, advanced settings, and filter explanations, please refer to the **original BindCraft repository: [https://github.com/martinpacesa/BindCraft](https://github.com/martinpacesa/BindCraft)** and the [original preprint](https://www.biorxiv.org/content/10.1101/2024.09.30.615802). This fork is hosted at: [https://github.com/cytokineking/FreeBindCraft](https://github.com/cytokineking/FreeBindCraft).
 
@@ -197,10 +197,17 @@ You can further control runtime behavior with these flags:
 - `--no-plots`: Disable saving design trajectory plots (overrides advanced settings).
 - `--no-animations`: Disable saving trajectory animations (overrides advanced settings).
 - `--rank-by {i_pTM,ipSAE}`: Metric to rank final designs by (default: `i_pTM`). Use `ipSAE` to rank by interface predicted Structural Alignment Error instead.
-- `--max-attempts N`: Run at most N new trajectory attempts across all lengths, including rejected trajectories. The last attempt finishes its downstream processing, then accepted designs are ranked using `--rank-by`, even if the requested design count was not reached. This works with caching on or off, defaults to no attempt cap, and resets for each invocation when resuming.
+- `--max-attempts N`: Run at most N new trajectory attempts across all lengths (and across all workers in multi-GPU mode), including rejected trajectories. Finished attempts complete downstream processing, then accepted designs are ranked using `--rank-by`, even if the requested design count was not reached. This works with caching on or off, defaults to no attempt cap, and resets for each invocation when resuming.
 - `--attempts-per-length N`: With the trajectory cache enabled, try up to N trajectories at each selected length per visit (default: 5), including the first attempt.
 - `--accepted-per-length N`: With the trajectory cache enabled, move to the next length after a visit reaches N final-filter-accepted designs (default: 1), or its attempt limit.
-- `--seed N`: Seed NumPy's trajectory and model sampling for reproducible checks within a pinned runtime. OpenMM MD and different GPU backends need not be bitwise reproducible.
+- `--seed N`: Seed NumPy's trajectory and model sampling for reproducible checks within a pinned runtime (offset deterministically per worker in multi-GPU mode). OpenMM MD and different GPU backends need not be bitwise reproducible.
+- `--auto-multi-gpu` / `--no-auto-multi-gpu`: Automatically fan out workers across visible CUDA GPUs (default: on; `--no-auto-multi-gpu` keeps a single process).
+- `--gpu-ids IDS`: Comma-separated visible GPU indices or UUIDs, or `all` (env: `BINDCRAFT_GPU_IDS`).
+- `--design-workers N`: Cap total concurrent design workers across the allocation (env: `BINDCRAFT_DESIGN_WORKERS`).
+- `--workers-per-gpu N|auto`: Concurrent design workers per GPU card (`1` by default, or `auto` for memory-bounded packing; env: `BINDCRAFT_WORKERS_PER_GPU`).
+- `--max-workers-per-gpu N`: Maximum concurrent workers per card when packing (default: `8`; env: `BINDCRAFT_MAX_WORKERS_PER_GPU`).
+- `--worker-launch-stagger SECONDS`: Delay between worker launch rungs sharing a card (default: `0`; env: `BINDCRAFT_WORKER_LAUNCH_STAGGER`).
+- `--finalize-only`: Run single-owner atomic ranking (`Accepted/Ranked/` + `final_design_stats.csv`) and update `.campaign_state.json` on an existing output directory without requiring a GPU.
 
 Example:
 ```bash
@@ -227,7 +234,7 @@ With caching enabled:
 
 For example, with the default settings, a visit to length 82 advances to 116 after five unsuccessful attempts, or after a trajectory produces at least one final-filter-accepted design.
 
-Resume preserves bins, visited lengths and partial visits when campaign settings and accepted files are unchanged. If either limit changes, the current visit is evaluated against the new limits: raising a limit can continue a visit, while lowering one can end it immediately. Older checkpoints are migrated to the selected limits. With caching off, lengths are sampled independently as before, and these two options have no effect. Caching can increase peak memory during validation, and allocators may retain freed memory for reuse.
+Resume preserves bins, visited lengths and partial visits when campaign settings and accepted files are unchanged (and is invariant to moving `starting_pdb` or tool/weights directories across host paths as long as filename and bytes match; pre-upgrade single-process checkpoints migrate seamlessly on same-path resume). In multi-GPU mode, the coordinator pins one immutable region count (up to 4 regions) partitioned round-robin across workers (extra workers beyond 4 share regions via `worker_id % bin_count`), and each worker writes its own `.trajectory-schedule.worker{K}.json` checkpoint while ignoring sibling-accepted PDBs rather than resetting history; changing `worker_count` starts fresh per-worker checkpoints while preserving all accepted PDBs on disk. If either limit changes, the current visit is evaluated against the new limits: raising a limit can continue a visit, while lowering one can end it immediately. Older checkpoints are migrated to the selected limits. With caching off, lengths are sampled independently as before, and these two options have no effect. Caching can increase peak memory during validation, and allocators may retain freed memory for reuse.
 
 **Design-only measurements at one repeated length:**
 
@@ -239,6 +246,54 @@ Resume preserves bins, visited lengths and partial visits when campaign settings
 | Apple M5 Max | 91.16 → 93.18 s (0.98×) | 92.60 → 88.13 s (1.05×) | 92.31 → 89.14 s (1.04×) |
 
 Each result averages two opposite-order pairs of five-call blocks on ubiquitin with a 100-residue binder and one repeated seed. These are complete calls to the production three-stage design function with a **shortened 20/10/3-iteration schedule**, not the default four-stage schedule. The first call includes model setup and compilation; the later-call mean covers four calls per block. Timings include trajectory output but exclude relaxation, MPNN and validation. Outputs matched within each backend. CUDA used JAX 0.6.0 with autotuning disabled; Metal used JAX 0.11.2 and MetalJAX 0.11.9+fbc3. Persistent compilation caching was disabled. Results are workload-specific; the small Metal difference is not a general performance guarantee.
+
+## Multi-GPU Execution & Campaign Completion
+
+On multi-GPU Linux CUDA hosts, a single `bindcraft.py` invocation automatically coordinates one design worker per visible GPU without loading JAX or allocating GPU memory in the coordinator process. On single-GPU hosts or Apple Silicon, `bindcraft.py` runs directly in-process with zero coordinator overhead.
+
+### Multi-GPU controls (BindCraft2 setting nomenclature)
+
+The six control names match BindCraft2's multi-GPU settings. Precedence is **CLI flag > `BINDCRAFT_*` environment variable > `advanced_settings` JSON > default** (unlike BindCraft2, which passes these via `--set`, defaults `workers_per_gpu` to `auto`, and does not define `BINDCRAFT_AUTO_MULTI_GPU`, FreeBindCraft exposes direct CLI flags and defaults `workers_per_gpu` to `1`):
+
+| CLI Flag | `advanced_settings` Key | Environment Variable | Default | Purpose |
+|---|---|---|---|---|
+| `--auto-multi-gpu` / `--no-auto-multi-gpu` | `auto_multi_gpu` | `BINDCRAFT_AUTO_MULTI_GPU` | `true` | Fan out automatically across visible GPUs; `false` keeps one process. |
+| `--gpu-ids` | `gpu_ids` | `BINDCRAFT_GPU_IDS` | All visible | Select a subset of visible GPUs by index (`0,1`) or UUID (`all` for all). |
+| `--design-workers` | `design_workers` | `BINDCRAFT_DESIGN_WORKERS` | Unset | Cap total concurrent design workers across the allocation. |
+| `--workers-per-gpu` | `workers_per_gpu` | `BINDCRAFT_WORKERS_PER_GPU` | `1` | Workers per card (`1` by default; pass an integer or `auto` to pack large cards). |
+| `--max-workers-per-gpu` | `max_workers_per_gpu` | `BINDCRAFT_MAX_WORKERS_PER_GPU` | `8` | Upper bound on workers packed onto one GPU. |
+| `--worker-launch-stagger` | `worker_launch_stagger` | `BINDCRAFT_WORKER_LAUNCH_STAGGER` | `0` s | Delay between launch rungs sharing a GPU card. |
+
+Internal variables (`BINDCRAFT_WORKER_ID`, `BINDCRAFT_WORKER_COUNT`, plus FreeBindCraft coordinator variables `BINDCRAFT_WORKER_GPU`, `BINDCRAFT_COORDINATOR_PID`, and `BINDCRAFT_INVOCATION_ID`) are set by the coordinator for managed child workers. Do not leave `BINDCRAFT_WORKER_ID` set when running standalone; workers require a matching live coordinator and active invocation.
+
+**Coordination & safety guarantees:**
+- **Exclusive campaign ownership & shared atomic budget:** Each top-level invocation holds an exclusive POSIX lock on `<design_path>/.campaign_owner.lock` for its lifetime so concurrent runs cannot clobber live claims. Trajectory claims, `max_trajectories` (counted across all four trajectory folders excluding debug/temp PDBs), `--max-attempts`, and campaign-wide latched rejection-rate checks are coordinated via a file-locked `<design_path>/.campaign_state.json`. Already-complete or already-exhausted resumes finalize immediately on CPU without initializing GPUs or spawning workers.
+- **Collision-free outputs & locked CSV writing:** Trajectory names are reserved atomically across live workers. MPNN sequences are reserved per candidate just before evaluation (`.mpnn_sequences.json`) so early breaks or crashes never burn unevaluated tails. `failure_csv.csv` and `final_design_stats.csv` use POSIX `flock` + atomic temp-file replacement; append-only logs (`trajectory_stats.csv`, `mpnn_design_stats.csv`, and column-reconciled `rejected_mpnn_full_stats.csv`) use POSIX `flock` + `fsync`'d appends with torn-tail recovery, and accepted PDBs are copied atomically.
+- **Per-worker logs & length-bin fan-out:** Worker logs are written to `<design_path>/workers/<pid>_worker_<id>_gpu_<card>.log` and relayed with `[worker N | gpu M]` prefixes (logging both local card index and GPU UUID). With `--trajectory-cache`, the coordinator pins one shared region topology across workers and each worker maintains its own `.trajectory-schedule.worker{K}.json` checkpoint.
+- **Single-owner validated finalization:** Coordinator-managed workers never delete `Accepted/Ranked/` or rewrite `final_design_stats.csv`. Once every worker exits `0` with a valid stop reason, the coordinator stages and validates the complete ranked generation (nonempty regular PDBs matching `mpnn_design_stats.csv`, consecutive ranks `1..N`, byte-identical ranked copies), marks publication in progress, atomically swaps `Accepted/Ranked/` and `final_design_stats.csv` with rollback backup, and commits `finalized: true` last. If any worker crashes or exits without a valid stop condition, the coordinator refuses finalization, marks `.campaign_state.json` as `failed`, and exits non-zero. Use `--finalize-only` to run single-owner ranking on an existing stopped output directory without a GPU.
+
+Example (any 2–4× GPU node with `tmol` and AF2 trajectory caching — `--gpu-ids all` uses all visible cards, or pass `--gpu-ids 0,1` for a subset):
+```bash
+python -u ./bindcraft.py \
+  --settings ./settings_target/your_target.json \
+  --filters ./settings_filters/default_filters.json \
+  --advanced ./settings_advanced/default_4stage_multimer.json \
+  --backend tmol --trajectory-cache --gpu-ids all
+```
+
+### Detecting completion vs. trajectory exhaustion (`.campaign_state.json`)
+
+Both single-GPU and multi-GPU runs maintain an atomic `<design_path>/.campaign_state.json` ledger so external orchestrators and scripts can distinguish goal completion, trajectory exhaustion, and crashes without parsing logs:
+
+| Outcome | `status` | `stop_reason` | `goal_reached` | `exhausted` | `finalized` | Ranked outputs |
+|---|---|---|---|---|---|---|
+| Accepted goal met | `"completed"` | `"goal_reached"` | `true` | `false` | `true` | All `>= target_designs` validated matched designs ranked in `Accepted/Ranked/` & `final_design_stats.csv` |
+| `max_trajectories` exhausted | `"completed"` | `"max_trajectories_reached"` | `false` | `true` | `true` | Partial accepted designs (`0..K`) ranked cleanly (`header-only` CSV if `0`) |
+| `--max-attempts` reached | `"completed"` | `"max_attempts_reached"` | `false` | `true` | `true` | Partial accepted designs (`0..K`) ranked cleanly |
+| Low acceptance rate stop | `"completed"` | `"low_acceptance_rate"` | `false` | `true` | `true` | Partial accepted designs (`0..K`) ranked cleanly |
+| Explicit `--finalize-only` (below target) | `"completed"` | `"manual_finalization"` | `false` | `false` | `true` | Partial accepted designs (`0..K`) ranked cleanly |
+| Publication interrupted mid-swap | `"finalizing"` | `null` | `false` | `false` | `false` | Not yet committed; rerun `--finalize-only` or resume cleanly |
+| Worker crash / signal / unexpected exit | `"failed"` or `"running"` | `"worker_failed"` / `"interrupted"` / `"unexpected_exit"` / `"inventory_invalid"` / `"error"` / `null` | `false` | `false` | `false` | Not marked finalized; safe to recover/resume (`in_flight` reconciles against canonical PDBs; interrupted post-trajectory runs are recorded in `incomplete_downstream_designs`) |
 
 ## Containerized usage (Docker)
 

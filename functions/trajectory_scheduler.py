@@ -14,6 +14,32 @@ import warnings
 
 DEFAULT_TRAJECTORY_REPEATS = 5
 DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS = 1
+_OPERATIONAL_ADVANCED_KEYS = frozenset({
+    'auto_multi_gpu',
+    'gpu_ids',
+    'design_workers',
+    'workers_per_gpu',
+    'max_workers_per_gpu',
+    'worker_launch_stagger',
+    'af_params_dir',
+    'dssp_path',
+    'dalphaball_path',
+})
+
+
+def _worker_bin_indices(bin_count, worker_id=None, worker_count=1):
+    """Return the ordered subset of region indices owned by a worker."""
+    if bin_count < 1:
+        raise ValueError('bin_count must be positive')
+    if worker_count is None or int(worker_count) <= 1 or worker_id is None:
+        return list(range(bin_count))
+    wid = int(worker_id)
+    wcount = int(worker_count)
+    if wid < 0 or wid >= wcount:
+        raise ValueError('worker_id must be in [0, worker_count)')
+    if wid < bin_count:
+        return [i for i in range(bin_count) if i % wcount == wid]
+    return [wid % bin_count]
 
 
 @dataclass
@@ -45,12 +71,23 @@ class TrajectoryLengthScheduler:
 
     def __init__(self, min_length, max_length, remaining_designs, max_attempts=None,
                  *, attempts_per_visit=DEFAULT_TRAJECTORY_REPEATS,
-                 accepted_per_visit=DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS):
+                 accepted_per_visit=DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS,
+                 worker_id=None, worker_count=1, bin_count=None):
         if min_length > max_length or remaining_designs < 1:
             raise ValueError("invalid length range or remaining design count")
         if max_attempts is not None and max_attempts < 1:
             raise ValueError("max_attempts must be positive")
-        count = min(4, max_length - min_length + 1, remaining_designs)
+        wcount = 1 if worker_count is None else int(worker_count)
+        if wcount < 1:
+            raise ValueError("worker_count must be positive")
+        max_possible = min(4, max_length - min_length + 1)
+        if bin_count is not None:
+            if type(bin_count) is not int or not 1 <= bin_count <= max_possible:
+                raise ValueError("invalid coordinator bin_count")
+            count = bin_count
+        else:
+            target_regions = max(remaining_designs, wcount) if wcount > 1 else remaining_designs
+            count = min(max_possible, target_regions)
         width, extra = divmod(max_length - min_length + 1, count)
         self.bins = []
         low = min_length
@@ -58,7 +95,8 @@ class TrajectoryLengthScheduler:
             size = width + (index < extra)
             self.bins.append(_Bin(low, low + size - 1))
             low += size
-        self._next_bin = 0
+        self._allowed_bins = _worker_bin_indices(len(self.bins), worker_id, wcount)
+        self._next_bin = self._allowed_bins[0]
         self.current = None
         self.set_visit_limits(attempts_per_visit, accepted_per_visit)
 
@@ -84,7 +122,8 @@ class TrajectoryLengthScheduler:
         region = self.bins[index]
         self.current = dict(bin=index, length=region.next_length(), attempts=0,
                             successful=0, accepted=0, done=False)
-        self._next_bin = (index + 1) % len(self.bins)
+        pos = self._allowed_bins.index(index)
+        self._next_bin = self._allowed_bins[(pos + 1) % len(self._allowed_bins)]
         return self.current['length']
 
     def record(self, accepted_outputs, *, recovering_legacy=False):
@@ -116,7 +155,8 @@ class TrajectoryLengthScheduler:
     @classmethod
     def from_state(cls, state, min_length, max_length, *, legacy=False,
                    fixed_v2=False, attempts_per_visit=DEFAULT_TRAJECTORY_REPEATS,
-                   accepted_per_visit=DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS):
+                   accepted_per_visit=DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS,
+                   worker_id=None, worker_count=1, bin_count=None):
         """Validate saved state before it can affect scheduling."""
         def integer(value, minimum=0):
             if type(value) is not int or value < minimum:
@@ -130,6 +170,8 @@ class TrajectoryLengthScheduler:
         data = state['bins']
         if not 1 <= len(data) <= min(4, max_length - min_length + 1):
             raise ValueError('invalid region count')
+        if bin_count is not None and len(data) != int(bin_count):
+            raise ValueError('region count does not match coordinator topology')
         width, extra = divmod(max_length - min_length + 1, len(data))
         bins, low = [], min_length
         for index, entry in enumerate(data):
@@ -152,12 +194,13 @@ class TrajectoryLengthScheduler:
             bins.append(_Bin(low, high, attempted, successful, accepted, set(visited)))
             low = high + 1
 
+        allowed_bins = _worker_bin_indices(len(bins), worker_id, worker_count)
         next_bin = integer(state.get('next_bin'))
-        if next_bin >= len(bins):
+        if next_bin not in allowed_bins:
             raise ValueError('invalid next region')
         current = state.get('current')
         if current is None:
-            if next_bin != 0 or any(b.attempted or b.visited for b in bins):
+            if next_bin != allowed_bins[0] or any(b.attempted or b.visited for b in bins):
                 raise ValueError('missing current visit')
         else:
             if not isinstance(current, dict):
@@ -184,27 +227,28 @@ class TrajectoryLengthScheduler:
                 if fixed_v2 and attempts > 8:
                     raise ValueError('invalid visit attempt count')
                 expected_done = accepted >= accepted_per_visit or attempts >= attempts_per_visit
-            if index >= len(bins):
+            if index not in allowed_bins:
                 raise ValueError('invalid visit region')
             region = bins[index]
+            expected_next = allowed_bins[(allowed_bins.index(index) + 1) % len(allowed_bins)]
             if (length not in region.visited or
                     successful > attempts or successful > accepted or
                     bool(successful) != bool(accepted) or
                     attempts > region.attempted or successful > region.successful or
-                    accepted > region.accepted or next_bin != (index + 1) % len(bins) or
+                    accepted > region.accepted or next_bin != expected_next or
                     current['done'] != expected_done):
                 raise ValueError('inconsistent visit history')
             current = {key: current[key] for key in ('bin', 'length', 'attempts', 'successful', 'accepted')}
             current['done'] = accepted >= accepted_per_visit or attempts >= attempts_per_visit
         result = cls.__new__(cls)
-        result.bins, result._next_bin, result.current = bins, next_bin, current
+        result.bins, result._allowed_bins, result._next_bin, result.current = bins, allowed_bins, next_bin, current
         result.attempts_per_visit = attempts_per_visit
         result.accepted_per_visit = accepted_per_visit
         return result
 
 
-def scheduling_identity(target_settings, advanced_settings, filters):
-    """Fingerprint settings and target contents that define a campaign."""
+def legacy_scheduling_identity(target_settings, advanced_settings, filters):
+    """Pre-multi-GPU fingerprint matching HEAD verbatim for seamless checkpoint migration."""
     target = dict(target_settings)
     target.pop('design_path', None)
     pdb = target.get('starting_pdb')
@@ -213,9 +257,37 @@ def scheduling_identity(target_settings, advanced_settings, filters):
             with open(os.path.expanduser(pdb), 'rb') as stream:
                 target['starting_pdb_sha256'] = hashlib.sha256(stream.read()).hexdigest()
         except OSError:
-            # The normal input checks still report an unusable target path.
             target['starting_pdb_sha256'] = None
     payload = json.dumps([target, advanced_settings, filters], sort_keys=True,
+                         separators=(',', ':'), ensure_ascii=True)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def scheduling_identity(target_settings, advanced_settings, filters, *,
+                        worker_id=None, worker_count=None, bin_count=None):
+    """Fingerprint portable scientific settings and target contents that define a campaign."""
+    target = dict(target_settings)
+    target.pop('design_path', None)
+    pdb = target.get('starting_pdb')
+    if isinstance(pdb, str):
+        # Use basename + content hash so moving the same PDB across host paths
+        # (e.g. /root/software vs /home/ubuntu/software) preserves history.
+        target['starting_pdb'] = os.path.basename(pdb)
+        try:
+            with open(os.path.expanduser(pdb), 'rb') as stream:
+                target['starting_pdb_sha256'] = hashlib.sha256(stream.read()).hexdigest()
+        except OSError:
+            # The normal input checks still report an unusable target path.
+            target['starting_pdb_sha256'] = None
+    advanced = {k: v for k, v in dict(advanced_settings).items()
+                if k not in _OPERATIONAL_ADVANCED_KEYS}
+    items = [target, advanced, filters]
+    if worker_count is not None and int(worker_count) > 1:
+        worker_meta = {'worker_id': int(worker_id), 'worker_count': int(worker_count)}
+        if bin_count is not None:
+            worker_meta['bin_count'] = int(bin_count)
+        items.append(worker_meta)
+    payload = json.dumps(items, sort_keys=True,
                          separators=(',', ':'), ensure_ascii=True)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
@@ -228,16 +300,23 @@ class TrajectoryScheduleCheckpoint:
     def __init__(self, path, identity, min_length, max_length,
                  remaining_designs, remaining_attempts, accepted_files,
                  attempts_per_visit=DEFAULT_TRAJECTORY_REPEATS,
-                 accepted_per_visit=DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS):
+                 accepted_per_visit=DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS,
+                 *, shared_output=False, worker_id=None, worker_count=1,
+                 bin_count=None, legacy_identities=None):
         if type(attempts_per_visit) is not int or attempts_per_visit < 1:
             raise ValueError('attempts_per_visit must be a positive integer')
         if type(accepted_per_visit) is not int or accepted_per_visit < 1:
             raise ValueError('accepted_per_visit must be a positive integer')
         self.path = Path(path)
         self.identity = identity
+        self.shared_output = bool(shared_output)
+        self.worker_id = worker_id
+        self.worker_count = 1 if worker_count is None else int(worker_count)
+        self.bin_count = bin_count
         self.accepted = self._accepted_names(accepted_files)
         self.inflight = None
         self.scheduler = None
+        accepted_legacy = set(legacy_identities or ())
         try:
             with self.path.open(encoding='utf-8') as stream:
                 state = json.load(stream)
@@ -259,17 +338,27 @@ class TrajectoryScheduleCheckpoint:
                     raise ValueError('invalid saved trajectory repeat limit')
                 if type(saved_target) is not int or saved_target < 1:
                     raise ValueError('invalid saved accepted-design target')
-                if state.get('identity') != identity:
-                    raise ValueError('campaign settings changed')
+                saved_identity = state.get('identity')
+                migrated_identity = False
+                if saved_identity != identity:
+                    if saved_identity in accepted_legacy:
+                        migrated_identity = True
+                    else:
+                        raise ValueError('campaign settings changed')
                 saved_accepted = self._accepted_names(state['accepted_files'])
                 scheduler = TrajectoryLengthScheduler.from_state(state['scheduler'], min_length, max_length,
                     legacy=legacy, fixed_v2=state['version'] == 2, attempts_per_visit=saved_limit,
-                    accepted_per_visit=saved_target)
+                    accepted_per_visit=saved_target,
+                    worker_id=self.worker_id, worker_count=self.worker_count,
+                    bin_count=self.bin_count)
                 if sum(b.accepted for b in scheduler.bins) > len(saved_accepted):
                     raise ValueError('accepted history exceeds saved files')
                 inflight = state.get('inflight')
                 if inflight is None:
-                    if saved_accepted != self.accepted:
+                    if self.shared_output:
+                        if saved_accepted - self.accepted:
+                            raise ValueError('accepted files changed outside the checkpoint')
+                    elif saved_accepted != self.accepted:
                         raise ValueError('accepted files changed outside the checkpoint')
                 else:
                     saved_current = state['scheduler'].get('current')
@@ -278,13 +367,17 @@ class TrajectoryScheduleCheckpoint:
                         raise ValueError('invalid in-flight attempt')
                     # A crash can happen before or after accepted files are copied.
                     # Count only new files attributable to this one trajectory.
-                    added = self._added_for_attempt(saved_accepted, self.accepted, inflight)
+                    added = self._added_for_attempt(
+                        saved_accepted, self.accepted, inflight,
+                        allow_external_additions=self.shared_output,
+                    )
                     scheduler.record(len(added), recovering_legacy=legacy)
                 changed_limit = saved_limit != attempts_per_visit
                 changed_target = saved_target != accepted_per_visit
                 scheduler.set_visit_limits(attempts_per_visit, accepted_per_visit)
                 self.scheduler = scheduler
-                if inflight is not None or state['version'] != self.VERSION or changed_limit or changed_target:
+                if (inflight is not None or state['version'] != self.VERSION or
+                        changed_limit or changed_target or migrated_identity):
                     self._save()  # Commit recovery/migration before a new attempt.
                 if inflight is not None:
                     warnings.warn('Recovered an interrupted trajectory as a completed attempt.', RuntimeWarning)
@@ -303,7 +396,9 @@ class TrajectoryScheduleCheckpoint:
         if self.scheduler is None:
             self.scheduler = TrajectoryLengthScheduler(min_length, max_length,
                 remaining_designs, remaining_attempts, attempts_per_visit=attempts_per_visit,
-                accepted_per_visit=accepted_per_visit)
+                accepted_per_visit=accepted_per_visit,
+                worker_id=self.worker_id, worker_count=self.worker_count,
+                bin_count=self.bin_count)
 
     @staticmethod
     def _accepted_names(files):
@@ -317,10 +412,14 @@ class TrajectoryScheduleCheckpoint:
         return set(files)
 
     @staticmethod
-    def _added_for_attempt(before, after, name):
+    def _added_for_attempt(before, after, name, *, allow_external_additions=False):
+        if before - after:
+            raise ValueError('accepted files changed outside the current attempt')
         added = after - before
         pattern = re.compile(re.escape(name) + r'_mpnn\d+_model\d+\.pdb')
-        if before - after or any(pattern.fullmatch(item) is None for item in added):
+        if allow_external_additions:
+            return {item for item in added if pattern.fullmatch(item) is not None}
+        if any(pattern.fullmatch(item) is None for item in added):
             raise ValueError('accepted files changed outside the current attempt')
         return added
 
@@ -358,7 +457,12 @@ class TrajectoryScheduleCheckpoint:
             raise ValueError('no active visit for a new attempt')
         if not self._valid_attempt_name(name, self.scheduler.current['length']):
             raise ValueError('invalid trajectory name')
-        if self._accepted_names(accepted_files) != self.accepted:
+        actual = self._accepted_names(accepted_files)
+        if self.shared_output:
+            if self.accepted - actual:
+                return False
+            self.accepted = actual
+        elif actual != self.accepted:
             return False
         self.inflight = name
         self._save()
@@ -370,7 +474,10 @@ class TrajectoryScheduleCheckpoint:
             raise ValueError('no in-flight attempt')
         actual = self._accepted_names(accepted_files)
         try:
-            added = self._added_for_attempt(self.accepted, actual, self.inflight)
+            added = self._added_for_attempt(
+                self.accepted, actual, self.inflight,
+                allow_external_additions=self.shared_output,
+            )
         except ValueError as error:
             warnings.warn(f'{error}; starting fresh trajectory scheduling history.', RuntimeWarning)
             return False
