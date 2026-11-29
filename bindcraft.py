@@ -870,16 +870,25 @@ elif args.no_pyrosetta:
     scoring_backend = "openmm"
     print("Running in PyRosetta-free mode as requested by --no-pyrosetta flag.")
 else:
-    if 'PYROSETTA_AVAILABLE' in globals() and PYROSETTA_AVAILABLE and pr is not None:
+    _strict_backend = os.environ.get("BINDCRAFT_STRICT_BACKEND", "").strip().lower() in ("1", "true", "yes", "on")
+    _pr_mod = load_pyrosetta() if ('load_pyrosetta' in globals() and callable(load_pyrosetta)) else globals().get('pr')
+    if _pr_mod is not None:
+        pr = _pr_mod
         try:
             pr.init(f'-ignore_unrecognized_res -ignore_zero_occupancy -mute all -holes:dalphaball {advanced_settings["dalphaball_path"]} -corrections::beta_nov16 true -relax:default_repeats 1')
             print("PyRosetta initialized successfully.")
             use_pyrosetta = True
             scoring_backend = "pyrosetta"
         except Exception as e:
+            if _strict_backend:
+                print(f"Error: PyRosetta failed to initialize under BINDCRAFT_STRICT_BACKEND=1: {e}", file=sys.stderr)
+                sys.exit(1)
             print(f"PyRosetta detected but failed to initialize: {e}")
             print("Falling back to OpenMM and Biopython routines.")
     else:
+        if _strict_backend:
+            print("Error: PyRosetta backend requested but not installed (BINDCRAFT_STRICT_BACKEND=1).", file=sys.stderr)
+            sys.exit(1)
         if requested_backend == "pyrosetta":
             print("PyRosetta requested but not installed. Falling back to OpenMM and Biopython routines.")
         else:

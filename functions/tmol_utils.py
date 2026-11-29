@@ -18,6 +18,7 @@ import collections
 import importlib.util
 import json
 import logging
+import math
 import os
 import pathlib
 import selectors
@@ -266,6 +267,49 @@ def shutdown_tmol_worker():
 atexit.register(shutdown_tmol_worker)
 
 
+def _env_truthy(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _tmol_no_fallback_enabled():
+    return _env_truthy("BINDCRAFT_TMOL_NO_FALLBACK") or _env_truthy("BINDCRAFT_STRICT_BACKEND")
+
+
+def _resolve_tmol_device(device=None):
+    spec = device if device is not None else os.environ.get("BINDCRAFT_TMOL_DEVICE", "").strip() or None
+    if spec is None:
+        return None
+    normalized = str(spec).strip().lower()
+    if normalized not in ("auto", "cuda", "cpu"):
+        raise ValueError(f"Unsupported tmol device specification: {spec!r}")
+    return normalized
+
+
+def _resolve_tmol_timeout(timeout=None):
+    if timeout is None:
+        raw = os.environ.get("BINDCRAFT_TMOL_TIMEOUT_SECONDS", "").strip()
+        if not raw:
+            return None
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid BINDCRAFT_TMOL_TIMEOUT_SECONDS={raw!r}") from exc
+    else:
+        value = float(timeout)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"tmol timeout must be a positive finite number, got {value!r}")
+    return value
+
+
+def _verify_tmol_device(meta, requested_device):
+    if requested_device in ("cuda", "cpu") and isinstance(meta, dict):
+        reported = str(meta.get("device") or "").strip().lower()
+        if reported != requested_device:
+            raise RuntimeError(
+                f"tmol worker executed on device={reported!r}, expected {requested_device!r}"
+            )
+
+
 def _use_persistent_worker(persistent=None):
     if persistent is not None:
         return bool(persistent)
@@ -343,14 +387,15 @@ def _payload_to_cli_args(command, payload):
 
 def _invoke_tmol_worker(command, payload, timeout=None, persistent=None):
     """Run ``command`` in either a persistent daemon worker or a one-shot subprocess."""
+    resolved_timeout = _resolve_tmol_timeout(timeout)
     python_exe = resolve_tmol_python()
     if _use_persistent_worker(persistent):
         worker = _get_persistent_worker(python_exe)
-        return worker.request({"cmd": command, **payload}, timeout=timeout)
+        return worker.request({"cmd": command, **payload}, timeout=resolved_timeout)
     return _run_tmol_worker_subprocess(
         _payload_to_cli_args(command, payload),
         tmol_python=python_exe,
-        timeout=timeout,
+        timeout=resolved_timeout,
     )
 
 
@@ -598,7 +643,7 @@ def tmol_relax(
     pdb_file_path,
     output_pdb_path,
     use_subprocess=True,
-    fallback_to_openmm=True,
+    fallback_to_openmm=None,
     num_repeats=1,
     constrain_coords=True,
     constraint_weight=1.0,
@@ -610,9 +655,13 @@ def tmol_relax(
     """Relax a PDB structure with tmol FastRelax, aligning and preserving B-factors.
 
     Falls back to ``openmm_relax_subprocess`` / ``openmm_relax`` on failure when
-    ``fallback_to_openmm=True``.
+    fallback is enabled (default unless ``BINDCRAFT_TMOL_NO_FALLBACK=1`` or
+    ``BINDCRAFT_STRICT_BACKEND=1``).
     """
     t0 = time.time()
+    allow_fallback = (not _tmol_no_fallback_enabled()) if fallback_to_openmm is None else bool(fallback_to_openmm)
+    resolved_device = _resolve_tmol_device(device)
+    resolved_timeout = _resolve_tmol_timeout(timeout)
     basename = os.path.basename(pdb_file_path)
     src_pdb = os.path.abspath(pdb_file_path)
     dst_pdb = os.path.abspath(output_pdb_path)
@@ -629,10 +678,10 @@ def tmol_relax(
                 "num_repeats": int(num_repeats),
                 "constrain_coords": bool(constrain_coords),
                 "constraint_weight": float(constraint_weight),
-                "device": device,
+                "device": resolved_device,
                 "verbose": logging.getLogger("functions").isEnabledFor(logging.DEBUG),
             }
-            meta = _invoke_tmol_worker("relax", payload, timeout=timeout, persistent=persistent)
+            meta = _invoke_tmol_worker("relax", payload, timeout=resolved_timeout, persistent=persistent)
         else:
             from . import tmol_worker
 
@@ -642,10 +691,11 @@ def tmol_relax(
                 num_repeats=num_repeats,
                 constrain_coords=constrain_coords,
                 constraint_weight=constraint_weight,
-                device=device,
+                device=resolved_device,
                 verbose=logging.getLogger("functions").isEnabledFor(logging.DEBUG),
             )
 
+        _verify_tmol_device(meta, resolved_device)
         _finalize_single_relax_item(item)
 
         elapsed = time.time() - t0
@@ -660,7 +710,7 @@ def tmol_relax(
         )
         return meta
     except Exception as exc:
-        if not fallback_to_openmm:
+        if not allow_fallback:
             raise
         print(f"[tmol-Relax] WARN: tmol FastRelax failed for {basename} ({exc}); falling back to OpenMM relax.")
         if isinstance(perf_report, dict):
@@ -683,7 +733,7 @@ def tmol_relax_subprocess(pdb_file_path, output_pdb_path, **kwargs):
 def tmol_relax_batch(
     pdb_pairs,
     use_subprocess=True,
-    fallback_to_openmm=True,
+    fallback_to_openmm=None,
     num_repeats=1,
     constrain_coords=True,
     constraint_weight=1.0,
@@ -695,22 +745,25 @@ def tmol_relax_batch(
     """Relax multiple ``(input_pdb, output_pdb)`` structures together in one PoseStack.
 
     Falls back cleanly to sequential ``tmol_relax`` (which preserves per-structure
-    OpenMM fallback if needed) when batch execution fails.
+    OpenMM fallback if needed) when batch execution fails and fallback is enabled.
     """
     pairs = [(os.path.abspath(src), os.path.abspath(dst)) for src, dst in pdb_pairs]
     if not pairs:
         return {}
+    allow_fallback = (not _tmol_no_fallback_enabled()) if fallback_to_openmm is None else bool(fallback_to_openmm)
+    resolved_device = _resolve_tmol_device(device)
+    resolved_timeout = _resolve_tmol_timeout(timeout)
     if len(pairs) == 1:
         return tmol_relax(
             pairs[0][0],
             pairs[0][1],
             use_subprocess=use_subprocess,
-            fallback_to_openmm=fallback_to_openmm,
+            fallback_to_openmm=allow_fallback,
             num_repeats=num_repeats,
             constrain_coords=constrain_coords,
             constraint_weight=constraint_weight,
-            timeout=timeout,
-            device=device,
+            timeout=resolved_timeout,
+            device=resolved_device,
             perf_report=perf_report,
             persistent=persistent,
         )
@@ -734,10 +787,10 @@ def tmol_relax_batch(
                 "num_repeats": int(num_repeats),
                 "constrain_coords": bool(constrain_coords),
                 "constraint_weight": float(constraint_weight),
-                "device": device,
+                "device": resolved_device,
                 "verbose": logging.getLogger("functions").isEnabledFor(logging.DEBUG),
             }
-            meta = _invoke_tmol_worker("relax_batch", payload, timeout=timeout, persistent=persistent)
+            meta = _invoke_tmol_worker("relax_batch", payload, timeout=resolved_timeout, persistent=persistent)
         else:
             from . import tmol_worker
 
@@ -747,10 +800,11 @@ def tmol_relax_batch(
                 num_repeats=num_repeats,
                 constrain_coords=constrain_coords,
                 constraint_weight=constraint_weight,
-                device=device,
+                device=resolved_device,
                 verbose=logging.getLogger("functions").isEnabledFor(logging.DEBUG),
             )
 
+        _verify_tmol_device(meta, resolved_device)
         for item in items:
             _finalize_single_relax_item(item)
 
@@ -769,7 +823,7 @@ def tmol_relax_batch(
         for item in items:
             _cleanup_relax_item(item)
         items = []
-        if not fallback_to_openmm:
+        if not allow_fallback:
             raise
         print(
             f"[tmol-RelaxBatch] WARN: batched tmol FastRelax failed ({exc}); "
@@ -785,12 +839,12 @@ def tmol_relax_batch(
                     src,
                     dst,
                     use_subprocess=use_subprocess,
-                    fallback_to_openmm=fallback_to_openmm,
+                    fallback_to_openmm=allow_fallback,
                     num_repeats=num_repeats,
                     constrain_coords=constrain_coords,
                     constraint_weight=constraint_weight,
-                    timeout=timeout,
-                    device=device,
+                    timeout=resolved_timeout,
+                    device=resolved_device,
                     persistent=persistent,
                 )
             )
@@ -812,7 +866,7 @@ def tmol_score_interface(
     target_chain="A",
     sasa_engine="auto",
     use_subprocess=True,
-    fallback_to_alt=True,
+    fallback_to_alt=None,
     pack_separated=True,
     hbond_energy_cutoff=-0.1,
     timeout=None,
@@ -828,6 +882,9 @@ def tmol_score_interface(
     FreeSASA/Biopython SASA metrics, and Biopython interface residue lists.
     """
     t0 = time.time()
+    allow_fallback = (not _tmol_no_fallback_enabled()) if fallback_to_alt is None else bool(fallback_to_alt)
+    resolved_device = _resolve_tmol_device(device)
+    resolved_timeout = _resolve_tmol_timeout(timeout)
     basename = os.path.basename(pdb_file)
     vprint(f"[tmol-Score] Scoring {basename} (binder={binder_chain}, subprocess={use_subprocess})")
 
@@ -848,10 +905,10 @@ def tmol_score_interface(
                 "target_chain": str(target_chain),
                 "pack_separated": bool(pack_separated),
                 "hbond_cutoff": float(hbond_energy_cutoff),
-                "device": device,
+                "device": resolved_device,
                 "seed": int(seed),
             }
-            tmol_res = _invoke_tmol_worker("score", payload, timeout=timeout, persistent=persistent)
+            tmol_res = _invoke_tmol_worker("score", payload, timeout=resolved_timeout, persistent=persistent)
         else:
             from . import tmol_worker
 
@@ -861,10 +918,11 @@ def tmol_score_interface(
                 target_chain=target_chain,
                 pack_separated=pack_separated,
                 hbond_energy_cutoff=hbond_energy_cutoff,
-                device=device,
+                device=resolved_device,
                 seed=seed,
             )
 
+        _verify_tmol_device(tmol_res, resolved_device)
         interface_dSASA = float(interface_scores.get("interface_dSASA") or 0.0)
         interface_nres = int(interface_scores.get("interface_nres") or 0)
 
@@ -888,7 +946,7 @@ def tmol_score_interface(
         )
         return interface_scores, interface_AA, interface_residues_pdb_ids_str
     except Exception as exc:
-        if not fallback_to_alt:
+        if not allow_fallback:
             raise
         print(f"[tmol-Score] WARN: tmol scoring failed for {basename} ({exc}); falling back to alternative placeholders.")
         return interface_scores, interface_AA, interface_residues_pdb_ids_str

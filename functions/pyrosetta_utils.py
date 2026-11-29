@@ -2,6 +2,7 @@
 ################ PyRosetta functions
 ####################################
 ### Import dependencies
+import importlib.util
 import os
 import time
 from .generic_utils import clean_pdb
@@ -12,27 +13,73 @@ from . import tmol_utils
 
 VALID_SCORING_BACKENDS = ("pyrosetta", "openmm", "tmol")
 
-# Conditionally import PyRosetta - will be available if initialized successfully
+# Probe PyRosetta lazily so PyRosetta-free runs (--backend tmol/openmm) never load C++ libs at import time.
 pr = None
+MoveMap = None
+ChainSelector = None
+AlignChainMover = None
+InterfaceAnalyzerMover = None
+FastRelax = None
+RMSDMetric = None
+get_residues_from_subset = None
+pose_from_pose = None
+XmlObjects = None
 try:
-    import pyrosetta as pr
-    from pyrosetta.rosetta.core.kinematics import MoveMap
-    from pyrosetta.rosetta.core.select.residue_selector import ChainSelector
-    from pyrosetta.rosetta.protocols.simple_moves import AlignChainMover
-    from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover
-    from pyrosetta.rosetta.protocols.relax import FastRelax
-    from pyrosetta.rosetta.core.simple_metrics.metrics import RMSDMetric
-    from pyrosetta.rosetta.core.select import get_residues_from_subset
-    from pyrosetta.rosetta.core.io import pose_from_pose
-    from pyrosetta.rosetta.protocols.rosetta_scripts import XmlObjects
-    PYROSETTA_AVAILABLE = True
-except ImportError:
+    PYROSETTA_AVAILABLE = importlib.util.find_spec("pyrosetta") is not None
+except Exception:
     PYROSETTA_AVAILABLE = False
-    # Suppress import-time warnings; runtime messaging is handled in bindcraft.py
+
+
+def _strict_backend_enabled():
+    return os.environ.get("BINDCRAFT_STRICT_BACKEND", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def load_pyrosetta():
+    """Import PyRosetta and its mover/metric bindings on demand, returning ``pr`` or ``None``."""
+    global pr, PYROSETTA_AVAILABLE
+    global MoveMap, ChainSelector, AlignChainMover, InterfaceAnalyzerMover
+    global FastRelax, RMSDMetric, get_residues_from_subset, pose_from_pose, XmlObjects
+
+    if pr is not None:
+        return pr
+    try:
+        import pyrosetta as _pr
+        from pyrosetta.rosetta.core.kinematics import MoveMap as _MoveMap
+        from pyrosetta.rosetta.core.select.residue_selector import ChainSelector as _ChainSelector
+        from pyrosetta.rosetta.protocols.simple_moves import AlignChainMover as _AlignChainMover
+        from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover as _InterfaceAnalyzerMover
+        from pyrosetta.rosetta.protocols.relax import FastRelax as _FastRelax
+        from pyrosetta.rosetta.core.simple_metrics.metrics import RMSDMetric as _RMSDMetric
+        from pyrosetta.rosetta.core.select import get_residues_from_subset as _get_residues_from_subset
+        from pyrosetta.rosetta.core.io import pose_from_pose as _pose_from_pose
+        from pyrosetta.rosetta.protocols.rosetta_scripts import XmlObjects as _XmlObjects
+    except ImportError:
+        PYROSETTA_AVAILABLE = False
+        return None
+    pr = _pr
+    MoveMap = _MoveMap
+    ChainSelector = _ChainSelector
+    AlignChainMover = _AlignChainMover
+    InterfaceAnalyzerMover = _InterfaceAnalyzerMover
+    FastRelax = _FastRelax
+    RMSDMetric = _RMSDMetric
+    get_residues_from_subset = _get_residues_from_subset
+    pose_from_pose = _pose_from_pose
+    XmlObjects = _XmlObjects
+    PYROSETTA_AVAILABLE = True
+    return pr
+
+
+def _require_pyrosetta():
+    loaded = load_pyrosetta()
+    if loaded is None:
+        raise RuntimeError("PyRosetta backend requested, but PyRosetta could not be imported")
+    return loaded
 
 
 def resolve_scoring_backend(use_pyrosetta=True, backend=None):
     """Resolve the relaxation and interface scoring backend name."""
+    strict = _strict_backend_enabled()
     if backend is not None:
         normalized = str(backend).strip().lower()
         if normalized not in VALID_SCORING_BACKENDS:
@@ -40,9 +87,22 @@ def resolve_scoring_backend(use_pyrosetta=True, backend=None):
                 f"Unknown backend {backend!r}; expected one of {VALID_SCORING_BACKENDS}"
             )
         if normalized == "pyrosetta" and not PYROSETTA_AVAILABLE:
+            if strict:
+                raise RuntimeError(
+                    "PyRosetta backend requested, but PyRosetta is not installed "
+                    "(BINDCRAFT_STRICT_BACKEND=1)"
+                )
             return "openmm"
         return normalized
-    return "pyrosetta" if (use_pyrosetta and PYROSETTA_AVAILABLE) else "openmm"
+    if use_pyrosetta:
+        if PYROSETTA_AVAILABLE:
+            return "pyrosetta"
+        if strict:
+            raise RuntimeError(
+                "PyRosetta backend requested, but PyRosetta is not installed "
+                "(BINDCRAFT_STRICT_BACKEND=1)"
+            )
+    return "openmm"
 
 
 def score_interface(pdb_file, binder_chain="B", use_pyrosetta=True, backend=None):
@@ -59,6 +119,7 @@ def score_interface(pdb_file, binder_chain="B", use_pyrosetta=True, backend=None
         return alt.pr_alternative_score_interface(pdb_file, binder_chain)
         
     # Regular PyRosetta mode
+    _require_pyrosetta()
     vprint(f"[Rosetta-Score] Initiating PyRosetta scoring for {basename} (binder={binder_chain})")
     # load pose
     t0_pose = time.time()
@@ -211,6 +272,7 @@ def align_pdbs(reference_pdb, align_pdb, reference_chain_id, align_chain_id, use
         return
         
     # initiate poses
+    _require_pyrosetta()
     t0 = time.time()
     basename = os.path.basename(align_pdb)
     vprint(f"[Rosetta-Align] Initiating alignment for {basename} (ref_chain={reference_chain_id}, align_chain={align_chain_id})")
@@ -246,6 +308,7 @@ def unaligned_rmsd(reference_pdb, align_pdb, reference_chain_id, align_chain_id,
     if resolve_scoring_backend(use_pyrosetta=use_pyrosetta, backend=backend) != "pyrosetta":
         return biopython_unaligned_rmsd(reference_pdb, align_pdb, reference_chain_id, align_chain_id)
         
+    _require_pyrosetta()
     t0 = time.time()
     basename = os.path.basename(align_pdb)
     vprint(f"[Rosetta-RMSD] Initiating unaligned RMSD for {basename} (ref_chain={reference_chain_id}, align_chain={align_chain_id})")
@@ -286,6 +349,7 @@ def pr_relax(pdb_file, relaxed_pdb_path, use_pyrosetta=True, backend=None):
     """
     resolved_backend = resolve_scoring_backend(use_pyrosetta=use_pyrosetta, backend=backend)
     if resolved_backend == "pyrosetta":
+        _require_pyrosetta()
         basename = os.path.basename(pdb_file)
         vprint(f"[Rosetta-Relax] Initiating FastRelax for {basename}")
         t0_all = time.time()
