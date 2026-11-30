@@ -1124,7 +1124,9 @@ try:
                 trajectory = binder_hallucination(design_name, target_settings["starting_pdb"], target_settings["chains"],
                                                     target_settings["target_hotspot_residues"], length, seed, helicity_value,
                                                     design_models, advanced_settings, design_paths, failure_csv, runtime=trajectory_runtime)
-                trajectory_metrics = copy_dict(trajectory._tmp["best"]["aux"]["log"]) # contains plddt, ptm, i_ptm, pae, i_pae
+                trajectory_metrics = copy_dict(trajectory._tmp["best"]["aux"]["log"]) # contains plddt, ptm, i_ptm, pae, i_pae, ipSAE
+                if trajectory_metrics.get("ipSAE") is None and trajectory.aux.get("log", {}).get("ipSAE") is not None:
+                    trajectory_metrics["ipSAE"] = trajectory.aux["log"]["ipSAE"]
                 trajectory_pdb = os.path.join(design_paths["Trajectory"], design_name + ".pdb")
 
                 # round the metrics to two decimal places

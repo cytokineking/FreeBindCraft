@@ -522,17 +522,24 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
             pickle.dump(af_model.aux['all'], handle, protocol=pickle.HIGHEST_PROTOCOL)
 
     # Calculate and display ipSAE for completed trajectory
+    best_log = (af_model._tmp.get("best") or {}).get("aux", {}).get("log")
     if af_model.aux["log"]["terminate"] == "":
         try:
             traj_pae_matrix = np.array(af_model._tmp["best"]["aux"]["pae"])
             traj_ipsae = calculate_ipsae(traj_pae_matrix, af_model._target_len, length)
             af_model.aux["log"]["ipSAE"] = traj_ipsae['ipSAE']
+            if isinstance(best_log, dict):
+                best_log["ipSAE"] = traj_ipsae['ipSAE']
             print(f"Trajectory ipSAE: {traj_ipsae['ipSAE']:.4f}")
         except Exception as e:
             af_model.aux["log"]["ipSAE"] = None
+            if isinstance(best_log, dict):
+                best_log["ipSAE"] = None
             vprint(f"[AF2] Could not calculate trajectory ipSAE: {e}")
     else:
         af_model.aux["log"]["ipSAE"] = None
+        if isinstance(best_log, dict):
+            best_log["ipSAE"] = None
 
     return af_model
 
