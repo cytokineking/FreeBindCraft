@@ -48,7 +48,11 @@ tmol_relax_subprocess(pdb, tmol_out, perf_report=tmol_perf)
 assert os.path.isfile(tmol_out) and not tmol_perf.get('used_fallback'), tmol_perf
 tmol_metrics, _, tmol_residues = score_interface(tmol_out, 'B', backend='tmol')
 assert tmol_metrics['interface_nres'] > 0 and tmol_residues, tmol_metrics
-assert tmol_metrics['interface_packstat'] == 0.65 and tmol_metrics['interface_delta_unsat_hbonds'] == 1, tmol_metrics
+assert (
+    tmol_metrics['interface_packstat'] is None
+    and isinstance(tmol_metrics['interface_delta_unsat_hbonds'], int)
+    and tmol_metrics['interface_delta_unsat_hbonds'] >= 0
+), tmol_metrics
 assert tmol_metrics['binder_score'] < 0 and tmol_metrics['interface_dG'] < 0, tmol_metrics
 seqs = mpnn_gen_sequence(out, 'B', residues, a)
 assert len(seqs['seq']) == 1 and len(seqs['seq'][0].replace('/', '')) == 180

@@ -318,6 +318,7 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
 
     # calculate the number of mutations to do based on the length of the protein
     greedy_tries = math.ceil(length * (advanced_settings["greedy_percentage"] / 100))
+    early_stage_failed = False
 
     ### start design algorithm based on selection
     if advanced_settings["design_algorithm"] == '2stage':
@@ -421,6 +422,8 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
                                     sample_models=advanced_settings["sample_models"], dropout=False, ramp_recycles=False, save_best=True)
                     vprint(f"[AF2] One-hot stage in {time.time()-t_hard:.2f}s")
                     onehot_plddt = get_best_plddt(af_model, length)
+                else:
+                    onehot_plddt = softmax_plddt
 
                 if onehot_plddt > 0.65:
                     # perform greedy mutation optimisation
@@ -433,14 +436,17 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
                         vprint(f"[AF2] PSSM semigreedy in {time.time()-t_pssm:.2f}s")
 
                 else:
+                    early_stage_failed = True
                     update_failures(failure_csv, 'Trajectory_one-hot_pLDDT')
                     print("One-hot trajectory pLDDT too low to continue: "+str(onehot_plddt))
 
             else:
+                early_stage_failed = True
                 update_failures(failure_csv, 'Trajectory_softmax_pLDDT')
                 print("Softmax trajectory pLDDT too low to continue: "+str(softmax_plddt))
 
         else:
+            early_stage_failed = True
             update_failures(failure_csv, 'Trajectory_logits_pLDDT')
             print("Initial trajectory pLDDT too low to continue: "+str(initial_plddt))
 
@@ -470,12 +476,12 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
     af_model.aux["log"]["terminate"] = ""
 
     # let's check whether the trajectory is worth optimising by checking confidence, clashes, and contacts
-    # check clashes
-    #clash_interface = calculate_clash_score(model_pdb_path, 2.4)
-    ca_clashes = calculate_clash_score(model_pdb_path, 2.5, only_ca=True)
+    # Do not increment a second failure counter if an earlier 4stage check already terminated the trajectory.
+    ca_clashes = 0 if early_stage_failed else calculate_clash_score(model_pdb_path, 2.5, only_ca=True)
 
-    #if clash_interface > 25 or ca_clashes > 0:
-    if ca_clashes > 0:
+    if early_stage_failed:
+        af_model.aux["log"]["terminate"] = "LowConfidence"
+    elif ca_clashes > 0:
         af_model.aux["log"]["terminate"] = "Clashing"
         update_failures(failure_csv, 'Trajectory_Clashes')
         print("Severe clashes detected, skipping analysis and MPNN optimisation")
@@ -587,23 +593,29 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
             }
             prediction_stats[model_num+1] = stats
 
-            # List of filter conditions and corresponding keys
+            # List of filter conditions and corresponding rounded stats keys (aligned with check_filters)
             filter_conditions = [
-                (f"{model_num+1}_pLDDT", 'plddt', '>='),
-                (f"{model_num+1}_pTM", 'ptm', '>='),
-                (f"{model_num+1}_i_pTM", 'i_ptm', '>='),
-                (f"{model_num+1}_pAE", 'pae', '<='),
-                (f"{model_num+1}_i_pAE", 'i_pae', '<='),
+                (f"{model_num+1}_pLDDT", 'pLDDT', True),
+                (f"{model_num+1}_pTM", 'pTM', True),
+                (f"{model_num+1}_i_pTM", 'i_pTM', True),
+                (f"{model_num+1}_pAE", 'pAE', False),
+                (f"{model_num+1}_i_pAE", 'i_pAE', False),
             ]
 
             # perform initial AF2 values filtering to determine whether to skip relaxation and interface scoring
-            for filter_name, metric_key, comparison in filter_conditions:
-                threshold = filters.get(filter_name, {}).get("threshold")
+            for filter_name, stats_key, default_higher in filter_conditions:
+                filter_cfg = filters.get(filter_name, {})
+                threshold = filter_cfg.get("threshold")
                 if threshold is not None:
-                    if comparison == '>=' and prediction_metrics[metric_key] < threshold:
+                    higher = filter_cfg.get("higher", default_higher)
+                    metric_val = stats[stats_key]
+                    if isinstance(metric_val, (float, np.floating)) and not math.isfinite(float(metric_val)):
                         pass_af2_filters = False
                         filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
-                    elif comparison == '<=' and prediction_metrics[metric_key] > threshold:
+                    elif higher and metric_val < threshold:
+                        pass_af2_filters = False
+                        filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+                    elif (not higher) and metric_val > threshold:
                         pass_af2_filters = False
                         filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
 

@@ -12,34 +12,40 @@ For comprehensive details on the original BindCraft pipeline, features, advanced
 
 Select a backend at runtime with `--backend {pyrosetta,openmm,tmol}` (or `--no-pyrosetta`, which selects `openmm` for backward compatibility):
 
-1. **`tmol` (`--backend tmol`, PyRosetta-free):** Executes Rosetta's [`beta2016`](https://github.com/RosettaCommons/tmol) energy function via an isolated persistent PyTorch/`tmol` daemon (`$CONDA_PREFIX/tmol-venv` on Linux CUDA, `.venv-metaljax` with Apple MPS offload on macOS). It replaces PyRosetta FastRelax (`KinematicRelaxMinimizer`), batches multi-model passing AF2 complexes (`[model1, model2]`) in one `PoseStack`, and computes real `Binder_Energy_Score`, separated/repacked `dG` (`dG/dSASA`), and energy+geometry-gated `n_InterfaceHbonds` alongside `sc-rs` shape complementarity, FreeSASA/Biopython SASA, and Biopython interface/RMSD checks.
-2. **`openmm` ("Classic" FreeBindCraft, `--backend openmm` or `--no-pyrosetta`):** Relaxes structures on GPU with Amber14 + OBC2 implicit solvent + short-range clash repulsion + MD shakes (`OpenMM`) followed by `FASPR` side-chain packing, then scores geometry via `sc-rs`, FreeSASA/Biopython SASA, and Biopython RMSDs. Rosetta-specific energetic and H-bond network metrics emit compatibility placeholders.
-3. **`pyrosetta` (`--backend pyrosetta`, default when installed without `--no-pyrosetta`):** Original Rosetta FastRelax, `InterfaceAnalyzerMover`, and `BuriedUnsatHbonds` (`DAlphaBall.gcc`). Requires a Rosetta Commons license for commercial use.
+1. **`tmol` (`--backend tmol`, PyRosetta-free):** Runs `beta2016` FastRelax and interface scoring in a persistent PyTorch/[tmol](https://github.com/RosettaCommons/tmol) worker (`$CONDA_PREFIX/tmol-venv` on Linux CUDA, CPU poses with Apple MPS offload in `.venv-metaljax` on macOS). Passing AF2 validation models can relax together in one `PoseStack`. The worker computes binder energy, separated/repacked interface energy, cross-interface H-bonds, and newly buried unsatisfied polar atoms. Geometry and RMSDs use the same tools as the OpenMM backend.
+2. **`openmm` ("Classic" FreeBindCraft, `--backend openmm` or `--no-pyrosetta`):** Relaxes structures with Amber14 + OBC2 implicit solvent, decreasing backbone restraints, and short MD shakes in the first two stages. Extra clash repulsion is off by default. Relaxation keeps the latest finite minimized stage, then attempts FASPR repacking, hydrogen addition, and a short final minimization. Interface geometry uses `sc-rs`, FreeSASA/Biopython SASA, and Biopython contacts and RMSDs.
+3. **`pyrosetta` (`--backend pyrosetta`):** Original Rosetta FastRelax, `InterfaceAnalyzerMover`, and `BuriedUnsatHbonds` (DAlphaBall). Noninteractive runs load PyRosetta on demand when selected or when no backend flag is given. By default, an unavailable installation or initialization failure falls back to OpenMM. Requires a Rosetta Commons license for commercial use.
 
 ### Feature & Metric Comparison Across Engines
 
 | Metric / Capability | `pyrosetta` (Rosetta) | `tmol` (PyTorch / PyRosetta-free) | `openmm` ("Classic" `--no-pyrosetta`) |
 |---|---|---|---|
-| **PyRosetta Commercial License Required** | **Yes** (non-academic) | **No** (BSD-3-Clause `tmol` / MIT deps; repo is Elastic-2.0) | **No** (MIT `FASPR` / open-source deps; repo is Elastic-2.0) |
-| **Structure Relaxation** | CPU Rosetta `FastRelax` (`beta_nov16`) | GPU **`tmol` `FastRelax`** (`KinematicRelaxMinimizer`, `beta2016`, batched `[model1, model2]`) | GPU **`OpenMM`** (Amber14 + OBC2 + MD shakes) + CPU `FASPR` |
-| **`Binder_Energy_Score`** | Rosetta `TotalEnergyMetric` | Real `tmol` `beta2016` chain energy *(~12–22% less negative than Rosetta; see note)* | Placeholder (`-1.0`) |
-| **`dG` & `dG/dSASA`** | `InterfaceAnalyzerMover` (`pack_separated=True`) | Real `tmol` `E_bound - E_separated` w/ interface `pack_rotamers` *(within ~0.1–3.7 REU on PDL1)* | Placeholders (`-10.0`, `0.0`) |
-| **`n_InterfaceHbonds` & `%`** | `InterfaceAnalyzerMover` | Real `tmol` `hbond` energy + donor-H···acceptor geometry *(exact PDL1 match)* | Placeholders (`5`, `60.0%`) |
+| **PyRosetta Commercial License Required** | **Yes** (non-academic) | **No** (BSD-3-Clause `tmol` and PyTorch; repo is Elastic-2.0) | **No** (MIT `FASPR` / open-source deps; repo is Elastic-2.0) |
+| **Structure Relaxation** | CPU Rosetta `FastRelax` (`beta_nov16`) | **`tmol` `FastRelax`** (`KinematicRelaxMinimizer`, `beta2016`, batched validation models) | GPU **`OpenMM`** (Amber14 + OBC2 + MD shakes) + CPU `FASPR` |
+| **`Binder_Energy_Score`** | Rosetta `TotalEnergyMetric` on binder residues in the complex | Sum of `beta2016` per-residue energies for the binder in the complex | Placeholder (`-1.0`) |
+| **Interface energy (`dG`) & `dG/dSASA`** | `InterfaceAnalyzerMover` (`pack_separated=True`) | `E_bound - E_separated` with interface repacking. The ratio is `100 × dG / dSASA` | Placeholders (`-10.0`, `0.0`) |
+| **`n_InterfaceHbonds` & `InterfaceHbondsPercentage`** | `InterfaceAnalyzerMover` | Cross-interface H-bonds gated by residue-pair H-bond energy and donor–H···acceptor geometry | Placeholders (`5`, `60.0%`) |
 | **`ShapeComplementarity`** | Rosetta SC | `sc-rs` (Rust Lawrence–Colman SC) | `sc-rs` (Rust Lawrence–Colman SC) |
 | **`dSASA`, `Interface_SASA_%`, `Surface_Hydrophobicity`** | Rosetta SASA + `LayerSelector` | FreeSASA (or Biopython SR fallback) + area-weighted hydrophobicity | FreeSASA (or Biopython SR fallback) + area-weighted hydrophobicity |
-| **`n_InterfaceResidues` & `InterfaceAAs`** | Biopython 4.0 Å KD-tree | Biopython 4.0 Å KD-tree | Biopython 4.0 Å KD-tree |
-| **`PackStat`** | Rosetta `InterfaceAnalyzer` | Placeholder (`0.65`) | Placeholder (`0.65`) |
-| **`n_InterfaceUnsatHbonds` & `%`** | Rosetta `BuriedUnsatHbonds` (`DAlphaBall.gcc`) | Placeholders (`1`, `0.0%`) | Placeholders (`1`, `0.0%`) |
-| **Alignment & RMSDs** | Rosetta `AlignChainMover` / `RMSDMetric` | Biopython Cα Superimposer / unaligned RMSD | Biopython Cα Superimposer / unaligned RMSD |
+| **`n_InterfaceResidues`, `InterfaceAAs` & `Interface_Hydrophobicity`** | Biopython 4.0 Å binder contacts | Same as PyRosetta | Same as PyRosetta |
+| **`PackStat`** | Rosetta `InterfaceAnalyzerMover` | Missing | Missing |
+| **`n_InterfaceUnsatHbonds` & `InterfaceUnsatHbondsPercentage`** | Rosetta `BuriedUnsatHbonds` with DAlphaBall | Counts unsatisfied polar heavy atoms buried in the complex and exposed upon separation | Both missing |
+| **Alignment & binder RMSDs** | Rosetta `AlignChainMover` / `RMSDMetric` | Biopython Cα Superimposer / unaligned RMSD | Biopython Cα Superimposer / unaligned RMSD |
 
 > **Calibration & Operational Notes:**
-> - Across the 5 bundled PDL1 complexes ([PDL1-pyrosetta.zip](performance_data/pdl1_miniprotein/PDL1-pyrosetta.zip)), `tmol` reproduces PyRosetta `interface_nres` (`25, 19, 18, 29, 22`) and `interface_interface_hbonds` (`10, 7, 5, 12, 11`) exactly, matches `interface_dG` within **0.12–3.66 REU** and `dSASA` within **1.4–2.1%**, and scores `Binder_Energy_Score` ~12–22% less negatively due to reference/terminal energy handling.
-> - A long-lived JSON-line daemon (`BINDCRAFT_TMOL_PERSISTENT=1`, opt out with `=0`) amortizes PyTorch/`tmol` initialization (~6.5s). On Linux CUDA, `--backend tmol` defaults `XLA_PYTHON_CLIENT_MEM_FRACTION=0.70` when unset so JAX leaves headroom for the ~824–912 MiB PyTorch/`tmol` worker (explicit `XLA_PYTHON_CLIENT_*` env vars always win).
-> - Bare Linux containers running `pyrosetta` must have system `libgfortran5` installed (e.g., `apt-get install libgfortran5`, already in [Dockerfile](Dockerfile)) because environment activation clears `LD_LIBRARY_PATH` when calling `functions/DAlphaBall.gcc`.
+> - Missing values are `None` in scoring results and blank in CSVs. Final filters skip missing values and disabled thresholds. An active threshold rejects NaN or infinity. Numeric model averages use only finite values and stay blank if none are available. Filters evaluate OpenMM’s five numeric placeholders normally. Early AF2 filters use the rounded per-model values and the configured threshold direction.
+> - For PyRosetta and `tmol`, each H-bond percentage is `100 × count / n_InterfaceResidues` and is missing for an empty interface. In `default_filters.json`, `n_InterfaceUnsatHbonds` has a maximum of 4 for model 1, model 2 and the model average. The four default/relaxed miniprotein and peptide presets leave `5_InterfaceUnsatHbondsPercentage` disabled and treat it as an upper bound if enabled.
+> - Both PyRosetta-free backends warn and leave `ShapeComplementarity` blank if `sc-rs` is unavailable, times out, exits with an error, or fails to return a finite score in [0, 1]. If FreeSASA and its Biopython fallback both fail, their SASA metrics are missing.
+> - All engines report `Interface_SASA_%` as total interface `dSASA` divided by binder SASA in the complex, times 100. Interface secondary structure and `i_pLDDT` use the relaxed model’s contact residues on the corresponding unrelaxed structure.
+> - `tmol` restores the `beta2016` repulsion and constraint weights after relaxation and includes all non-binder chains on the target side of the energy calculation. For a covalent link across the interface, it scores the separated target and binder independently. If this calculation fails, both `dG` and `dG/dSASA` are missing. A missing `dSASA` also leaves the ratio blank, while a measured zero area gives a ratio of zero when `dG` is available.
+> - Scoring the first five [bundled PDL1 complexes](performance_data/pdl1_miniprotein/PDL1-pyrosetta.zip) on v1.0.9 (macOS, CPU poses, PyRosetta seed 42, `tmol` seed 0) gave matching interface residue counts (25, 19, 18, 29, 22) and H-bond counts (10, 7, 5, 12, 11). Buried unsats were 3, 4, 4, 4, 1 for PyRosetta and 2, 4, 4, 3, 1 for `tmol`. Absolute `dG` differences were 0.12–3.66 REU. Compared with PyRosetta, `tmol` reported 1.2–2.1% smaller `dSASA` and 12–22% less negative binder energies.
+> - The persistent `tmol` worker amortizes startup (`BINDCRAFT_TMOL_PERSISTENT=0` selects one process per call). On CUDA, `--backend tmol` defaults `XLA_PYTHON_CLIENT_MEM_FRACTION` to `0.70` unless an explicit XLA memory fraction or preallocation setting is present. Packed workers can receive a per-worker fraction from the coordinator.
+> - Selecting `--backend tmol` requires an available `tmol` installation. By default, a batch relaxation failure retries individual poses, a single-pose relaxation failure falls back to OpenMM, and a worker scoring failure retains the geometry scores and compatibility values shown for OpenMM. Set `BINDCRAFT_TMOL_NO_FALLBACK=1` to propagate these errors. `BINDCRAFT_STRICT_BACKEND=1` also prevents PyRosetta startup from falling back to OpenMM. `BINDCRAFT_TMOL_DEVICE` accepts `auto`, `cpu`, or `cuda`. `BINDCRAFT_TMOL_TIMEOUT_SECONDS` sets a positive finite worker request timeout (default unset).
+> - Bare Linux containers running `pyrosetta` need system `libgfortran5` for the bundled `functions/DAlphaBall.gcc` (included in the [Dockerfile](Dockerfile)).
 
 ### Performance Comparison (RTX PRO 6000 CUDA vs. Apple M5 Max)
 
-Measured head-to-head on the 5 H-stripped PDL1 complexes (`1_PDL1..5_PDL1` from `PDL1-pyrosetta.zip`):
+The timings below were measured before the v1.0.9 scoring and relaxation changes on the 5 H-stripped PDL1 complexes (`1_PDL1..5_PDL1` from `PDL1-pyrosetta.zip`):
 
 | Engine | RTX PRO 6000 Blackwell Call #1 Cold (Relax / Score) | RTX PRO 6000 Steady-State Mean `#2–5` (Relax / Score) | Apple M5 Max Call #1 Cold (Relax / Score) | Apple M5 Max Steady-State Mean `#2–5` (Relax / Score) | Worker Memory |
 |---|---:|---:|---:|---:|---|
@@ -48,8 +54,8 @@ Measured head-to-head on the 5 H-stripped PDL1 complexes (`1_PDL1..5_PDL1` from 
 | **`pyrosetta` (CPU + `DAlphaBall`)** | 20.69 s (18.16 / 2.53) | **18.24 s** (16.15 / 2.09) | 14.31 s (12.22 / 2.09) | **11.70 s** (9.92 / 1.78) | Host process |
 | **`tmol` (one-shot `=0`)** | 18.76 s (10.27 / 8.49) | **18.51 s** (10.34 / 8.17) | 20.08 s (15.20 / 4.88) | **18.66 s** (13.91 / 4.75) | Re-initialized every call (~6.5s cold) |
 
-* **Steady-state throughput:** Persistent `tmol` is **5.26× faster than PyRosetta** and **3.19× faster than OpenMM CUDA+FASPR** on RTX PRO 6000 Blackwell (and **1.14× faster than native arm64 PyRosetta** / **1.35× faster than OpenMM OpenCL** on Apple M5 Max).
-* **Batched `tmol` `PoseStack` relaxation scaling:** BindCraft automatically batches `[model1, model2]` (`n=2`) relaxation via `pr_relax_batch` when using `--backend tmol`. Warm in-process `PoseStack` timings on `3_PDL1_l66_s627125_mpnn8_model1.pdb` (`relax` + `score/repack`):
+* **Steady-state throughput:** Persistent `tmol` was **5.26× faster than PyRosetta** and **3.19× faster than OpenMM CUDA+FASPR** on RTX PRO 6000 Blackwell (and **1.14× faster than native arm64 PyRosetta** / **1.35× faster than OpenMM OpenCL** on Apple M5 Max).
+* **Batched `tmol` `PoseStack` relaxation scaling:** With `--backend tmol`, `pr_relax_batch` relaxes two or more models together once a candidate passes the early AF2 checks on all its validation models. Warm in-process `PoseStack` timings on `3_PDL1_l66_s627125_mpnn8_model1.pdb` (`relax` + `score/repack`):
   * **RTX PRO 6000 CUDA (`torch.cuda.synchronize`):** `n=1`: `1.81 s/pose` (207 MB peak VRAM) → `n=2`: **`1.31 s/pose` (1.38×, 290 MB)** → `n=4`: **`0.85 s/pose` (2.14×, 353 MB)** → `n=8`: **`0.73 s/pose` (2.46×, 492 MB)**.
   * **Apple M5 Max (`MPS` offload):** `n=1`: `7.93 s/pose` → `n=2`: **`5.50 s/pose` (1.44×)** → `n=4`: **`4.07 s/pose` (1.95×)**.
 
@@ -60,11 +66,11 @@ FreeBindCraft includes support for **ipSAE (interface predicted Structural Align
 **What is ipSAE?**
 - ipSAE transforms interface PAE values using a PTM-style scoring function with adaptive normalization
 - Higher scores indicate better predicted interface quality (range 0–1)
-- Unlike i_pTM which uses a global d0, ipSAE uses per-residue d0 based on the number of interface contacts
-- ipSAE is computed for both trajectory statistics and final MPNN design statistics
+- ipSAE uses a per-residue d0 based on the number of partner residues with PAE below 10 Å and reports the maximum score across both directions
+- Completed, non-terminated trajectories record ipSAE from the best trajectory PAE in `trajectory_stats.csv`, rounded to four decimals. The field stays blank if the calculation fails. MPNN complex predictions record per-model ipSAE and its design average.
 
 **Ranking by ipSAE:**
-By default, final designs are ranked by `i_pTM`. You can optionally rank by `ipSAE` instead:
+Final ranking sorts accepted designs by descending `Average_i_pTM` (default) or `Average_ipSAE`, with missing or non-finite scores last. The relaxed PDB and `InterfaceResidues` for each accepted design come from the model with the highest finite pLDDT among the validation models run (1–5).
 
 ```bash
 python bindcraft.py --settings ... --rank-by ipSAE
@@ -86,7 +92,7 @@ For the motivation behind the PyRosetta bypass, implementation details (OpenMM r
     ```bash
     git clone https://github.com/cytokineking/FreeBindCraft [install_folder]
     ```
-2.  Navigate into your install folder (`cd [install_folder]`) and run the installation script. Linux x86_64, Conda or Mamba, Git, curl, a C compiler, and NVIDIA driver **575.57.08 or newer** are required.
+2.  Navigate into your install folder (`cd [install_folder]`) and run the installation script. Linux x86_64, Conda (with Mamba optional), Git, curl, tar, a C compiler, and NVIDIA driver **575.57.08 or newer** are required.
 
     Conda supplies Python 3.12 and native tools. The [tested pip profile](installation/linux-cuda12-requirements.txt) supplies JAX 0.11.2, NumPy 2.5.4, Flax 0.12.10, OpenMM 8.6.1, and their pinned CUDA 12.9 dependencies. By default, the installer also creates an isolated `$CONDA_PREFIX/tmol-venv` environment containing PyTorch 2.11.0+cu129 and [tmol](https://github.com/RosettaCommons/tmol) 1.0.0 ([tmol CUDA profile](installation/tmol-linux-cuda12-requirements.txt)) so `tmol` stays isolated from JAX's CUDA runtime.
 
@@ -104,12 +110,12 @@ For the motivation behind the PyRosetta bypass, implementation details (OpenMM r
     ```
 
     **Example: Full Installation (PyRosetta + `tmol` + OpenMM/FASPR)**
-    If you choose to install with PyRosetta, a license is required for commercial use. On bare Linux containers without `apt` `libgfortran5`, install `libgfortran5` so `functions/DAlphaBall.gcc` can run (`installation/linux-activate.sh` clears `LD_LIBRARY_PATH`).
+    If you choose to install with PyRosetta, a license is required for commercial use. On bare Debian/Ubuntu containers, install system `libgfortran5` so `functions/DAlphaBall.gcc` can run.
     ```bash
     bash install_bindcraft.sh
     ```
 
-The installer checks real JAX GPU gradients, OpenMM CUDA execution, `tmol` CUDA scoring, and (unless `--no-pyrosetta` is passed) PyRosetta + `DAlphaBall.gcc`. Activation selects CUDA for JAX/OpenMM, sets `TMOL_PYTHON`, and clears `LD_LIBRARY_PATH` so an ambient toolkit cannot replace pip's CUDA libraries; deactivation restores your previous settings. Completed model weights are reused when rerunning installation. To check an installed environment again:
+By default, the installer checks JAX GPU gradients, OpenMM CUDA execution, and the selected optional components (`tmol` CUDA scoring and PyRosetta + `DAlphaBall.gcc`). Activation selects CUDA for JAX/OpenMM and sets `TMOL_PYTHON` when the worker environment exists. It removes ambient toolkit paths from `LD_LIBRARY_PATH`, retaining host-driver-only directories. Deactivation restores your previous settings. Completed model weights are reused when rerunning installation. To check an installed environment again:
 
 ```bash
 conda activate BindCraft
@@ -181,7 +187,7 @@ If you run BindCraft without `--settings` in a terminal (TTY) or pass `--interac
   - Design type: Miniprotein (≥31 aa) or Peptide (8–30 aa)
     - Peptides: default length 8–25; filters limited to `peptide_filters`, `peptide_relaxed_filters`, `no_filters`; advanced limited to peptide profiles
     - Miniproteins: default length 65–150 (min ≥31); filters limited to `default_filters`, `relaxed_filters`, `no_filters`; advanced excludes peptide profiles
-  - Verbose logging, plots, animations, and scoring/relaxation backend (`pyrosetta`, `openmm`, or `tmol`)
+  - Verbose logging, plots, animations, and scoring/relaxation backend (the local wizard prefers `pyrosetta`, then `tmol`, then `openmm` based on availability)
   - Ranking method for final designs: `i_pTM` (default) or `ipSAE`
 - Behavior:
   - Generates a target settings JSON inside your chosen output directory and then runs the standard pipeline
@@ -192,11 +198,11 @@ You can further control runtime behavior with these flags:
 
 - `--verbose`: Enable detailed timing/progress logs for BindCraft internals.
 - `--backend {pyrosetta,openmm,tmol}`: Explicitly select the relaxation and interface scoring engine (`pyrosetta`, `openmm`, or `tmol`).
-- `--no-pyrosetta`: Legacy shorthand selecting the `openmm` backend (cannot be combined with `--backend pyrosetta`).
+- `--no-pyrosetta`: Selects `openmm` when used alone. It can accompany `--backend tmol`, which takes precedence. Combining `--no-pyrosetta` with `--backend pyrosetta` is an error.
 - `--debug-pdbs`: Write intermediate PDBs from OpenMM relax (`.debug_deconcat.pdb`, `.debug_pdbfixer.pdb`, `.debug_post_initial_relax.pdb`, `.debug_post_faspr.pdb`)
 - `--no-plots`: Disable saving design trajectory plots (overrides advanced settings).
 - `--no-animations`: Disable saving trajectory animations (overrides advanced settings).
-- `--rank-by {i_pTM,ipSAE}`: Metric to rank final designs by (default: `i_pTM`). Use `ipSAE` to rank by interface predicted Structural Alignment Error instead.
+- `--rank-by {i_pTM,ipSAE}`: Rank accepted designs by the corresponding model average (default `i_pTM`).
 - `--max-attempts N`: Run at most N new trajectory attempts across all lengths (and across all workers in multi-GPU mode), including rejected trajectories. Finished attempts complete downstream processing, then accepted designs are ranked using `--rank-by`, even if the requested design count was not reached. This works with caching on or off, defaults to no attempt cap, and resets for each invocation when resuming.
 - `--attempts-per-length N`: With the trajectory cache enabled, try up to N trajectories at each selected length per visit (default: 5), including the first attempt.
 - `--accepted-per-length N`: With the trajectory cache enabled, move to the next length after a visit reaches N final-filter-accepted designs (default: 1), or its attempt limit.
@@ -207,7 +213,7 @@ You can further control runtime behavior with these flags:
 - `--workers-per-gpu N|auto`: Concurrent design workers per GPU card (`1` by default, or `auto` for memory-bounded packing; env: `BINDCRAFT_WORKERS_PER_GPU`).
 - `--max-workers-per-gpu N`: Maximum concurrent workers per card when packing (default: `8`; env: `BINDCRAFT_MAX_WORKERS_PER_GPU`).
 - `--worker-launch-stagger SECONDS`: Delay between worker launch rungs sharing a card (default: `0`; env: `BINDCRAFT_WORKER_LAUNCH_STAGGER`).
-- `--finalize-only`: Run single-owner atomic ranking (`Accepted/Ranked/` + `final_design_stats.csv`) and update `.campaign_state.json` on an existing output directory without requiring a GPU.
+- `--finalize-only`: Publish `Accepted/Ranked/` and `final_design_stats.csv` under the finalization lock and update `.campaign_state.json` on an existing output directory without requiring a GPU.
 
 Example:
 ```bash
@@ -234,7 +240,7 @@ With caching enabled:
 
 For example, with the default settings, a visit to length 82 advances to 116 after five unsuccessful attempts, or after a trajectory produces at least one final-filter-accepted design.
 
-Resume preserves bins, visited lengths and partial visits when campaign settings and accepted files are unchanged (and is invariant to moving `starting_pdb` or tool/weights directories across host paths as long as filename and bytes match; pre-upgrade single-process checkpoints migrate seamlessly on same-path resume). In multi-GPU mode, the coordinator pins one immutable region count (up to 4 regions) partitioned round-robin across workers (extra workers beyond 4 share regions via `worker_id % bin_count`), and each worker writes its own `.trajectory-schedule.worker{K}.json` checkpoint while ignoring sibling-accepted PDBs rather than resetting history; changing `worker_count` starts fresh per-worker checkpoints while preserving all accepted PDBs on disk. If either limit changes, the current visit is evaluated against the new limits: raising a limit can continue a visit, while lowering one can end it immediately. Older checkpoints are migrated to the selected limits. With caching off, lengths are sampled independently as before, and these two options have no effect. Caching can increase peak memory during validation, and allocators may retain freed memory for reuse.
+Resume preserves bins, visited lengths and partial visits when campaign settings and accepted files are unchanged. The checkpoint identifies the starting PDB by filename and contents and ignores the paths to weights, DSSP and DAlphaBall. Older single-process checkpoints can resume at the original paths. In multi-worker mode, workers derive the same bin count (up to four) from the length range, design goal and worker count. Bins are assigned round-robin, and workers beyond the bin count share bins. Each worker writes a `.trajectory-schedule.worker{K}.json` checkpoint that tolerates sibling additions to `Accepted/`. Changing the worker count invalidates mismatched per-worker checkpoints and preserves accepted PDBs. If either limit changes, the current visit is evaluated against the new limits: raising a limit can continue a visit, while lowering one can end it immediately. Older checkpoints are migrated to the selected limits. With caching off, lengths are sampled independently as before, and these two options have no effect. Caching can increase peak memory during validation, and allocators may retain freed memory for reuse.
 
 **Design-only measurements at one repeated length:**
 
@@ -249,11 +255,11 @@ Each result averages two opposite-order pairs of five-call blocks on ubiquitin w
 
 ## Multi-GPU Execution & Campaign Completion
 
-On multi-GPU Linux CUDA hosts, a single `bindcraft.py` invocation automatically coordinates one design worker per visible GPU without loading JAX or allocating GPU memory in the coordinator process. On single-GPU hosts or Apple Silicon, `bindcraft.py` runs directly in-process with zero coordinator overhead.
+On Linux CUDA, a single `bindcraft.py` invocation plans one design worker per visible GPU by default, subject to the worker limit and remaining trajectory budget. A plan with two or more workers uses a coordinator that stays free of JAX and GPU allocations. A single worker runs directly in-process, as does Apple Silicon. Worker packing can use a coordinator even on one CUDA card.
 
 ### Multi-GPU controls (BindCraft2 setting nomenclature)
 
-The six control names match BindCraft2's multi-GPU settings. Precedence is **CLI flag > `BINDCRAFT_*` environment variable > `advanced_settings` JSON > default** (unlike BindCraft2, which passes these via `--set`, defaults `workers_per_gpu` to `auto`, and does not define `BINDCRAFT_AUTO_MULTI_GPU`, FreeBindCraft exposes direct CLI flags and defaults `workers_per_gpu` to `1`):
+The six control names follow BindCraft2. FreeBindCraft resolves them in this order: **CLI flag > `BINDCRAFT_*` environment variable > advanced settings JSON > default**.
 
 | CLI Flag | `advanced_settings` Key | Environment Variable | Default | Purpose |
 |---|---|---|---|---|
@@ -267,10 +273,10 @@ The six control names match BindCraft2's multi-GPU settings. Precedence is **CLI
 Internal variables (`BINDCRAFT_WORKER_ID`, `BINDCRAFT_WORKER_COUNT`, plus FreeBindCraft coordinator variables `BINDCRAFT_WORKER_GPU`, `BINDCRAFT_COORDINATOR_PID`, and `BINDCRAFT_INVOCATION_ID`) are set by the coordinator for managed child workers. Do not leave `BINDCRAFT_WORKER_ID` set when running standalone; workers require a matching live coordinator and active invocation.
 
 **Coordination & safety guarantees:**
-- **Exclusive campaign ownership & shared atomic budget:** Each top-level invocation holds an exclusive POSIX lock on `<design_path>/.campaign_owner.lock` for its lifetime so concurrent runs cannot clobber live claims. Trajectory claims, `max_trajectories` (counted across all four trajectory folders excluding debug/temp PDBs), `--max-attempts`, and campaign-wide latched rejection-rate checks are coordinated via a file-locked `<design_path>/.campaign_state.json`. Already-complete or already-exhausted resumes finalize immediately on CPU without initializing GPUs or spawning workers.
-- **Collision-free outputs & locked CSV writing:** Trajectory names are reserved atomically across live workers. MPNN sequences are reserved per candidate just before evaluation (`.mpnn_sequences.json`) so early breaks or crashes never burn unevaluated tails. `failure_csv.csv` and `final_design_stats.csv` use POSIX `flock` + atomic temp-file replacement; append-only logs (`trajectory_stats.csv`, `mpnn_design_stats.csv`, and column-reconciled `rejected_mpnn_full_stats.csv`) use POSIX `flock` + `fsync`'d appends with torn-tail recovery, and accepted PDBs are copied atomically.
-- **Per-worker logs & length-bin fan-out:** Worker logs are written to `<design_path>/workers/<pid>_worker_<id>_gpu_<card>.log` and relayed with `[worker N | gpu M]` prefixes (logging both local card index and GPU UUID). With `--trajectory-cache`, the coordinator pins one shared region topology across workers and each worker maintains its own `.trajectory-schedule.worker{K}.json` checkpoint.
-- **Single-owner validated finalization:** Coordinator-managed workers never delete `Accepted/Ranked/` or rewrite `final_design_stats.csv`. Once every worker exits `0` with a valid stop reason, the coordinator stages and validates the complete ranked generation (nonempty regular PDBs matching `mpnn_design_stats.csv`, consecutive ranks `1..N`, byte-identical ranked copies), marks publication in progress, atomically swaps `Accepted/Ranked/` and `final_design_stats.csv` with rollback backup, and commits `finalized: true` last. If any worker crashes or exits without a valid stop condition, the coordinator refuses finalization, marks `.campaign_state.json` as `failed`, and exits non-zero. Use `--finalize-only` to run single-owner ranking on an existing stopped output directory without a GPU.
+- **Exclusive campaign ownership & shared atomic budget:** Each top-level invocation holds an exclusive POSIX lock on `<design_path>/.campaign_owner.lock` for its lifetime so concurrent runs cannot clobber live claims. Trajectory claims, `max_trajectories` (counted across all four trajectory folders excluding debug/temp PDBs), `--max-attempts`, and campaign-wide latched rejection-rate checks are coordinated via a file-locked `<design_path>/.campaign_state.json`. A resume that already meets the design goal, campaign trajectory cap, or enabled low-acceptance criterion finalizes on CPU before GPU discovery. The per-invocation `--max-attempts` budget starts fresh.
+- **Collision-free outputs & locked CSV writing:** Trajectory names are reserved atomically across live workers. MPNN sequences are reserved per candidate just before evaluation (`.mpnn_sequences.json`) so early breaks or crashes never burn unevaluated tails. `failure_csv.csv` and `final_design_stats.csv` use locked file replacement, and accepted PDBs are copied atomically. Trajectory, MPNN and rejection logs use locked, synced appends with torn-tail recovery. Rows align to the on-disk header by name. Migration backs up legacy stats files with rows wider than their header and preserves unmatched overflow in extra columns.
+- **Per-worker logs & length-bin fan-out:** Worker logs are written to `<design_path>/workers/<coordinator_pid>_worker_<id>_gpu_<card>.log` and relayed with `[worker N | gpu M]` prefixes. The launch message includes the local card index and device identifier. With `--trajectory-cache`, workers use the shared length bins and per-worker checkpoints described above.
+- **Single-owner validated finalization:** Coordinator-managed workers never delete `Accepted/Ranked/` or rewrite `final_design_stats.csv`. Once every worker exits `0` with a valid stop reason, the coordinator stages and validates the complete ranked generation (nonempty regular PDBs matching `mpnn_design_stats.csv`, consecutive ranks `1..N`, byte-identical ranked copies), marks publication in progress, publishes `Accepted/Ranked/` and `final_design_stats.csv` in separate filesystem operations under the final CSV lock with rollback backups, and commits `finalized: true` last. If any worker crashes or exits without a valid stop condition, the coordinator refuses finalization, marks `.campaign_state.json` as `failed`, and exits non-zero. Use `--finalize-only` to run single-owner ranking on an existing stopped output directory without a GPU.
 
 Example (any 2–4× GPU node with `tmol` and AF2 trajectory caching — `--gpu-ids all` uses all visible cards, or pass `--gpu-ids 0,1` for a subset):
 ```bash
@@ -283,7 +289,7 @@ python -u ./bindcraft.py \
 
 ### Detecting completion vs. trajectory exhaustion (`.campaign_state.json`)
 
-Both single-GPU and multi-GPU runs maintain an atomic `<design_path>/.campaign_state.json` ledger so external orchestrators and scripts can distinguish goal completion, trajectory exhaustion, and crashes without parsing logs:
+Both single-GPU and multi-GPU runs maintain `<design_path>/.campaign_state.json`. A completed ranking has `status: "completed"` and `finalized: true`. A reported failure has `status: "failed"`. A hard kill can leave the last recorded state as `running` or `finalizing`.
 
 | Outcome | `status` | `stop_reason` | `goal_reached` | `exhausted` | `finalized` | Ranked outputs |
 |---|---|---|---|---|---|---|
@@ -291,8 +297,8 @@ Both single-GPU and multi-GPU runs maintain an atomic `<design_path>/.campaign_s
 | `max_trajectories` exhausted | `"completed"` | `"max_trajectories_reached"` | `false` | `true` | `true` | Partial accepted designs (`0..K`) ranked cleanly (`header-only` CSV if `0`) |
 | `--max-attempts` reached | `"completed"` | `"max_attempts_reached"` | `false` | `true` | `true` | Partial accepted designs (`0..K`) ranked cleanly |
 | Low acceptance rate stop | `"completed"` | `"low_acceptance_rate"` | `false` | `true` | `true` | Partial accepted designs (`0..K`) ranked cleanly |
-| Explicit `--finalize-only` (below target) | `"completed"` | `"manual_finalization"` | `false` | `false` | `true` | Partial accepted designs (`0..K`) ranked cleanly |
-| Publication interrupted mid-swap | `"finalizing"` | `null` | `false` | `false` | `false` | Not yet committed; rerun `--finalize-only` or resume cleanly |
+| Explicit `--finalize-only` (below target, no exhaustion criterion met) | `"completed"` | `"manual_finalization"` | `false` | `false` | `true` | Partial accepted designs (`0..K`) ranked cleanly |
+| Publication interrupted mid-swap | `"finalizing"` | Previous value | Previous value | Previous value | `false` | Rerun `--finalize-only` or resume to publish a complete ranking |
 | Worker crash / signal / unexpected exit | `"failed"` or `"running"` | `"worker_failed"` / `"interrupted"` / `"unexpected_exit"` / `"inventory_invalid"` / `"error"` / `null` | `false` | `false` | `false` | Not marked finalized; safe to recover/resume (`in_flight` reconciles against canonical PDBs; interrupted post-trajectory runs are recorded in `incomplete_downstream_designs`) |
 
 ## Containerized usage (Docker)
@@ -323,7 +329,7 @@ The build downloads the model weights and installs the pinned pip CUDA 12.9
 profile. A GPU is needed only at runtime. Local environments, downloaded
 `params/`, and generated `runs/` are excluded from the build context.
 
-Check JAX gradients and OpenMM CUDA execution in the built image:
+Check JAX gradients, OpenMM CUDA execution, and `tmol` CUDA scoring in the default image:
 ```bash
 docker run --rm --gpus all freebindcraft:gpu \
   python extras/check_linux_installation.py --no-pyrosetta
@@ -416,7 +422,7 @@ python docker_cli.py
 This wizard:
 - Lists local Docker images and lets you choose one (defaults to `freebindcraft:gpu` if present, or enter another local image tag such as `freebindcraft:pyrosetta`)
 - Asks for a single GPU index to expose
-- Prompts for all inputs identical to the local interactive CLI (design type, validated PDB path, output directory auto-created, chains, hotspots, peptide/miniprotein-specific filters and advanced profiles, verbose/plots/animations, PyRosetta, ranking method)
+- Prompts for design type, validated PDB path, output directory, chains, hotspots, filters and advanced profiles, verbose/plots/animations, scoring backend (default `pyrosetta`), and ranking method
 - Writes a target settings JSON into your chosen output directory
 - Launches `docker run --rm -it --gpus device=<idx>` with host paths mounted to identical locations in the container so your paths work unchanged
 
@@ -440,11 +446,11 @@ This repository includes additional scripts and documents in `extras/` to assist
 - `extras/BUGFIX_FILE_DESCRIPTORS.md`: Notes on file descriptor fixes in high-throughput runs.
 - `extras/check_ulimit.sh`: Helper script to check system ulimit and suggest adjustments for many-parallel-file workloads.
 - `extras/compare_interface_metrics_all.py`: Compute interface metrics via PyRosetta (if available), FreeSASA, and Biopython across a folder of PDBs; outputs a combined CSV.
-- `extras/compare_pyrosetta_bypass_scores.py`: Side-by-side comparison of PyRosetta vs Biopython-only metrics for a folder of PDBs.
+- `extras/compare_pyrosetta_bypass_scores.py`: Side-by-side comparison of PyRosetta vs OpenMM-backend interface metrics for a folder of PDBs.
 - `extras/rescore_accepted_with_rosetta.py`: Rescore accepted (Ranked preferred) PDBs from a `--no-pyrosetta` run using PyRosetta, evaluate whether PyRosetta-driven filters would reject each design, and report failing filters. Supports dynamic filters (`default|relaxed|design|custom`), parallel workers, and an optional `--fast-relax` mode to run PyRosetta FastRelax prior to scoring.
 - `extras/test_openmm_relax.py`: Quick test harness for OpenMM and PyRosetta relax routines.
 
-See `extras/README.md` for detailed usage examples and options.
+In v1.0.9, the two comparison scripts and `rescore_accepted_with_rosetta.py` check the PyRosetta binding before loading it. In a fresh process the comparison scripts skip their PyRosetta columns and the rescoring script exits at initialization. See `extras/README.md` for usage examples and options.
 
 ## Contributing
 
@@ -452,7 +458,7 @@ Pull requests are welcome.
 
 ## Known Issues
 
-- OpenMM backend selection: The Linux installer and Docker image select the tested CUDA backend. The Apple Silicon profile uses OpenCL. Relaxation runs in a subprocess for isolation.
+- OpenMM backend selection: The Linux installer and Docker image select the tested CUDA backend. The Apple Silicon profile defaults to OpenCL. Relaxation runs in a fresh subprocess and retries crashes or input-copy fallbacks for up to three attempts in total by default. A final nonzero child exit raises an error. A final input-copy fallback leaves the unrelaxed input as the output PDB.
 - OpenCL JIT "log spam": You may see repeated lines such as "Failed to read file: /tmp/dep-76532a.d" emitted to stdout/stderr during OpenCL kernel builds.
   - Recommend line buffering to keep logs responsive when filtering
     - Combined output (preferred when piping/teeing):

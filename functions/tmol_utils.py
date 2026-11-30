@@ -2,11 +2,14 @@
 
 Uses ``tmol`` (executed in an isolated worker subprocess by default so PyTorch
 does not collide with JAX/Metal/XLA contexts) for FastRelax relaxation,
-``binder_score``, separated ``interface_dG``, ``interface_dG_SASA_ratio``, and
-``interface_interface_hbonds`` / ``interface_hbond_percentage``. All remaining
-metrics (``sc-rs`` shape complementarity, FreeSASA/Biopython SASA metrics,
-interface residue accounting, and ``interface_packstat`` / ``interface_delta_unsat_hbonds``
-placeholders) fall back to ``functions.pr_alternative_utils``.
+``binder_score``, separated ``interface_dG``, ``interface_dG_SASA_ratio``,
+``interface_interface_hbonds`` / ``interface_hbond_percentage``, and ddG-style
+buried unsatisfied interface H-bonds (``interface_delta_unsat_hbonds`` /
+``interface_delta_unsat_hbonds_percentage``). ``interface_packstat`` is emitted
+as ``None`` because PackStat is not computed without PyRosetta. Remaining
+geometry metrics (``sc-rs`` shape complementarity, FreeSASA/Biopython SASA
+metrics, and interface residue accounting) come from
+``functions.pr_alternative_utils``.
 
 Important: This module deliberately performs no top-level ``torch`` or ``tmol``
 imports so importing ``functions`` in the JAX process remains lightweight and free
@@ -23,7 +26,6 @@ import os
 import pathlib
 import selectors
 import shutil
-import string
 import subprocess
 import sys
 import tempfile
@@ -35,9 +37,8 @@ from Bio.PDB import PDBIO, PDBParser, Polypeptide
 from . import pr_alternative_utils as alt
 from .biopython_utils import (
     biopython_align_all_ca,
-    compute_target_segment_lengths,
     merge_chains_into_single,
-    split_chain_into_subchains,
+    prepare_deconcatenated_pdb,
 )
 from .generic_utils import clean_pdb
 from .logging_utils import vprint
@@ -213,6 +214,10 @@ class _PersistentTmolWorker:
                 try:
                     resp = self._send_once(payload, timeout)
                     break
+                except TimeoutError:
+                    # TimeoutError subclasses OSError in Python 3; fail immediately
+                    # rather than waiting through a second full timeout.
+                    raise
                 except (BrokenPipeError, EOFError, OSError) as exc:
                     last_exc = exc
                     if attempt == 0:
@@ -548,46 +553,16 @@ def _restore_residue_bfactors(pdb_file_path, bfactors):
 
 def _prepare_deconcat_pdb(pdb_file_path):
     """Split concatenated chain 'A' into target segments if BINDCRAFT env context requires it."""
-    starting_pdb = os.environ.get("BINDCRAFT_STARTING_PDB", "").strip()
-    target_chains = os.environ.get("BINDCRAFT_TARGET_CHAINS", "").strip()
-    if not (starting_pdb and os.path.isfile(starting_pdb) and target_chains):
-        return pdb_file_path, None, None
-
     try:
-        lengths = compute_target_segment_lengths(starting_pdb, target_chains)
-        if not lengths or sum(1 for length in lengths if length > 0) < 2:
-            return pdb_file_path, None, None
-
-        pool = [c for c in string.ascii_uppercase if c not in ("A", "B")]
-        pool += list("0123456789")
-        pool += list(string.ascii_lowercase)
-        n_segments = len(lengths)
-        if len(pool) < n_segments:
-            raise RuntimeError(f"Insufficient temporary chain IDs for {n_segments} target segments")
-        new_chain_ids = pool[:n_segments]
-
-        with tempfile.NamedTemporaryFile(suffix=".pdb", delete=False) as tf:
-            deconcat_tmp = tf.name
-
-        split_chain_into_subchains(
-            pdb_file_path,
-            source_chain_id="A",
-            subchain_lengths=lengths,
-            new_chain_ids=new_chain_ids,
-            output_path=deconcat_tmp,
+        deconcat_tmp, new_chain_ids, _lengths = prepare_deconcatenated_pdb(
+            pdb_file_path, source_chain_id="A"
         )
-        if not os.path.isfile(deconcat_tmp) or os.path.getsize(deconcat_tmp) == 0:
-            try:
-                if os.path.isfile(deconcat_tmp):
-                    os.remove(deconcat_tmp)
-            except Exception:
-                pass
-            return pdb_file_path, None, None
-
-        return deconcat_tmp, deconcat_tmp, (new_chain_ids, "A")
     except Exception as exc:
         vprint(f"[tmol-Relax] De-concatenation skipped: {exc}")
         return pdb_file_path, None, None
+    if not deconcat_tmp or not new_chain_ids:
+        return pdb_file_path, None, None
+    return deconcat_tmp, deconcat_tmp, (new_chain_ids, "A")
 
 
 def _prepare_single_relax_item(src_pdb, dst_pdb):
@@ -876,10 +851,12 @@ def tmol_score_interface(
 ):
     """Score interface using tmol physics where supported and pr_alternative_utils elsewhere.
 
-    Preserves ``interface_packstat`` (0.65), ``interface_delta_unsat_hbonds`` (1),
-    and ``interface_delta_unsat_hbonds_percentage`` (0.0) placeholders from
-    ``pr_alternative_score_interface``, along with ``sc-rs`` shape complementarity,
-    FreeSASA/Biopython SASA metrics, and Biopython interface residue lists.
+    Computes ``binder_score``, separated ``interface_dG``, ``interface_dG_SASA_ratio``,
+    ``interface_interface_hbonds`` / ``interface_hbond_percentage``, and ddG-style
+    ``interface_delta_unsat_hbonds`` / ``interface_delta_unsat_hbonds_percentage``
+    via ``tmol``. Emits ``interface_packstat = None`` (uncomputed without PyRosetta),
+    and retains ``sc-rs`` shape complementarity, FreeSASA/Biopython SASA metrics,
+    and Biopython interface residue lists from ``pr_alternative_score_interface``.
     """
     t0 = time.time()
     allow_fallback = (not _tmol_no_fallback_enabled()) if fallback_to_alt is None else bool(fallback_to_alt)
@@ -897,10 +874,17 @@ def tmol_score_interface(
         )
     )
 
+    deconcat_tmp = None
     try:
+        src_pdb = os.path.abspath(pdb_file)
+        if str(target_chain) == "A" and str(binder_chain) != "A":
+            work_in, deconcat_tmp, _reconcat_spec = _prepare_deconcat_pdb(src_pdb)
+        else:
+            work_in = src_pdb
+
         if use_subprocess:
             payload = {
-                "input": os.path.abspath(pdb_file),
+                "input": os.path.abspath(work_in),
                 "binder_chain": str(binder_chain),
                 "target_chain": str(target_chain),
                 "pack_separated": bool(pack_separated),
@@ -913,7 +897,7 @@ def tmol_score_interface(
             from . import tmol_worker
 
             tmol_res = tmol_worker.run_tmol_score(
-                pdb_file,
+                work_in,
                 binder_chain=binder_chain,
                 target_chain=target_chain,
                 pack_separated=pack_separated,
@@ -923,26 +907,53 @@ def tmol_score_interface(
             )
 
         _verify_tmol_device(tmol_res, resolved_device)
-        interface_dSASA = float(interface_scores.get("interface_dSASA") or 0.0)
+        raw_dSASA = interface_scores.get("interface_dSASA")
         interface_nres = int(interface_scores.get("interface_nres") or 0)
 
-        binder_score = float(tmol_res["binder_score"])
-        interface_dG = float(tmol_res["interface_dG"])
+        raw_binder_score = tmol_res.get("binder_score")
+        raw_interface_dG = tmol_res.get("interface_dG")
+        binder_score = None if raw_binder_score is None else float(raw_binder_score)
+        interface_dG = None if raw_interface_dG is None else float(raw_interface_dG)
         interface_hbonds = int(tmol_res["interface_interface_hbonds"])
+        interface_unsats = int(tmol_res["interface_delta_unsat_hbonds"])
 
-        dG_sasa_ratio = (interface_dG / interface_dSASA) * 100.0 if interface_dSASA > 0.0 else 0.0
-        hbond_pct = (interface_hbonds / interface_nres) * 100.0 if interface_nres > 0 else 0.0
+        if raw_dSASA is None or interface_dG is None:
+            dG_sasa_ratio = None
+        else:
+            interface_dSASA = float(raw_dSASA)
+            dG_sasa_ratio = (
+                (round((interface_dG / interface_dSASA) * 100.0, 2) + 0.0)
+                if interface_dSASA > 0.0
+                else 0.0
+            )
+        hbond_pct = (
+            (round((interface_hbonds / interface_nres) * 100.0, 2) + 0.0)
+            if interface_nres > 0
+            else None
+        )
+        unsat_pct = (
+            (round((interface_unsats / interface_nres) * 100.0, 2) + 0.0)
+            if interface_nres > 0
+            else None
+        )
 
-        interface_scores["binder_score"] = round(binder_score, 2) + 0.0
-        interface_scores["interface_dG"] = round(interface_dG, 2) + 0.0
-        interface_scores["interface_dG_SASA_ratio"] = round(dG_sasa_ratio, 2) + 0.0
+        interface_scores["binder_score"] = (
+            (round(binder_score, 2) + 0.0) if binder_score is not None else None
+        )
+        interface_scores["interface_dG"] = (
+            (round(interface_dG, 2) + 0.0) if interface_dG is not None else None
+        )
+        interface_scores["interface_dG_SASA_ratio"] = dG_sasa_ratio
+        interface_scores["interface_packstat"] = None
         interface_scores["interface_interface_hbonds"] = interface_hbonds
-        interface_scores["interface_hbond_percentage"] = round(hbond_pct, 2) + 0.0
+        interface_scores["interface_hbond_percentage"] = hbond_pct
+        interface_scores["interface_delta_unsat_hbonds"] = interface_unsats
+        interface_scores["interface_delta_unsat_hbonds_percentage"] = unsat_pct
 
         vprint(
             f"[tmol-Score] Completed {basename} in {time.time()-t0:.2f}s "
             f"(binder_score={interface_scores['binder_score']}, dG={interface_scores['interface_dG']}, "
-            f"hbonds={interface_hbonds}, mps_offload={tmol_res.get('mps_offload')})"
+            f"hbonds={interface_hbonds}, unsats={interface_unsats}, mps_offload={tmol_res.get('mps_offload')})"
         )
         return interface_scores, interface_AA, interface_residues_pdb_ids_str
     except Exception as exc:
@@ -950,6 +961,12 @@ def tmol_score_interface(
             raise
         print(f"[tmol-Score] WARN: tmol scoring failed for {basename} ({exc}); falling back to alternative placeholders.")
         return interface_scores, interface_AA, interface_residues_pdb_ids_str
+    finally:
+        if deconcat_tmp and os.path.isfile(deconcat_tmp):
+            try:
+                os.remove(deconcat_tmp)
+            except Exception:
+                pass
 
 
 def tmol_score_interface_subprocess(pdb_file, binder_chain="B", **kwargs):

@@ -73,28 +73,62 @@ class TestTrajectoryIpsaePropagation(unittest.TestCase):
         self.assertIsNone(af_model._tmp["best"]["aux"]["log"]["ipSAE"])
 
     def test_bindcraft_preserves_ipsae_when_present_only_in_aux_log(self):
+        """Extract the trajectory_metrics AST statements from bindcraft.py and verify behavioral rounding."""
         source = (ROOT / "bindcraft.py").read_text(encoding="utf-8")
-        lines = source.splitlines()
-        start = next(
-            i for i, line in enumerate(lines)
-            if 'trajectory_metrics = copy_dict(trajectory._tmp["best"]["aux"]["log"])' in line
-        )
-        # Dedent the 4 lines: copy_dict, fallback merge, rounding
-        snippet_lines = [
-            lines[start].lstrip(),
-            lines[start + 1].lstrip(),
-            "    " + lines[start + 2].lstrip(),
-            next(line.lstrip() for line in lines[start : start + 10] if "round(v, 2)" in line),
-        ]
-        code = compile("\n".join(snippet_lines), "bindcraft_metrics", "exec")
+        tree = ast.parse(source)
+
+        extracted_stmts = None
+        for node in ast.walk(tree):
+            body = getattr(node, "body", None)
+            if not isinstance(body, list):
+                continue
+            for idx, stmt in enumerate(body):
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and stmt.targets[0].id == "trajectory_metrics"
+                    and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Name)
+                    and stmt.value.func.id == "copy_dict"
+                ):
+                    # Collect statements through the subsequent trajectory_metrics rounding assignment
+                    block = [stmt]
+                    for follow in body[idx + 1 : idx + 8]:
+                        if (
+                            isinstance(follow, ast.Assign)
+                            and len(follow.targets) == 1
+                            and isinstance(follow.targets[0], ast.Name)
+                            and follow.targets[0].id == "trajectory_pdb"
+                        ):
+                            continue
+                        block.append(follow)
+                        if (
+                            isinstance(follow, ast.Assign)
+                            and len(follow.targets) == 1
+                            and isinstance(follow.targets[0], ast.Name)
+                            and follow.targets[0].id == "trajectory_metrics"
+                        ):
+                            extracted_stmts = block
+                            break
+                    break
+            if extracted_stmts is not None:
+                break
+
+        self.assertIsNotNone(extracted_stmts, "Could not locate trajectory_metrics block in bindcraft.py")
+        mod = ast.Module(body=extracted_stmts, type_ignores=[])
+        ast.fix_missing_locations(mod)
+        code = compile(mod, str(ROOT / "bindcraft.py"), "exec")
+
         trajectory = types.SimpleNamespace(
-            aux={"log": {"ipSAE": 0.7512}},
+            aux={"log": {"ipSAE": 0.75126}},
             _tmp={"best": {"aux": {"log": {"plddt": 0.923, "i_ptm": 0.871}}}},
         )
         ns = {"trajectory": trajectory, "copy_dict": dict}
         exec(code, ns)
 
-        self.assertEqual(ns["trajectory_metrics"]["ipSAE"], 0.75)
+        self.assertEqual(ns["trajectory_metrics"]["ipSAE"], 0.7513)
+        self.assertEqual(ns["trajectory_metrics"]["plddt"], 0.92)
         self.assertEqual(ns["trajectory_metrics"]["i_ptm"], 0.87)
 
 

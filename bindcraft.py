@@ -8,6 +8,7 @@ import gc
 import importlib.util
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -1129,8 +1130,8 @@ try:
                     trajectory_metrics["ipSAE"] = trajectory.aux["log"]["ipSAE"]
                 trajectory_pdb = os.path.join(design_paths["Trajectory"], design_name + ".pdb")
 
-                # round the metrics to two decimal places
-                trajectory_metrics = {k: round(v, 2) if isinstance(v, float) else v for k, v in trajectory_metrics.items()}
+                # round the metrics to two decimal places (preserve 4 decimals for ipSAE)
+                trajectory_metrics = {k: (round(v, 4) if k == 'ipSAE' else round(v, 2)) if isinstance(v, float) else v for k, v in trajectory_metrics.items()}
 
                 # time trajectory
                 trajectory_time = time.time() - trajectory_start_time
@@ -1158,11 +1159,11 @@ try:
                     num_clashes_trajectory = calculate_clash_score(trajectory_pdb)
                     num_clashes_relaxed = calculate_clash_score(trajectory_relaxed)
 
-                    # secondary structure content of starting trajectory binder and interface
-                    trajectory_alpha, trajectory_beta, trajectory_loops, trajectory_alpha_interface, trajectory_beta_interface, trajectory_loops_interface, trajectory_i_plddt, trajectory_ss_plddt = calc_ss_percentage(trajectory_pdb, advanced_settings, binder_chain)
-
-                    # analyze interface scores for relaxed af2 trajectory
+                    # analyze interface scores for relaxed af2 trajectory first so secondary structure uses matching interface residues
                     trajectory_interface_scores, trajectory_interface_AA, trajectory_interface_residues = score_interface(trajectory_relaxed, binder_chain, use_pyrosetta=use_pyrosetta, backend=scoring_backend)
+
+                    # secondary structure content of starting trajectory binder and interface
+                    trajectory_alpha, trajectory_beta, trajectory_loops, trajectory_alpha_interface, trajectory_beta_interface, trajectory_loops_interface, trajectory_i_plddt, trajectory_ss_plddt = calc_ss_percentage(trajectory_pdb, advanced_settings, binder_chain, interface_residues=trajectory_interface_residues)
 
                     # analyze sequence
                     traj_seq_notes = validate_design_sequence(trajectory_sequence, num_clashes_relaxed, advanced_settings)
@@ -1181,7 +1182,7 @@ try:
                                         trajectory_interface_scores['interface_hbond_percentage'], trajectory_interface_scores['interface_delta_unsat_hbonds'], trajectory_interface_scores['interface_delta_unsat_hbonds_percentage'],
                                         trajectory_alpha_interface, trajectory_beta_interface, trajectory_loops_interface, trajectory_alpha, trajectory_beta, trajectory_loops, trajectory_interface_AA, trajectory_target_rmsd, 
                                         trajectory_time_text, traj_seq_notes, settings_file, filters_file, advanced_file]
-                    insert_data(trajectory_csv, trajectory_data)
+                    insert_data(trajectory_csv, trajectory_data, globals().get("trajectory_labels"))
 
                     # Skip MPNN optimization if no interface residues (no hotspot contact)
                     if not trajectory_interface_residues:
@@ -1289,6 +1290,20 @@ try:
 
                                     if advanced_settings["save_mpnn_fasta"] is True:
                                         save_fasta(mpnn_design_name, mpnn_sequence['seq'], design_paths)
+
+                                    # Remove stale partial PDBs left on disk by a prior crashed attempt for this
+                                    # uncommitted candidate so complex/monomer prediction populates fresh stats.
+                                    # Only ignore FileNotFoundError; propagate permission/IO errors so a stale PDB
+                                    # can never be silently paired with a new sequence.
+                                    for model_num in prediction_models:
+                                        for stale_dir_key in ("MPNN", "MPNN/Relaxed", "MPNN/Binder"):
+                                            stale_dir = design_paths.get(stale_dir_key)
+                                            if stale_dir:
+                                                stale_pdb = os.path.join(stale_dir, f"{mpnn_design_name}_model{model_num+1}.pdb")
+                                                try:
+                                                    os.remove(stale_pdb)
+                                                except FileNotFoundError:
+                                                    pass
                                     
                                     ### Predict mpnn redesigned binder complex using masked templates
                                     mpnn_complex_statistics, pass_af2_filters, early_filter_details = predict_binder_complex(complex_prediction_model,
@@ -1309,6 +1324,7 @@ try:
                                         continue
 
                                     # calculate statistics for each model individually
+                                    mpnn_interface_residues_by_model = {}
                                     for model_num in prediction_models:
                                         mpnn_design_pdb = os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb")
                                         mpnn_design_relaxed = os.path.join(design_paths["MPNN/Relaxed"], f"{mpnn_design_name}_model{model_num+1}.pdb")
@@ -1320,9 +1336,10 @@ try:
 
                                             # analyze interface scores for relaxed af2 trajectory
                                             mpnn_interface_scores, mpnn_interface_AA, mpnn_interface_residues = score_interface(mpnn_design_relaxed, binder_chain, use_pyrosetta=use_pyrosetta, backend=scoring_backend)
+                                            mpnn_interface_residues_by_model[model_num + 1] = mpnn_interface_residues
 
-                                            # secondary structure content of starting trajectory binder
-                                            mpnn_alpha, mpnn_beta, mpnn_loops, mpnn_alpha_interface, mpnn_beta_interface, mpnn_loops_interface, mpnn_i_plddt, mpnn_ss_plddt = calc_ss_percentage(mpnn_design_pdb, advanced_settings, binder_chain)
+                                            # secondary structure content of starting trajectory binder using matching relaxed interface residues
+                                            mpnn_alpha, mpnn_beta, mpnn_loops, mpnn_alpha_interface, mpnn_beta_interface, mpnn_loops_interface, mpnn_i_plddt, mpnn_ss_plddt = calc_ss_percentage(mpnn_design_pdb, advanced_settings, binder_chain, interface_residues=mpnn_interface_residues)
                                             
                                             # unaligned RMSD calculate to determine if binder is in the designed binding site
                                             rmsd_site = unaligned_rmsd(trajectory_pdb, mpnn_design_pdb, binder_chain, binder_chain, use_pyrosetta=use_pyrosetta, backend=scoring_backend)
@@ -1331,7 +1348,7 @@ try:
                                             target_rmsd = target_pdb_rmsd(mpnn_design_pdb, target_settings["starting_pdb"], target_settings["chains"])
 
                                             # add the additional statistics to the mpnn_complex_statistics dictionary
-                                            mpnn_complex_statistics[model_num+1].update({
+                                            mpnn_complex_statistics.setdefault(model_num + 1, {}).update({
                                                 'i_pLDDT': mpnn_i_plddt,
                                                 'ss_pLDDT': mpnn_ss_plddt,
                                                 'Unrelaxed_Clashes': num_clashes_mpnn,
@@ -1388,17 +1405,18 @@ try:
                                     # extract RMSDs of binder to the original trajectory
                                     for model_num in prediction_models:
                                         mpnn_binder_pdb = os.path.join(design_paths["MPNN/Binder"], f"{mpnn_design_name}_model{model_num+1}.pdb")
+                                        rmsd_binder = None
 
                                         if os.path.exists(mpnn_binder_pdb):
                                             rmsd_binder = unaligned_rmsd(trajectory_pdb, mpnn_binder_pdb, binder_chain, "A", use_pyrosetta=use_pyrosetta, backend=scoring_backend)
 
                                         # append to statistics
-                                        binder_statistics[model_num+1].update({
+                                        binder_statistics.setdefault(model_num + 1, {}).update({
                                                 'Binder_RMSD': rmsd_binder
                                             })
 
                                         # save space by removing binder monomer models?
-                                        if advanced_settings["remove_binder_monomer"]:
+                                        if advanced_settings["remove_binder_monomer"] and os.path.exists(mpnn_binder_pdb):
                                             os.remove(mpnn_binder_pdb)
 
                                     # calculate binder averages
@@ -1412,15 +1430,41 @@ try:
                                     elapsed_mpnn_text = f"{'%d hours, %d minutes, %d seconds' % (int(mpnn_end_time // 3600), int((mpnn_end_time % 3600) // 60), int(mpnn_end_time % 60))}"
 
 
-                                    # Insert statistics about MPNN design into CSV, will return None if corresponding model does note exist
+                                    # Insert statistics about MPNN design into CSV, will return None if corresponding model does not exist
                                     model_numbers = range(1, 6)
                                     statistics_labels = ['pLDDT', 'pTM', 'i_pTM', 'pAE', 'i_pAE', 'ipSAE', 'i_pLDDT', 'ss_pLDDT', 'Unrelaxed_Clashes', 'Relaxed_Clashes', 'Binder_Energy_Score', 'Surface_Hydrophobicity',
                                                         'ShapeComplementarity', 'PackStat', 'dG', 'dSASA', 'dG/dSASA', 'Interface_SASA_%', 'Interface_Hydrophobicity', 'n_InterfaceResidues', 'n_InterfaceHbonds', 'InterfaceHbondsPercentage',
                                                         'n_InterfaceUnsatHbonds', 'InterfaceUnsatHbondsPercentage', 'Interface_Helix%', 'Interface_BetaSheet%', 'Interface_Loop%', 'Binder_Helix%',
                                                         'Binder_BetaSheet%', 'Binder_Loop%', 'InterfaceAAs', 'Hotspot_RMSD', 'Target_RMSD']
 
+                                    # Determine winning model number by pLDDT across ALL executed models (1..5)
+                                    # BEFORE building mpnn_data so InterfaceResidues matches the winning model PDB.
+                                    _math_mod = globals().get("math") or __import__("math")
+                                    plddt_by_model = {}
+                                    for model in model_numbers:
+                                        raw_plddt = mpnn_complex_statistics.get(model, {}).get('pLDDT')
+                                        if raw_plddt is None or isinstance(raw_plddt, bool):
+                                            continue
+                                        try:
+                                            val_plddt = float(raw_plddt)
+                                        except (TypeError, ValueError):
+                                            continue
+                                        if _math_mod.isfinite(val_plddt):
+                                            plddt_by_model[model] = val_plddt
+                                    if not plddt_by_model:
+                                        warnings.warn(
+                                            f"No model produced a finite pLDDT for {mpnn_design_name}; skipping corrupted candidate without committing.",
+                                            RuntimeWarning,
+                                        )
+                                        print(f"Warning: No model produced a finite pLDDT for {mpnn_design_name}; skipping candidate.")
+                                        mpnn_n += 1
+                                        continue
+                                    best_model_number = max(plddt_by_model, key=plddt_by_model.get)
+                                    best_model_pdb = os.path.join(design_paths["MPNN/Relaxed"], f"{mpnn_design_name}_model{best_model_number}.pdb")
+                                    best_mpnn_interface_residues = mpnn_interface_residues_by_model.get(best_model_number, "")
+
                                     # Initialize mpnn_data with the non-statistical data
-                                    mpnn_data = [mpnn_design_name, advanced_settings["design_algorithm"], length, seed, helicity_value, target_settings["target_hotspot_residues"], mpnn_sequence['seq'], mpnn_interface_residues, mpnn_score, mpnn_seqid]
+                                    mpnn_data = [mpnn_design_name, advanced_settings["design_algorithm"], length, seed, helicity_value, target_settings["target_hotspot_residues"], mpnn_sequence['seq'], best_mpnn_interface_residues, mpnn_score, mpnn_seqid]
 
                                     # Add the statistical data for mpnn_complex
                                     for label in statistics_labels:
@@ -1438,17 +1482,7 @@ try:
                                     mpnn_data.extend([elapsed_mpnn_text, seq_notes, settings_file, filters_file, advanced_file])
 
                                     # insert data into csv
-                                    insert_data(mpnn_csv, mpnn_data)
-
-                                    # find best model number by pLDDT
-                                    plddt_values = {i: mpnn_data[i] for i in range(11, 15) if mpnn_data[i] is not None}
-
-                                    # Find the key with the highest value
-                                    highest_plddt_key = int(max(plddt_values, key=plddt_values.get))
-
-                                    # Output the number part of the key
-                                    best_model_number = highest_plddt_key - 10
-                                    best_model_pdb = os.path.join(design_paths["MPNN/Relaxed"], f"{mpnn_design_name}_model{best_model_number}.pdb")
+                                    insert_data(mpnn_csv, mpnn_data, design_labels or None)
 
                                     # run design data against filter thresholds
                                     filter_conditions = check_filters(mpnn_data, design_labels, filters)

@@ -297,9 +297,9 @@ def create_dataframe(csv_file, columns):
         vprint(f"[GenUtils] Created CSV {csv_file} in {time.time()-t0:.2f}s")
 
 # insert row of statistics into csv
-def insert_data(csv_file, data_array):
+def insert_data(csv_file, data_array, columns=None):
     t0 = time.time()
-    locked_append_csv_row(csv_file, data_array)
+    locked_append_csv_row(csv_file, data_array, columns=columns)
     vprint(f"[GenUtils] Appended row to {csv_file} in {time.time()-t0:.2f}s")
 
 # save generated sequence
@@ -328,43 +328,62 @@ def zip_and_empty_folder(folder_path, extension):
 
 # calculate averages for statistics
 def calculate_averages(statistics, handle_aa=False):
-    # Initialize a dictionary to hold the sums of each statistic
+    # Track per-metric sums and counts of valid finite numeric values
     sums = {}
-    # Initialize a dictionary to hold the sums of each amino acid count
+    counts = {}
+    # Track amino acid sums and valid model count for InterfaceAAs
     aa_sums = {}
+    aa_model_count = 0
 
     # Iterate over the model numbers
     for model_num in range(1, 6):  # assumes models are numbered 1 through 5
-        # Check if the model's data exists
         if model_num in statistics:
-            # Get the model's statistics
             model_stats = statistics[model_num]
-            # For each statistic, add its value to the sum
+            if not isinstance(model_stats, dict):
+                continue
             for stat, value in model_stats.items():
-                # If this is the first time we've seen this statistic, initialize its sum to 0
-                if stat not in sums:
-                    sums[stat] = 0
-
-                if value is None:
-                    value = 0
-
-                # If the statistic is mpnn_interface_AA and we're supposed to handle it separately, do so
                 if handle_aa and stat == 'InterfaceAAs':
-                    for aa, count in value.items():
-                        # If this is the first time we've seen this amino acid, initialize its sum to 0
-                        if aa not in aa_sums:
-                            aa_sums[aa] = 0
-                        aa_sums[aa] += count
-                else:
-                    sums[stat] += value
+                    if isinstance(value, dict):
+                        aa_model_count += 1
+                        for aa, count in value.items():
+                            if (
+                                isinstance(count, (int, float, np.number))
+                                and not isinstance(count, bool)
+                            ):
+                                fval = float(count)
+                                if math.isfinite(fval):
+                                    aa_sums[aa] = aa_sums.get(aa, 0.0) + fval
+                    continue
 
-    # Now that we have the sums, we can calculate the averages
-    averages = {stat: round(total / len(statistics), 2) for stat, total in sums.items()}
+                sums.setdefault(stat, 0.0)
+                counts.setdefault(stat, 0)
+                if (
+                    value is not None
+                    and isinstance(value, (int, float, np.number))
+                    and not isinstance(value, bool)
+                ):
+                    fval = float(value)
+                    if math.isfinite(fval):
+                        sums[stat] += fval
+                        counts[stat] += 1
 
-    # If we're handling aa counts, calculate their averages
+    averages = {}
+    for stat, total in sums.items():
+        cnt = counts[stat]
+        if cnt == 0:
+            averages[stat] = None
+        else:
+            digits = 4 if stat == 'ipSAE' else 2
+            averages[stat] = round(total / cnt, digits)
+
+    # If we're handling aa counts, calculate their averages across valid dict models
     if handle_aa:
-        aa_averages = {aa: round(total / len(statistics),2) for aa, total in aa_sums.items()}
-        averages['InterfaceAAs'] = aa_averages
+        if aa_model_count > 0:
+            averages['InterfaceAAs'] = {
+                aa: round(total / aa_model_count, 2) for aa, total in aa_sums.items()
+            }
+        else:
+            averages['InterfaceAAs'] = None
 
     return averages
 
@@ -379,28 +398,44 @@ def check_filters(mpnn_data, design_labels, filters):
     for label, conditions in filters.items():
         # special conditions for interface amino acid counts
         if label == 'Average_InterfaceAAs' or label == '1_InterfaceAAs' or label == '2_InterfaceAAs' or label == '3_InterfaceAAs' or label == '4_InterfaceAAs' or label == '5_InterfaceAAs':
+            aa_values = mpnn_dict.get(label)
+            if aa_values is None:
+                continue
+            if not isinstance(aa_values, dict):
+                for aa, aa_conditions in conditions.items():
+                    if aa_conditions["threshold"] is not None:
+                        unmet_conditions.append(f"{label}_{aa}")
+                continue
             for aa, aa_conditions in conditions.items():
-                if mpnn_dict.get(label) is None:
+                threshold = aa_conditions["threshold"]
+                if threshold is None:
                     continue
-                value = mpnn_dict.get(label).get(aa)
-                if value is None or aa_conditions["threshold"] is None:
+                value = aa_values.get(aa)
+                if value is None:
+                    continue
+                if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+                    unmet_conditions.append(f"{label}_{aa}")
                     continue
                 if aa_conditions["higher"]:
-                    if value < aa_conditions["threshold"]:
+                    if value < threshold:
                         unmet_conditions.append(f"{label}_{aa}")
                 else:
-                    if value > aa_conditions["threshold"]:
+                    if value > threshold:
                         unmet_conditions.append(f"{label}_{aa}")
         else:
-            # if no threshold, then skip
+            # if no threshold or honest unavailable None, skip
+            threshold = conditions["threshold"]
             value = mpnn_dict.get(label)
-            if value is None or conditions["threshold"] is None:
+            if value is None or threshold is None:
+                continue
+            if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+                unmet_conditions.append(label)
                 continue
             if conditions["higher"]:
-                if value < conditions["threshold"]:
+                if value < threshold:
                     unmet_conditions.append(label)
             else:
-                if value > conditions["threshold"]:
+                if value > threshold:
                     unmet_conditions.append(label)
 
     # if all filters are passed then return True
