@@ -557,7 +557,7 @@
     },
     "5_InterfaceUnsatHbondsPercentage": {
         "threshold": null,
-        "higher": true
+        "higher": false
     },
     "Average_Interface_Helix%": {
         "threshold": null,

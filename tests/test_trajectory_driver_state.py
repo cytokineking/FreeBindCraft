@@ -149,7 +149,7 @@ class DriverHarness:
             design_models=[0], prediction_models=[0], multimer_validation=False, use_pyrosetta=False,
             check_accepted_designs=check_goal, check_n_trajectories=check_trajectories,
             load_helicity=lambda settings:0, binder_hallucination=binder, pr_relax=lambda *a,**k:None,
-            calculate_clash_score=lambda *a:0, calc_ss_percentage=lambda *a:(0,0,0,0,0,0,0,0),
+            calculate_clash_score=lambda *a:0, calc_ss_percentage=lambda *a,**k:(0,0,0,0,0,0,0,0),
             score_interface=interface, validate_design_sequence=lambda *a:'', target_pdb_rmsd=lambda *a:0,
             insert_data=lambda *a:None, mpnn_gen_sequence=mpnn,
             mk_afdesign_model=lambda **k:(self.af_builds.append(k.get('protocol')), FakeModel())[1],

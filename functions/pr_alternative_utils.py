@@ -56,6 +56,7 @@ Rationale:
 """
 
 import gc
+import math
 import sys
 import shutil
 import copy
@@ -67,10 +68,11 @@ import contextlib
 import time
 import pathlib
 from itertools import zip_longest
+import numpy as np
 from .generic_utils import clean_pdb
 from .logging_utils import vprint
-from .biopython_utils import hotspot_residues, biopython_align_all_ca
-from .biopython_utils import compute_target_segment_lengths
+from .biopython_utils import hotspot_residues, biopython_align_all_ca, resolve_target_chains
+from .biopython_utils import compute_target_segment_lengths, prepare_deconcatenated_pdb
 from .biopython_utils import compute_target_chain_lengths, split_chain_into_subchains, merge_chains_into_single
 
 # OpenMM imports
@@ -104,11 +106,11 @@ HYDROPHOBIC_AA_SET = set("ACFGILMPVWY")
 # Shape complementarity
 ########################################################
 
-def _calculate_shape_complementarity(pdb_file_path, binder_chain="B", target_chain="A", distance=4.0):
+def _calculate_shape_complementarity(pdb_file_path, binder_chain="B", target_chain=None, distance=4.0):
     """
     Calculate shape complementarity using sc-rs CLI when available.
     Looks first for a local binary placed next to this module (e.g., 'functions/sc' or 'functions/sc-rs').
-    Falls back to a conservative placeholder (0.70) if sc-rs is not installed or fails.
+    Logs a warning and returns None if sc-rs is not installed or fails, rather than fabricating a score.
 
     Parameters
     ----------
@@ -116,20 +118,41 @@ def _calculate_shape_complementarity(pdb_file_path, binder_chain="B", target_cha
         Path to the PDB file containing the complex
     binder_chain : str
         Chain ID of the binder (default: "B")
-    target_chain : str
-        Chain ID of the target (default: "A")
+    target_chain : str or iterable[str] or None
+        Chain ID(s) of the target (default: None -> all non-binder chains)
     distance : float
         Unused here; retained for API compatibility
 
     Returns
     -------
-    float
-        Shape complementarity in [0, 1]
+    float or None
+        Shape complementarity in [0, 1], or None if sc-rs is unavailable or fails.
     """
+    basename = os.path.basename(pdb_file_path)
     try:
         start_time = time.time()
-        basename = os.path.basename(pdb_file_path)
-        vprint(f"[SC-RS] Initiating shape complementarity for {basename} (target={target_chain}, binder={binder_chain})")
+        avail_chains = []
+        try:
+            with open(pdb_file_path, 'r') as fh:
+                for ln in fh:
+                    if ln.startswith(('ATOM', 'HETATM')) and len(ln) >= 22:
+                        ch = ln[21:22]
+                        if ch not in avail_chains:
+                            avail_chains.append(ch)
+        except Exception:
+            avail_chains = []
+        if avail_chains:
+            resolved_targets = resolve_target_chains(avail_chains, binder_chain=binder_chain, target_chain=target_chain)
+        elif target_chain is not None:
+            resolved_targets = [str(target_chain)]
+        else:
+            resolved_targets = ["A"]
+        if not resolved_targets:
+            print(f"[SC-RS] WARN: No target chain resolved for {basename}; returning None for ShapeComplementarity.")
+            return None
+        sc_target_arg = resolved_targets[0] if len(resolved_targets) == 1 else ",".join(resolved_targets)
+
+        vprint(f"[SC-RS] Initiating shape complementarity for {basename} (target={sc_target_arg}, binder={binder_chain})")
         # Explicit overrides take precedence over the bundled Linux executable.
         module_dir = os.path.dirname(os.path.abspath(__file__))
         local_candidates = [
@@ -151,14 +174,13 @@ def _calculate_shape_complementarity(pdb_file_path, binder_chain="B", target_cha
                 break
 
         if sc_bin is None:
-            # Fallback to placeholder if not found
-            vprint(f"[SC-RS] Binary not found; using placeholder value 0.70 for {basename}")
-            return 0.70
+            print(f"[SC-RS] WARN: sc-rs binary not found for {basename}; returning None for ShapeComplementarity.")
+            return None
         else:
             vprint(f"[SC-RS] Using binary: {sc_bin}")
 
         # sc-rs CLI: sc <pdb> <chainA> <chainB> --json; SC is symmetric, pass target first for clarity
-        cmd = [sc_bin, pdb_file_path, str(target_chain), str(binder_chain), '--json']
+        cmd = [sc_bin, pdb_file_path, str(sc_target_arg), str(binder_chain), '--json']
         proc = subprocess.run(
             cmd,
             check=True,
@@ -168,8 +190,8 @@ def _calculate_shape_complementarity(pdb_file_path, binder_chain="B", target_cha
         )
         stdout = (proc.stdout or '').strip()
         if not stdout:
-            vprint(f"[SC-RS] Empty output; using placeholder 0.70 for {basename}")
-            return 0.70
+            print(f"[SC-RS] WARN: sc-rs returned empty output for {basename}; returning None for ShapeComplementarity.")
+            return None
 
         # Parse JSON strictly, else try to extract from mixed output
         try:
@@ -189,22 +211,21 @@ def _calculate_shape_complementarity(pdb_file_path, binder_chain="B", target_cha
                 sc_key = 'sc' if 'sc' in payload else ('sc_value' if 'sc_value' in payload else None)
                 if sc_key is not None:
                     sc_val = float(payload[sc_key])
-                    if 0.0 <= sc_val <= 1.0:
+                    if math.isfinite(sc_val) and 0.0 <= sc_val <= 1.0:
                         elapsed = time.time() - start_time
                         vprint(f"[SC-RS] Completed for {basename}: SC={sc_val:.2f} in {elapsed:.2f}s")
                         return sc_val
             except Exception:
                 pass
+        print(f"[SC-RS] WARN: Unable to parse valid SC value from sc-rs output for {basename}; returning None.")
     except subprocess.TimeoutExpired:
-        print(f"[SC-RS] ERROR: sc-rs timed out for {os.path.basename(pdb_file_path)}")
+        print(f"[SC-RS] WARN: sc-rs timed out for {basename}; returning None for ShapeComplementarity.")
     except subprocess.CalledProcessError as e:
-        print(f"[SC-RS] ERROR running sc-rs: {e}. stderr: {getattr(e, 'stderr', '')}")
+        print(f"[SC-RS] WARN: sc-rs failed for {basename} (rc={e.returncode}): {getattr(e, 'stderr', '')}; returning None.")
     except Exception as e:
-        print(f"[SC-RS] WARN: Failed to compute SC for {pdb_file_path}: {e}")
+        print(f"[SC-RS] WARN: Failed to compute SC for {basename}: {e}; returning None.")
 
-    # Fallback to placeholder to keep pipelines running
-    vprint(f"[SC-RS] Fallback placeholder 0.70 for {os.path.basename(pdb_file_path)}")
-    return 0.70
+    return None
 
 ########################################################
 # SASA / Surface hydrophobicity
@@ -213,24 +234,41 @@ def _calculate_shape_complementarity(pdb_file_path, binder_chain="B", target_cha
 @contextlib.contextmanager
 def _suppress_freesasa_warnings():
     """Temporarily redirect OS-level stderr (fd=2) to suppress FreeSASA warnings."""
+    devnull_fd = None
+    saved_stderr_fd = None
     try:
         devnull_fd = os.open(os.devnull, os.O_WRONLY)
         saved_stderr_fd = os.dup(2)
         os.dup2(devnull_fd, 2)
         os.close(devnull_fd)
-        try:
-            yield
-        finally:
-            os.dup2(saved_stderr_fd, 2)
-            os.close(saved_stderr_fd)
+        devnull_fd = None
     except Exception:
-        # Fallback: no suppression
+        if devnull_fd is not None:
+            try:
+                os.close(devnull_fd)
+            except Exception:
+                pass
+            devnull_fd = None
+        if saved_stderr_fd is not None:
+            try:
+                os.close(saved_stderr_fd)
+            except Exception:
+                pass
+            saved_stderr_fd = None
+    try:
         yield
+    finally:
+        if saved_stderr_fd is not None:
+            try:
+                os.dup2(saved_stderr_fd, 2)
+                os.close(saved_stderr_fd)
+            except Exception:
+                pass
 
 def _chain_total_sasa(chain_entity):
     return sum(getattr(atom, "sasa", 0.0) for atom in chain_entity.get_atoms())
 
-def _compute_sasa_metrics(pdb_file_path, binder_chain="B", target_chain="A"):
+def _compute_sasa_metrics(pdb_file_path, binder_chain="B", target_chain=None):
     """
     Compute SASA-derived metrics needed for interface scoring using Biopython.
 
@@ -253,6 +291,8 @@ def _compute_sasa_metrics(pdb_file_path, binder_chain="B", target_chain="A"):
         # Compute atom-level SASA for the entire complex
         complex_structure = parser.get_structure('complex', pdb_file_path)
         complex_model = complex_structure[0]
+        target_chains = resolve_target_chains(complex_model, binder_chain=binder_chain, target_chain=target_chain)
+
         sr_complex = ShrakeRupley(probe_radius=1.40, n_points=960, radii_dict=R_CHOTHIA)
         sr_complex.compute(complex_model, level='A')
 
@@ -261,10 +301,9 @@ def _compute_sasa_metrics(pdb_file_path, binder_chain="B", target_chain="A"):
             binder_chain_in_complex = complex_model[binder_chain]
             binder_sasa_in_complex = _chain_total_sasa(binder_chain_in_complex)
         
-        # Target chain SASA within complex
-        if target_chain in complex_model:
-            target_chain_in_complex = complex_model[target_chain]
-            target_sasa_in_complex = _chain_total_sasa(target_chain_in_complex)
+        # Target chain(s) SASA within complex
+        if target_chains:
+            target_sasa_in_complex = sum(_chain_total_sasa(complex_model[cid]) for cid in target_chains)
 
         # Binder monomer SASA and surface hydrophobicity fraction (area-based)
         if binder_chain in complex_model:
@@ -293,27 +332,22 @@ def _compute_sasa_metrics(pdb_file_path, binder_chain="B", target_chain="A"):
         else:
             surface_hydrophobicity_fraction = 0.0
 
-        # Target monomer SASA
-        if target_chain in complex_model:
+        # Target monomer SASA across all target chains together (preserving intra-target interfaces)
+        if target_chains:
             target_only_structure = Structure.Structure('target_only')
             target_only_model = Model.Model(0)
-            target_only_chain = copy.deepcopy(complex_model[target_chain])
-            target_only_model.add(target_only_chain)
+            for cid in target_chains:
+                target_only_model.add(copy.deepcopy(complex_model[cid]))
             target_only_structure.add(target_only_model)
             sr_target_mono = ShrakeRupley(probe_radius=1.40, n_points=960, radii_dict=R_CHOTHIA)
             sr_target_mono.compute(target_only_model, level='A')
-            target_sasa_monomer = _chain_total_sasa(target_only_chain)
+            target_sasa_monomer = sum(_chain_total_sasa(target_only_model[cid]) for cid in target_chains)
 
         elapsed = time.time() - t0
         vprint(f"[SASA-Biopython] Completed for {basename} in {elapsed:.2f}s")
     except Exception as e_sasa:
-        print(f"[Biopython-SASA] ERROR for {pdb_file_path}: {e_sasa}")
-        # Fallbacks chosen to match original behavior
-        surface_hydrophobicity_fraction = 0.30
-        binder_sasa_in_complex = 0.0
-        binder_sasa_monomer = 0.0
-        target_sasa_in_complex = 0.0
-        target_sasa_monomer = 0.0
+        print(f"[Biopython-SASA] ERROR for {pdb_file_path}: {e_sasa}; returning None SASA metrics.")
+        return (None, None, None, None, None)
 
     return (
         surface_hydrophobicity_fraction,
@@ -323,7 +357,7 @@ def _compute_sasa_metrics(pdb_file_path, binder_chain="B", target_chain="A"):
         target_sasa_monomer,
     )
 
-def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_chain="A"):
+def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_chain=None):
     """
     Compute SASA-derived metrics using FreeSASA with fallback to Biopython on failure.
 
@@ -337,6 +371,12 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
         vprint(f"[SASA-FreeSASA] Start for {basename} (binder={binder_chain}, target={target_chain})")
         if not _HAS_FREESASA:
             raise RuntimeError("FreeSASA not available")
+
+        # Parse chains via Bio.PDB first so target_chains matches hotspot_residues / Biopython SASA / tmol
+        parser = PDBParser(QUIET=True)
+        complex_structure_bp = parser.get_structure('complex_for_freesasa', pdb_file_path)
+        complex_model_bp = complex_structure_bp[0]
+        target_chains = resolve_target_chains(complex_model_bp, binder_chain=binder_chain, target_chain=target_chain)
 
         # Optional classifier (e.g., NACCESS) via repo file or env var FREESASA_CONFIG
         classifier_obj = None
@@ -361,25 +401,16 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
             structure_complex = freesasa.Structure(pdb_file_path)  # type: ignore[name-defined]
         result_complex = freesasa.calc(structure_complex)  # type: ignore[name-defined]
 
-        binder_sasa_in_complex = 0.0
-        target_sasa_in_complex = 0.0
-        try:
-            # FreeSASA Python API expects a list of selection definition strings: "name, selector"
-            selection_defs = [
-                f"binder, chain {str(binder_chain)}",
-                f"target, chain {str(target_chain)}",
-            ]
-            sel_area = freesasa.selectArea(selection_defs, structure_complex, result_complex)  # type: ignore[name-defined]
-            # sel_area is a dict-like mapping from selection name to area
-            binder_sasa_in_complex = float(sel_area.get('binder', 0.0))
-            target_sasa_in_complex = float(sel_area.get('target', 0.0))
-        except Exception:
-            pass
-
-        # Prepare monomer PDBs via Bio.PDB (only used for chain extraction)
-        parser = PDBParser(QUIET=True)
-        complex_structure_bp = parser.get_structure('complex_for_freesasa', pdb_file_path)
-        complex_model_bp = complex_structure_bp[0]
+        # FreeSASA Python API expects a list of selection definition strings: "name, selector"
+        # Multi-chain FreeSASA selection uses '+' (e.g. "target, chain A+C").
+        selection_defs = [f"binder, chain {str(binder_chain)}"]
+        if target_chains:
+            selection_defs.append(f"target, chain {'+'.join(target_chains)}")
+        sel_area = freesasa.selectArea(selection_defs, structure_complex, result_complex)  # type: ignore[name-defined]
+        if not isinstance(sel_area, dict) or 'binder' not in sel_area or (target_chains and 'target' not in sel_area):
+            raise RuntimeError(f"FreeSASA complex chain selection returned incomplete result: {sel_area!r}")
+        binder_sasa_in_complex = float(sel_area['binder'])
+        target_sasa_in_complex = float(sel_area['target']) if target_chains else 0.0
 
         binder_sasa_monomer = 0.0
         target_sasa_monomer = 0.0
@@ -408,26 +439,31 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
                     structure_binder_only = freesasa.Structure(tmp_binder_path)  # type: ignore[name-defined]
                 result_binder_only = freesasa.calc(structure_binder_only)  # type: ignore[name-defined]
                 binder_sasa_monomer = float(result_binder_only.totalArea())
+                if binder_sasa_monomer > 0.0 and (not math.isfinite(binder_sasa_in_complex) or binder_sasa_in_complex <= 0.0):
+                    raise RuntimeError(
+                        f"FreeSASA complex binder chain selection produced invalid area "
+                        f"{binder_sasa_in_complex!r} vs positive monomer area {binder_sasa_monomer!r}"
+                    )
 
-                # FreeSASA residue selection only: hydrophobic residues / total (no fallback)
-                try:
-                    sel_defs = [
-                        "hydro, resn ala+val+leu+ile+met+phe+pro+trp+tyr+cys+gly"
-                    ]
-                    with _suppress_freesasa_warnings():
-                        sel_area = freesasa.selectArea(sel_defs, structure_binder_only, result_binder_only)  # type: ignore[name-defined]
-                    hydro_area = float(sel_area.get('hydro', 0.0))
-                    if binder_sasa_monomer > 0.0:
-                        surface_hydrophobicity_fraction = hydro_area / binder_sasa_monomer
-                except Exception:
-                    # Keep default 0.0 if selection fails
-                    pass
+                # FreeSASA residue selection: propagate errors so caller falls back cleanly to Biopython
+                sel_defs = [
+                    "hydro, resn ala+val+leu+ile+met+phe+pro+trp+tyr+cys+gly"
+                ]
+                with _suppress_freesasa_warnings():
+                    hydro_sel_area = freesasa.selectArea(sel_defs, structure_binder_only, result_binder_only)  # type: ignore[name-defined]
+                if not isinstance(hydro_sel_area, dict) or 'hydro' not in hydro_sel_area:
+                    raise RuntimeError(f"FreeSASA hydrophobic residue selection returned incomplete result: {hydro_sel_area!r}")
+                hydro_area = float(hydro_sel_area['hydro'])
+                if not math.isfinite(hydro_area):
+                    raise RuntimeError(f"FreeSASA hydrophobic residue selection produced non-finite area: {hydro_area!r}")
+                if binder_sasa_monomer > 0.0:
+                    surface_hydrophobicity_fraction = hydro_area / binder_sasa_monomer
 
-            if target_chain in complex_model_bp:
+            if target_chains:
                 target_only_structure = Structure.Structure('target_only')
                 target_only_model = Model.Model(0)
-                target_only_chain = copy.deepcopy(complex_model_bp[target_chain])
-                target_only_model.add(target_only_chain)
+                for cid in target_chains:
+                    target_only_model.add(copy.deepcopy(complex_model_bp[cid]))
                 target_only_structure.add(target_only_model)
 
                 io_t = PDBIO()
@@ -443,6 +479,11 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
                     structure_target_only = freesasa.Structure(tmp_target_path)  # type: ignore[name-defined]
                 result_target_only = freesasa.calc(structure_target_only)  # type: ignore[name-defined]
                 target_sasa_monomer = float(result_target_only.totalArea())
+                if target_sasa_monomer > 0.0 and (not math.isfinite(target_sasa_in_complex) or target_sasa_in_complex <= 0.0):
+                    raise RuntimeError(
+                        f"FreeSASA complex target chain selection produced invalid area "
+                        f"{target_sasa_in_complex!r} vs positive monomer area {target_sasa_monomer!r}"
+                    )
         finally:
             if tmp_binder_path and os.path.isfile(tmp_binder_path):
                 try:
@@ -455,15 +496,19 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
                 except Exception:
                     pass
 
-        elapsed = time.time() - t0
-        vprint(f"[SASA-FreeSASA] Completed for {basename} in {elapsed:.2f}s")
-        return (
+        metrics = (
             surface_hydrophobicity_fraction,
             binder_sasa_in_complex,
             binder_sasa_monomer,
             target_sasa_in_complex,
             target_sasa_monomer,
         )
+        if not all(math.isfinite(val) for val in metrics):
+            raise RuntimeError(f"FreeSASA produced non-finite SASA metrics: {metrics!r}")
+
+        elapsed = time.time() - t0
+        vprint(f"[SASA-FreeSASA] Completed for {basename} in {elapsed:.2f}s")
+        return metrics
     except Exception as e_fsasa:
         print(f"[FreeSASA] ERROR for {pdb_file_path}: {e_fsasa}")
         return _compute_sasa_metrics(pdb_file_path, binder_chain=binder_chain, target_chain=target_chain)
@@ -471,7 +516,7 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
 ########################################################
 # Interface scoring
 ########################################################
-def pr_alternative_score_interface(pdb_file, binder_chain="B", target_chain="A", sasa_engine="auto"):
+def pr_alternative_score_interface(pdb_file, binder_chain="B", target_chain=None, sasa_engine="auto"):
     """
     Calculate interface scores using PyRosetta-free alternatives including SCASA shape complementarity.
     
@@ -503,7 +548,7 @@ def pr_alternative_score_interface(pdb_file, binder_chain="B", target_chain="A",
     # Get interface residues via Biopython (works without PyRosetta)
     t0_if = time.time()
     vprint(f"[Alt-Score] Finding interface residues (hotspot_residues)...")
-    interface_residues_set = hotspot_residues(pdb_file, binder_chain)
+    interface_residues_set = hotspot_residues(pdb_file, binder_chain, target_chain=target_chain)
     interface_residues_pdb_ids = [f"{binder_chain}{pdb_res_num}" for pdb_res_num in interface_residues_set.keys()]
     interface_residues_pdb_ids_str = ','.join(interface_residues_pdb_ids)
     vprint(f"[Alt-Score] Found {len(interface_residues_pdb_ids)} interface residues in {time.time()-t0_if:.2f}s")
@@ -555,15 +600,20 @@ def pr_alternative_score_interface(pdb_file, binder_chain="B", target_chain="A",
     vprint(f"[Alt-Score] SASA computations finished in {time.time()-t0_sasa:.2f}s")
 
     # Compute buried SASA: binder-side and total (binder + target)
-    interface_binder_dSASA = max(binder_sasa_monomer - binder_sasa_in_complex, 0.0)
-    interface_target_dSASA = 0.0
-    try:
-        interface_target_dSASA = max(target_sasa_monomer - target_sasa_in_complex, 0.0)
-    except Exception as e_idsasa:
-        print(f"[Biopython-SASA] WARN interface_target_dSASA for {pdb_file}: {e_idsasa}")
-    interface_total_dSASA = interface_binder_dSASA + interface_target_dSASA
-    # Align with PyRosetta: use TOTAL interface dSASA divided by binder SASA IN COMPLEX
-    interface_binder_fraction = (interface_total_dSASA / binder_sasa_in_complex * 100.0) if binder_sasa_in_complex > 0.0 else 0.0
+    if binder_sasa_monomer is None or binder_sasa_in_complex is None:
+        interface_total_dSASA = None
+        interface_binder_fraction = None
+    else:
+        interface_binder_dSASA = max(binder_sasa_monomer - binder_sasa_in_complex, 0.0)
+        interface_target_dSASA = 0.0
+        if target_sasa_monomer is not None and target_sasa_in_complex is not None:
+            try:
+                interface_target_dSASA = max(target_sasa_monomer - target_sasa_in_complex, 0.0)
+            except Exception as e_idsasa:
+                print(f"[Biopython-SASA] WARN interface_target_dSASA for {pdb_file}: {e_idsasa}")
+        interface_total_dSASA = interface_binder_dSASA + interface_target_dSASA
+        # Align with PyRosetta: use TOTAL interface dSASA divided by binder SASA IN COMPLEX
+        interface_binder_fraction = (interface_total_dSASA / binder_sasa_in_complex * 100.0) if binder_sasa_in_complex > 0.0 else 0.0
 
     # Calculate shape complementarity using SCASA
     t0_sc = time.time()
@@ -571,15 +621,15 @@ def pr_alternative_score_interface(pdb_file, binder_chain="B", target_chain="A",
     interface_sc = _calculate_shape_complementarity(pdb_file, binder_chain, target_chain=target_chain)
     vprint(f"[Alt-Score] SC computation finished in {time.time()-t0_sc:.2f}s")
     
-    # Fixed placeholder values for metrics that are not currently computed without PyRosetta
-    # These values are chosen to pass active filters
+    # OpenMM placeholder defaults retained for legacy OpenMM workflows (tmol overrides all 5);
+    # PackStat and buried unsaturated H-bonds emit honest None when not computed.
     interface_nres = len(interface_residues_pdb_ids)                    # computed from interface residues
     interface_interface_hbonds = 5                                      # passes >= 3 (active filter)
-    interface_delta_unsat_hbonds = 1                                    # passes <= 4 (active filter)
+    interface_delta_unsat_hbonds = None                                 # not computed by OpenMM; tmol overrides
     interface_hbond_percentage = 60.0                                   # informational (no active filter)
-    interface_bunsch_percentage = 0.0                                   # informational (no active filter)
+    interface_bunsch_percentage = None                                  # not computed by OpenMM; tmol overrides
     binder_score = -1.0                                                 # passes <= 0 (active filter) - never results in rejections based on extensive testing
-    interface_packstat = 0.65                                           # informational (no active filter)
+    interface_packstat = None                                           # not computed without PyRosetta
     interface_dG = -10.0                                                # passes <= 0 (active filter) - never results in rejections based on extensive testing
     interface_dG_SASA_ratio = 0.0                                       # informational (no active filter)
 
@@ -855,8 +905,11 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
                  restraint_k_kcal_mol_A2=3.0,
                  restraint_ramp_factors=(1.0, 0.4, 0.0), # 3-stage restraint ramp factors
                  md_steps_per_shake=1000, # MD steps for each shake (applied only to first two stages)
-                 lj_rep_base_k_kj_mol=10.0, # Base strength for extra LJ repulsion (kJ/mol)
-                 lj_rep_ramp_factors=(0.0, 1.5, 3.0), # 3-stage LJ repulsion ramp factors (soft → hard)
+                 # Default 0.0: AMBER ff14SB + OBC2 already provides full physical LJ repulsion.
+                 # Adding extra uncompensated k_rep_lj * (sigma/r)^12 on top of AMBER LJ destabilizes
+                 # MD shakes and degrades H-bonds/energies; callers may still opt in with >0.
+                 lj_rep_base_k_kj_mol=0.0,
+                 lj_rep_ramp_factors=(0.0, 1.5, 3.0), # Opt-in 3-stage extra LJ repulsion ramp factors
                  perf_report=None, # Optional dict to populate with detailed timing/energy metrics
                  override_platform_order=None,
                  use_faspr_repack=True, # If True, run FASPR repack after relax (default: enabled)
@@ -922,8 +975,9 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
         _dbg_pdbfixer = None
         _dbg_relaxed_premerge = None
     _perf = {"stages": []} if isinstance(perf_report, dict) else None
-    best_energy = float('inf') * unit.kilojoule_per_mole # Initialize with units
-    best_positions = None
+    last_valid_energy = None
+    last_valid_positions = None
+    last_valid_stage = None
 
     # 1. Store original B-factors (per residue CA or first atom)
     original_residue_b_factors = {}
@@ -967,59 +1021,26 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
         _deconcat_tmp = None
         _reconcat_spec = None
         try:
-            _starting_pdb_env = os.environ.get('BINDCRAFT_STARTING_PDB')
-            _starting_chains_env = os.environ.get('BINDCRAFT_TARGET_CHAINS')
-            vprint(f"[OpenMM-Relax] Checking for de-concatenation: starting_pdb={_starting_pdb_env}, chains={_starting_chains_env}")
-            if _starting_pdb_env and os.path.isfile(_starting_pdb_env) and _starting_chains_env:
-                _chain_ids_list = [c.strip() for c in _starting_chains_env.split(',') if c.strip()]
-                # Prefer segment-aware lengths to prevent cross-gap bonding
-                _lengths = compute_target_segment_lengths(_starting_pdb_env, _starting_chains_env)
-                vprint(f"[OpenMM-Relax] Segment-aware lengths: {_lengths}")
-                if _chain_ids_list and _lengths and sum(1 for l in _lengths if l > 0) >= 2:
-                    import string
-                    # Build exactly N chain IDs (exclude A/B), prioritizing uppercase then digits then lowercase
-                    N = len(_lengths)
-                    pool = [c for c in string.ascii_uppercase if c not in ('A','B')]
-                    pool += list('0123456789')
-                    pool += list('abcdefghijklmnopqrstuvwxyz')
-                    if len(pool) < N:
-                        raise RuntimeError(f"Insufficient chain IDs for {N} segments")
-                    _new_chain_ids = pool[:N]
-                    vprint(f"[OpenMM-Relax] De-concatenating chain A into {N} segments: {_new_chain_ids[:min(6,N)]}{'...' if N>6 else ''}")
-                    _tmpf = tempfile.NamedTemporaryFile(suffix='.pdb', delete=False)
-                    _tmpf.close()
-                    _deconcat_tmp = _tmpf.name
-                    split_chain_into_subchains(pdb_file_path, source_chain_id='A', subchain_lengths=_lengths, new_chain_ids=_new_chain_ids, output_path=_deconcat_tmp)
-                    vprint(f"[OpenMM-Relax] De-concatenated PDB written to: {_deconcat_tmp}")
-                    # Sanity check non-empty temp file; if empty, skip de-concatenation
+            _deconcat_tmp, _new_chain_ids, _lengths = prepare_deconcatenated_pdb(pdb_file_path)
+            if _deconcat_tmp:
+                pdb_for_fixer = _deconcat_tmp
+                _reconcat_spec = (_new_chain_ids, 'A')
+                vprint(
+                    f"[OpenMM-Relax] De-concatenated chain A into {len(_lengths)} segments "
+                    f"({_new_chain_ids[:min(6, len(_lengths))]}{'...' if len(_lengths) > 6 else ''}): {_deconcat_tmp}"
+                )
+                if _dbg_deconcat and os.environ.get('BINDCRAFT_DEBUG_PDBS') == '1':
                     try:
-                        if (not os.path.isfile(_deconcat_tmp)) or os.path.getsize(_deconcat_tmp) == 0:
-                            vprint(f"[OpenMM-Relax] De-concatenation produced empty file; skipping and using original input")
-                            _deconcat_tmp = None
-                            _reconcat_spec = None
-                            pdb_for_fixer = pdb_file_path
-                        else:
-                            pdb_for_fixer = _deconcat_tmp
-                    except Exception:
-                        _deconcat_tmp = None
-                        _reconcat_spec = None
-                        pdb_for_fixer = pdb_file_path
-                    # Debug: save de-concatenated PDB next to final output
-                    try:
-                        if _dbg_deconcat and os.environ.get('BINDCRAFT_DEBUG_PDBS') == '1':
-                            if _deconcat_tmp and os.path.isfile(_deconcat_tmp) and os.path.getsize(_deconcat_tmp) > 0:
-                                shutil.copy(_deconcat_tmp, _dbg_deconcat)
-                                vprint(f"[OpenMM-Relax] Debug de-concat saved: {_dbg_deconcat}")
+                        shutil.copy(_deconcat_tmp, _dbg_deconcat)
+                        vprint(f"[OpenMM-Relax] Debug de-concat saved: {_dbg_deconcat}")
                     except Exception:
                         pass
-                    if _deconcat_tmp:
-                        _reconcat_spec = (_new_chain_ids, 'A')
-                else:
-                    vprint("[OpenMM-Relax] Single chain or no valid lengths - skipping de-concatenation")
             else:
-                vprint("[OpenMM-Relax] No de-concatenation context available")
+                vprint("[OpenMM-Relax] Single chain or no de-concatenation context - skipping de-concatenation")
         except Exception as e:
             vprint(f"[OpenMM-Relax] De-concatenation failed: {e}")
+            _deconcat_tmp = None
+            _reconcat_spec = None
             pdb_for_fixer = pdb_file_path
 
         fixer = PDBFixer(filename=pdb_for_fixer)
@@ -1164,20 +1185,36 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
             # Set LJ repulsion to zero for this initial minimization
             if lj_rep_custom_force is not None and k_rep_lj_param_index != -1 and lj_rep_base_k_kj_mol > 0:
                 lj_rep_custom_force.setGlobalParameterDefaultValue(k_rep_lj_param_index, 0.0) # Pass plain float
-                lj_rep_custom_force.updateParametersInContext(simulation.context)
+                simulation.context.setParameter("k_rep_lj", 0.0)
 
             # Set restraints to full strength for this initial minimization (if active)
             if restraint_force is not None and k_restraint_param_index != -1 and restraint_k_kcal_mol_A2 > 0:
                 # restraint_k_kcal_mol_A2 is the base parameter for restraint strength
-                full_initial_restraint_k_val = _k_kj_per_nm2(restraint_k_kcal_mol_A2) 
+                full_initial_restraint_k_val = float(_k_kj_per_nm2(restraint_k_kcal_mol_A2))
                 restraint_force.setGlobalParameterDefaultValue(k_restraint_param_index, full_initial_restraint_k_val)
-                restraint_force.updateParametersInContext(simulation.context)
+                simulation.context.setParameter("k_restraint", full_initial_restraint_k_val)
+
+            if _perf is not None:
+                if lj_rep_custom_force is not None and k_rep_lj_param_index != -1 and lj_rep_base_k_kj_mol > 0:
+                    _perf["initial_min_context_k_rep_lj"] = float(simulation.context.getParameter("k_rep_lj"))
+                if restraint_force is not None and k_restraint_param_index != -1 and restraint_k_kcal_mol_A2 > 0:
+                    _perf["initial_min_context_k_restraint"] = float(simulation.context.getParameter("k_restraint"))
             
             initial_min_tolerance = openmm_ramp_force_tolerance_kj_mol_nm * unit.kilojoule_per_mole / unit.nanometer
             simulation.minimizeEnergy(
                 tolerance=initial_min_tolerance,
                 maxIterations=openmm_max_iterations 
             )
+            init_state = simulation.context.getState(getEnergy=True, getPositions=True)
+            init_energy = init_state.getPotentialEnergy()
+            init_pos = init_state.getPositions(asNumpy=True)
+            if (
+                math.isfinite(float(init_energy.value_in_unit(unit.kilojoule_per_mole)))
+                and np.all(np.isfinite(init_pos.value_in_unit(unit.nanometer)))
+            ):
+                last_valid_energy = init_energy
+                last_valid_positions = init_pos
+                last_valid_stage = 0
             if _perf is not None:
                 _perf["initial_min_seconds"] = time.time() - t_init_min_start
 
@@ -1203,6 +1240,7 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
         if num_stages == 1 and effective_restraint_factors == [0.0] and effective_lj_rep_factors == [0.0] and not (restraint_k_kcal_mol_A2 > 0 or lj_rep_base_k_kj_mol > 0):
             pass
 
+        prev_lj_rep_k_val = 0.0
         for i_stage_val, (k_factor_restraint, current_lj_rep_k_factor) in enumerate(ramp_pairs):
             stage_num = i_stage_val + 1
             _stage_metrics = None
@@ -1230,20 +1268,36 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
                 pass
 
             # Set LJ repulsive ramp for the current stage
+            lj_rep_increased = False
             if lj_rep_custom_force is not None and k_rep_lj_param_index != -1 and lj_rep_base_k_kj_mol > 0:
-                current_lj_rep_k_val = lj_rep_base_k_kj_mol * current_lj_rep_k_factor
+                current_lj_rep_k_val = float(lj_rep_base_k_kj_mol * current_lj_rep_k_factor)
                 lj_rep_custom_force.setGlobalParameterDefaultValue(k_rep_lj_param_index, current_lj_rep_k_val) # Pass plain float
-                lj_rep_custom_force.updateParametersInContext(simulation.context)
+                simulation.context.setParameter("k_rep_lj", current_lj_rep_k_val)
+                lj_rep_increased = current_lj_rep_k_val > prev_lj_rep_k_val
+                prev_lj_rep_k_val = current_lj_rep_k_val
 
             # Set restraint stiffness for the current stage
             if restraint_force is not None and k_restraint_param_index != -1 and restraint_k_kcal_mol_A2 > 0:
                 current_stage_k_kcal = base_k_for_ramp_kcal * k_factor_restraint
-                numeric_k_for_stage = _k_kj_per_nm2(current_stage_k_kcal)
+                numeric_k_for_stage = float(_k_kj_per_nm2(current_stage_k_kcal))
                 restraint_force.setGlobalParameterDefaultValue(k_restraint_param_index, numeric_k_for_stage)
-                restraint_force.updateParametersInContext(simulation.context)
+                simulation.context.setParameter("k_restraint", numeric_k_for_stage)
+
+            if _stage_metrics is not None:
+                if lj_rep_custom_force is not None and k_rep_lj_param_index != -1 and lj_rep_base_k_kj_mol > 0:
+                    _stage_metrics["context_k_rep_lj"] = float(simulation.context.getParameter("k_rep_lj"))
+                if restraint_force is not None and k_restraint_param_index != -1 and restraint_k_kcal_mol_A2 > 0:
+                    _stage_metrics["context_k_restraint"] = float(simulation.context.getParameter("k_restraint"))
 
             # MD Shake only for first two ramp stages for speed-performance tradeoff
             if md_steps_per_shake > 0 and i_stage_val < 2:
+                if lj_rep_increased:
+                    # Pre-minimize after stepping up repulsive wall before MD so impulsive forces cannot cause NaNs.
+                    pre_md_max_iter = 200 if (openmm_max_iterations == 0 or openmm_max_iterations > 200) else openmm_max_iterations
+                    simulation.minimizeEnergy(
+                        tolerance=openmm_ramp_force_tolerance_kj_mol_nm * unit.kilojoule_per_mole / unit.nanometer,
+                        maxIterations=pre_md_max_iter,
+                    )
                 t_md_start = time.time()
                 simulation.context.setVelocitiesToTemperature(300*unit.kelvin) # Reinitialize velocities
                 simulation.step(md_steps_per_shake)
@@ -1307,22 +1361,40 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
                     break
 
             stage_final_energy = last_energy
+            stage_state = simulation.context.getState(getPositions=True)
+            stage_positions = stage_state.getPositions(asNumpy=True)
+            stage_energy_kj = None
+            stage_valid = False
+            try:
+                stage_energy_kj = float(stage_final_energy.value_in_unit(unit.kilojoule_per_mole))
+                pos_nm = stage_positions.value_in_unit(unit.nanometer)
+                stage_valid = math.isfinite(stage_energy_kj) and bool(np.all(np.isfinite(pos_nm)))
+            except Exception:
+                stage_valid = False
+
             if _stage_metrics is not None:
-                try:
-                    _stage_metrics["final_energy_kj"] = float(stage_final_energy.value_in_unit(unit.kilojoule_per_mole))
-                except Exception:
-                    _stage_metrics["final_energy_kj"] = None
+                _stage_metrics["final_energy_kj"] = stage_energy_kj
                 _stage_metrics["min_seconds"] = time.time() - t_min_start
+                _stage_metrics["accepted_as_valid"] = stage_valid
                 _perf["stages"].append(_stage_metrics)
 
-            # Accept-to-best bookkeeping
-            if stage_final_energy < best_energy:
-                best_energy = stage_final_energy 
-                best_positions = simulation.context.getState(getPositions=True).getPositions(asNumpy=True) # Use asNumpy=True
+            # Progressive repulsion/restraint ramping changes the Hamiltonian across stages
+            # (higher k_rep_lj raises potential energy even as clashes are resolved), so keep
+            # the latest finite minimized coordinates rather than reverting to a softer stage.
+            if stage_valid:
+                last_valid_energy = stage_final_energy
+                last_valid_positions = stage_positions
+                last_valid_stage = stage_num
+            elif last_valid_positions is not None:
+                print(
+                    f"[OpenMM-Relax] WARN: Stage {stage_num} produced non-finite energy/coordinates "
+                    f"({stage_energy_kj!r}); reverting to stage {last_valid_stage}."
+                )
+                simulation.context.setPositions(last_valid_positions)
 
-        # After all stages, set positions to the best ones found
-        if best_positions is not None:
-            simulation.context.setPositions(best_positions)
+        # After all stages, ensure context holds the final valid minimized coordinates
+        if last_valid_positions is not None:
+            simulation.context.setPositions(last_valid_positions)
 
         # 4. Save the relaxed structure
         t_save_start = time.time()
@@ -1424,6 +1496,15 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
             vprint(f"[OpenMM-Relax] Alignment failed: {e}")
             pass
 
+        # Re-concatenate target chains BEFORE restoring B-factors so multi-chain targets match ('A', residue.id).
+        if _reconcat_spec and isinstance(_reconcat_spec, tuple):
+            _src_ids, _dest_id = _reconcat_spec
+            vprint(f"[OpenMM-Relax] Re-concatenating chains {_src_ids} back into chain {_dest_id} (before B-factor restoration)")
+            merge_chains_into_single(output_pdb_path, _src_ids, dest_chain_id=_dest_id, output_path=output_pdb_path)
+            vprint(f"[OpenMM-Relax] Re-concatenation completed")
+        else:
+            vprint("[OpenMM-Relax] No re-concatenation needed")
+
         t_bfac_start = time.time()
         if original_residue_b_factors:
             try:
@@ -1443,18 +1524,6 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
                     io.save(output_pdb_path)
             except Exception:
                 pass
-
-        # Re-concatenate chains at the very end (after alignment/B-factors)
-        try:
-            if _reconcat_spec and isinstance(_reconcat_spec, tuple):
-                _src_ids, _dest_id = _reconcat_spec
-                vprint(f"[OpenMM-Relax] Re-concatenating chains {_src_ids} back into chain A (final step)")
-                merge_chains_into_single(output_pdb_path, _src_ids, dest_chain_id='A', output_path=output_pdb_path)
-                vprint(f"[OpenMM-Relax] Re-concatenation completed")
-            else:
-                vprint("[OpenMM-Relax] No re-concatenation needed")
-        except Exception as e:
-            vprint(f"[OpenMM-Relax] Re-concatenation failed: {e}")
 
         # Append connectivity records from a PDBFixer pass to restore SSBOND/CONECT
         try:
@@ -1526,9 +1595,13 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
             _perf["md_steps_per_shake"] = int(md_steps_per_shake)
             _perf["restraint_ramp_factors"] = list(effective_restraint_factors)
             _perf["lj_rep_ramp_factors"] = list(effective_lj_rep_factors)
+            _perf["selected_stage_index"] = last_valid_stage
             try:
-                _perf["best_energy_kj"] = float(best_energy.value_in_unit(unit.kilojoule_per_mole))
+                final_e = float(last_valid_energy.value_in_unit(unit.kilojoule_per_mole)) if last_valid_energy is not None else None
+                _perf["final_stage_energy_kj"] = final_e
+                _perf["best_energy_kj"] = final_e
             except Exception:
+                _perf["final_stage_energy_kj"] = None
                 _perf["best_energy_kj"] = None
             _perf["save_seconds"] = time.time() - t_save_start
             _perf["align_seconds"] = time.time() - t_align_start

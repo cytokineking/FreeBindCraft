@@ -3,9 +3,13 @@
 ####################################
 ### Import dependencies
 import os
+import re
 import stat
+import string
 import math
 import gc
+import tempfile
+import uuid
 import warnings
 import numpy as np
 from collections import defaultdict
@@ -117,7 +121,11 @@ def validate_design_sequence(sequence, num_clashes, advanced_settings):
     note_array = []
 
     # Check if protein contains clashes after relaxation
-    if num_clashes > 0:
+    if (
+        num_clashes is not None
+        and not (isinstance(num_clashes, (float, np.floating)) and not math.isfinite(float(num_clashes)))
+        and num_clashes > 0
+    ):
         note_array.append('Relaxed structure contains clashes.')
 
     # Check if the sequence contains disallowed amino acids
@@ -233,18 +241,68 @@ three_to_one_map = {
     'SER': 'S', 'THR': 'T', 'VAL': 'V', 'TRP': 'W', 'TYR': 'Y'
 }
 
+def resolve_target_chains(available_chains, binder_chain="B", target_chain=None):
+    """Resolve ordered target chain IDs present in ``available_chains``.
+
+    - If ``target_chain`` is provided (comma/+/whitespace-separated string or iterable of chain IDs),
+      return matching chain IDs present in ``available_chains`` (excluding ``binder_chain``),
+      preserving requested order; if none match, fall back to all non-binder chains.
+    - If ``target_chain`` is ``None`` (or empty), return ALL chains in ``available_chains``
+      other than ``binder_chain`` in structure order.
+    """
+    avail_list = []
+    avail_set = set()
+    for ch in available_chains:
+        cid = ch.id if hasattr(ch, "id") else str(ch)
+        if cid not in avail_set:
+            avail_list.append(cid)
+            avail_set.add(cid)
+
+    non_binder = [cid for cid in avail_list if cid != binder_chain]
+
+    if target_chain is None:
+        return non_binder
+
+    if isinstance(target_chain, str):
+        tokens = [tok for tok in re.split(r"[,+\s]+", target_chain.strip()) if tok]
+    else:
+        tokens = [str(tok).strip() for tok in target_chain if str(tok).strip()]
+
+    if not tokens:
+        return non_binder
+
+    present = []
+    seen_req = set()
+    for cid in tokens:
+        if cid in avail_set and cid != binder_chain and cid not in seen_req:
+            present.append(cid)
+            seen_req.add(cid)
+    return present if present else non_binder
+
+
 # identify interacting residues at the binder interface
-def hotspot_residues(trajectory_pdb, binder_chain="B", atom_distance_cutoff=4.0):
+def hotspot_residues(trajectory_pdb, binder_chain="B", atom_distance_cutoff=4.0, target_chain=None):
     # Parse the PDB file
     parser = PDBParser(QUIET=True)
     structure = parser.get_structure("complex", trajectory_pdb)
+    model = structure[0]
 
-    # Get the specified chain
-    binder_atoms = Selection.unfold_entities(structure[0][binder_chain], 'A')
+    # Get the specified binder chain
+    if binder_chain not in model:
+        return {}
+    binder_atoms = Selection.unfold_entities(model[binder_chain], 'A')
+    if not binder_atoms:
+        return {}
     binder_coords = np.array([atom.coord for atom in binder_atoms])
 
-    # Get atoms and coords for the target chain
-    target_atoms = Selection.unfold_entities(structure[0]['A'], 'A')
+    # Resolve target chain(s) consistently with multi-chain SASA and tmol scoring
+    target_chains = resolve_target_chains(model, binder_chain=binder_chain, target_chain=target_chain)
+    target_atoms = []
+    for cid in target_chains:
+        target_atoms.extend(Selection.unfold_entities(model[cid], 'A'))
+
+    if not target_atoms:
+        return {}
     target_coords = np.array([atom.coord for atom in target_atoms])
 
     # Build KD trees for both chains
@@ -271,8 +329,41 @@ def hotspot_residues(trajectory_pdb, binder_chain="B", atom_distance_cutoff=4.0)
 
     return interacting_residues
 
+def _parse_interface_residue_numbers(interface_residues, chain_id="B"):
+    """Normalize interface residue specs (int/str iterable, dict, or CSV string) to int residue numbers.
+
+    Only strips a leading chain prefix matching ``chain_id`` (or parses bare integers);
+    residue IDs belonging to other chains (e.g. ``"A5"`` when ``chain_id="B"``) are ignored.
+    """
+    if isinstance(interface_residues, dict):
+        raw_items = interface_residues.keys()
+    elif isinstance(interface_residues, str):
+        raw_items = [tok.strip() for tok in interface_residues.split(",") if tok.strip()]
+    else:
+        raw_items = interface_residues
+
+    parsed = set()
+    for item in raw_items:
+        if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+            parsed.add(int(item))
+        elif isinstance(item, str):
+            tok = item.strip()
+            if not tok:
+                continue
+            if chain_id and tok.startswith(chain_id):
+                try:
+                    parsed.add(int(tok[len(chain_id):]))
+                    continue
+                except ValueError:
+                    pass
+            try:
+                parsed.add(int(tok))
+            except ValueError:
+                pass
+    return parsed
+
 # calculate secondary structure percentage of design
-def calc_ss_percentage(pdb_file, advanced_settings, chain_id="B", atom_distance_cutoff=4.0):
+def calc_ss_percentage(pdb_file, advanced_settings, chain_id="B", atom_distance_cutoff=4.0, interface_residues=None):
     # Parse the structure
     parser = PDBParser(QUIET=True)
     structure = parser.get_structure('protein', pdb_file)
@@ -293,7 +384,10 @@ def calc_ss_percentage(pdb_file, advanced_settings, chain_id="B", atom_distance_
 
     # Get chain and interacting residues once
     chain = model[chain_id]
-    interacting_residues = set(hotspot_residues(pdb_file, chain_id, atom_distance_cutoff).keys())
+    if interface_residues is None:
+        interacting_residues = set(hotspot_residues(pdb_file, chain_id, atom_distance_cutoff).keys())
+    else:
+        interacting_residues = _parse_interface_residue_numbers(interface_residues, chain_id=chain_id)
 
     for residue in chain:
         residue_id = residue.id[1]
@@ -382,6 +476,12 @@ def biopython_align_pdbs(reference_pdb, align_pdb, reference_chain_id, align_cha
 
     # Use min length to ensure comparable sets
     min_length = min(len(reference_atoms), len(align_atoms))
+    if min_length == 0:
+        print(
+            f"Warning: No common C-alpha atoms found for alignment between "
+            f"{reference_pdb} ({reference_chain_id}) and {align_pdb} ({align_chain_id}); skipping alignment."
+        )
+        return
     reference_atoms = reference_atoms[:min_length]
     align_atoms = align_atoms[:min_length]
     
@@ -443,6 +543,12 @@ def biopython_unaligned_rmsd(reference_pdb, align_pdb, reference_chain_id, align
 
     # Use min length to ensure comparable sets
     min_length = min(len(reference_atoms), len(align_atoms))
+    if min_length == 0:
+        print(
+            f"Warning: No common C-alpha atoms found for unaligned RMSD between "
+            f"{reference_pdb} ({reference_chain_id}) and {align_pdb} ({align_chain_id}); returning None."
+        )
+        return None
     reference_atoms = reference_atoms[:min_length]
     align_atoms = align_atoms[:min_length]
     
@@ -698,11 +804,136 @@ def split_chain_into_subchains(pdb_in_path: str,
             out_lines.append(ln)
 
         out_path = output_path if output_path else pdb_in_path
-        with open(out_path, 'w') as fout:
-            fout.writelines(out_lines)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w', dir=os.path.dirname(os.path.abspath(out_path)) or '.',
+                prefix='.split_subchains.', suffix='.pdb.tmp', delete=False
+            ) as fout:
+                tmp_path = fout.name
+                fout.writelines(out_lines)
+                fout.flush()
+                os.fsync(fout.fileno())
+            os.replace(tmp_path, out_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
     except Exception as e:
         vprint(f"[BioPDB] split_chain_into_subchains failed: {e}")
-        return
+        raise
+
+
+def _count_chain_residues(pdb_path: str, chain_ids):
+    """Return ``{chain_id: residue_count}`` for requested chains in ``pdb_path``."""
+    parser = PDBParser(QUIET=True)
+    structure = parser.get_structure("chk", pdb_path)
+    model = next(structure.get_models(), None)
+    if model is None:
+        return {}
+    counts = {}
+    for cid in chain_ids:
+        if cid in model:
+            counts[cid] = sum(
+                1 for res in model[cid] if res.id[0] == " " or Polypeptide.is_aa(res, standard=False)
+            )
+    return counts
+
+
+def prepare_deconcatenated_pdb(
+    pdb_file_path,
+    starting_pdb=None,
+    target_chains=None,
+    source_chain_id="A",
+):
+    """De-concatenate ColabDesign chain A into biological/segment chains if multi-segment.
+
+    Reads BINDCRAFT_STARTING_PDB and BINDCRAFT_TARGET_CHAINS from os.environ when
+    starting_pdb / target_chains are omitted. Validates that all split chains are
+    present/non-empty and total split residues match source chain A, cleaning up
+    the temp file on any error.
+
+    Returns (tmp_pdb_path, new_chain_ids, segment_lengths) or (None, None, None)
+    when de-concatenation is not applicable (<2 positive segments).
+    """
+    start_path = (
+        str(starting_pdb).strip()
+        if starting_pdb is not None
+        else os.environ.get("BINDCRAFT_STARTING_PDB", "").strip()
+    )
+    if target_chains is None:
+        chains_spec = os.environ.get("BINDCRAFT_TARGET_CHAINS", "").strip()
+    elif isinstance(target_chains, str):
+        chains_spec = target_chains.strip()
+    else:
+        chains_spec = ",".join(str(c).strip() for c in target_chains if str(c).strip())
+    if not (start_path and os.path.isfile(start_path) and chains_spec):
+        return None, None, None
+
+    raw_lengths = compute_target_segment_lengths(start_path, chains_spec)
+    lengths = [int(length) for length in (raw_lengths or []) if int(length) > 0]
+    if len(lengths) < 2:
+        return None, None, None
+
+    pool = [c for c in string.ascii_uppercase if c not in ("A", "B", source_chain_id)]
+    pool += list("0123456789")
+    pool += list(string.ascii_lowercase)
+    if len(pool) < len(lengths):
+        raise RuntimeError(f"Insufficient temporary chain IDs for {len(lengths)} target segments")
+    new_chain_ids = pool[: len(lengths)]
+
+    # split_chain_into_subchains writes atomically via sibling temp + os.replace;
+    # avoid allocating an unused empty NamedTemporaryFile only to overwrite it.
+    tmp_pdb_path = os.path.join(
+        tempfile.gettempdir(), f"bindcraft_deconcat_{os.getpid()}_{uuid.uuid4().hex}.pdb"
+    )
+    try:
+        split_chain_into_subchains(
+            pdb_file_path,
+            source_chain_id=source_chain_id,
+            subchain_lengths=lengths,
+            new_chain_ids=new_chain_ids,
+            output_path=tmp_pdb_path,
+        )
+        if not os.path.isfile(tmp_pdb_path) or os.path.getsize(tmp_pdb_path) == 0:
+            raise RuntimeError("split_chain_into_subchains produced an empty PDB")
+
+        src_counts = _count_chain_residues(pdb_file_path, [source_chain_id])
+        split_counts = _count_chain_residues(tmp_pdb_path, new_chain_ids)
+        src_nres = src_counts.get(source_chain_id, 0)
+        if (
+            src_nres <= 0
+            or any(split_counts.get(cid, 0) <= 0 for cid in new_chain_ids)
+            or sum(split_counts.get(cid, 0) for cid in new_chain_ids) != src_nres
+        ):
+            raise RuntimeError(
+                f"De-concatenation validation failed: source {source_chain_id}={src_nres} residues "
+                f"vs split chains {split_counts}"
+            )
+        return tmp_pdb_path, new_chain_ids, lengths
+    except Exception:
+        if os.path.isfile(tmp_pdb_path):
+            try:
+                os.remove(tmp_pdb_path)
+            except OSError:
+                pass
+        raise
+
+
+def _pdb_chain_and_residue_summary(pdb_path: str):
+    """Return ``(chain_ids_set, unique_residue_count)`` from ATOM/HETATM records."""
+    chains = set()
+    residues = set()
+    with open(pdb_path, 'r') as fh:
+        for ln in fh:
+            if ln.startswith(('ATOM', 'HETATM')) and len(ln) >= 27:
+                ch = ln[21:22]
+                chains.add(ch)
+                residues.add((ch, ln[22:26], ln[26:27]))
+    return chains, len(residues)
 
 
 def merge_chains_into_single(pdb_in_path: str,
@@ -711,7 +942,9 @@ def merge_chains_into_single(pdb_in_path: str,
                              output_path: str = None):
     """
     Reassign a set of chain IDs back into a single destination chain ID,
-    writing the result to output_path or overwriting in-place.
+    writing the result atomically to output_path or overwriting in-place.
+    Propagates write/validation errors and verifies output existence,
+    non-empty size, expected chain IDs, and residue count.
 
     Parameters
     ----------
@@ -724,21 +957,68 @@ def merge_chains_into_single(pdb_in_path: str,
     output_path : str, optional
         If provided, write to this path; otherwise overwrite input.
     """
-    try:
-        src_set = set(str(x) for x in source_chain_ids if str(x))
-        if not src_set:
-            return
-        with open(pdb_in_path, 'r') as fin:
-            lines = fin.readlines()
-        out_lines = []
-        for ln in lines:
-            if ln.startswith(('ATOM', 'HETATM')) and len(ln) >= 22:
-                ch = ln[21:22]
-                if ch in src_set:
-                    ln = ln[:21] + dest_chain_id[:1] + ln[22:]
-            out_lines.append(ln)
-        out_path = output_path if output_path else pdb_in_path
-        with open(out_path, 'w') as fout:
-            fout.writelines(out_lines)
-    except Exception:
+    src_set = set(str(x) for x in source_chain_ids if str(x))
+    if not src_set:
         return
+    dest = str(dest_chain_id)[:1]
+    if not dest:
+        raise ValueError("dest_chain_id must be a non-empty chain identifier")
+
+    with open(pdb_in_path, 'r') as fin:
+        lines = fin.readlines()
+
+    out_lines = []
+    expected_chains = set()
+    expected_residues = set()
+    remapped_any = False
+    for ln in lines:
+        if ln.startswith(('ATOM', 'HETATM')) and len(ln) >= 22:
+            ch = ln[21:22]
+            if ch in src_set:
+                ln = ln[:21] + dest + ln[22:]
+                ch = dest
+                remapped_any = True
+            expected_chains.add(ch)
+            if len(ln) >= 27:
+                expected_residues.add((ch, ln[22:26], ln[26:27]))
+        out_lines.append(ln)
+
+    out_path = output_path if output_path else pdb_in_path
+    out_dir = os.path.dirname(os.path.abspath(out_path)) or '.'
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w', dir=out_dir, prefix='.merge_chains.', suffix='.pdb.tmp', delete=False
+        ) as fout:
+            tmp_path = fout.name
+            fout.writelines(out_lines)
+            fout.flush()
+            os.fsync(fout.fileno())
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+        raise RuntimeError(f"merge_chains_into_single wrote missing or empty PDB: {out_path}")
+
+    actual_chains, actual_res_count = _pdb_chain_and_residue_summary(out_path)
+    stale_src_chains = (src_set - {dest}) & actual_chains
+    if stale_src_chains:
+        raise RuntimeError(
+            f"merge_chains_into_single left unmerged source chains {sorted(stale_src_chains)} in {out_path}"
+        )
+    if remapped_any and dest not in actual_chains:
+        raise RuntimeError(
+            f"merge_chains_into_single missing destination chain {dest!r} in {out_path}"
+        )
+    if actual_chains != expected_chains or actual_res_count != len(expected_residues):
+        raise RuntimeError(
+            f"merge_chains_into_single output verification failed for {out_path}: "
+            f"chains={sorted(actual_chains)} (expected {sorted(expected_chains)}), "
+            f"residues={actual_res_count} (expected {len(expected_residues)})"
+        )

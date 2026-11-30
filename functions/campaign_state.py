@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 import filecmp
+import io
 import json
 import math
 import os
@@ -389,8 +390,54 @@ def count_unique_trajectories(design_paths: dict[str, str]) -> int:
     return len(unique_trajectory_pdb_names(design_paths))
 
 
+def _scan_csv_record_boundaries(data: bytes) -> tuple[list[tuple[int, int]], bool]:
+    """Scan logical CSV record ``(start_byte, end_byte)`` spans without splitting on quoted newlines.
+
+    ASCII ``"`` (0x22), ``,`` (0x2C), ``\\n`` (0x0A), and ``\\r`` (0x0D) never occur inside
+    multi-byte UTF-8 sequences, so scanning raw bytes yields exact UTF-8 byte offsets.
+    """
+    records: list[tuple[int, int]] = []
+    in_quotes = False
+    at_field_start = True
+    rec_start = 0
+    n = len(data)
+    i = 0
+    while i < n:
+        b = data[i]
+        if in_quotes:
+            if b == 0x22:  # '"'
+                if i + 1 < n and data[i + 1] == 0x22:
+                    i += 2
+                    continue
+                in_quotes = False
+        else:
+            if b == 0x22 and at_field_start:
+                in_quotes = True
+                at_field_start = False
+            elif b == 0x2C:  # ','
+                at_field_start = True
+            elif b == 0x0A:  # '\n'
+                records.append((rec_start, i + 1))
+                rec_start = i + 1
+                at_field_start = True
+            elif b != 0x0D:  # '\r'
+                at_field_start = False
+        i += 1
+    if rec_start < n:
+        records.append((rec_start, n))
+    return records, in_quotes
+
+
 def _repair_torn_csv_tail_unlocked(target: Path) -> bool:
-    """Truncate an unterminated trailing partial CSV line left by an abrupt crash."""
+    """Repair a CSV file lacking a trailing newline without dropping valid complete rows.
+
+    Uses quote-aware logical CSV record scanning so quoted newlines inside a valid final
+    row are never split or truncated. If the final logical record parses cleanly (balanced
+    quotes, valid UTF-8, and field count >= header width), append ``\\n`` in place and
+    return ``False``. If the final logical record is genuinely torn (unclosed quote,
+    invalid UTF-8, or fewer fields than the header), truncate at the exact start offset
+    of that torn logical record and emit a ``RuntimeWarning``.
+    """
     if not target.exists() or target.is_symlink() or target.stat().st_size == 0:
         return False
     with target.open("rb+") as stream:
@@ -398,11 +445,49 @@ def _repair_torn_csv_tail_unlocked(target: Path) -> bool:
         if stream.read(1) == b"\n":
             return False
         data = target.read_bytes()
-        last_nl = data.rfind(b"\n")
-        if last_nl == -1:
+        records, in_quotes_at_eof = _scan_csv_record_boundaries(data)
+        if not records:
             return False
+
+        if len(records) == 1:
+            # Single header line without trailing newline: terminate it cleanly if valid.
+            if not in_quotes_at_eof:
+                try:
+                    data.decode("utf-8")
+                except UnicodeDecodeError:
+                    return False
+                stream.seek(0, os.SEEK_END)
+                stream.write(b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            return False
+
+        header_start, header_end = records[0]
+        tail_start, tail_end = records[-1]
+
+        tail_is_complete = False
+        if not in_quotes_at_eof:
+            try:
+                header_text = data[header_start:header_end].decode("utf-8")
+                tail_text = data[tail_start:tail_end].decode("utf-8")
+                header_rows = list(csv.reader(io.StringIO(header_text, newline="")))
+                header_cols = header_rows[0] if header_rows else []
+                if header_cols and tail_text.strip("\r") != "":
+                    parsed_tail = list(csv.reader(io.StringIO(tail_text, newline="")))
+                    if len(parsed_tail) == 1 and len(parsed_tail[0]) >= len(header_cols):
+                        tail_is_complete = True
+            except (UnicodeDecodeError, csv.Error):
+                tail_is_complete = False
+
+        if tail_is_complete:
+            stream.seek(0, os.SEEK_END)
+            stream.write(b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            return False
+
         stream.seek(0)
-        stream.truncate(last_nl + 1)
+        stream.truncate(tail_start)
         stream.flush()
         os.fsync(stream.fileno())
         warnings.warn(
@@ -444,34 +529,130 @@ def locked_migrate_csv_columns(
     *,
     fill_value: str = "",
 ) -> bool:
-    """Locked atomic CSV schema migration adding missing columns in canonical order."""
+    """Locked atomic CSV schema migration aligning column order, missing columns, and row widths.
+
+    If any existing row is wider than the file's legacy header, writes a timestamped
+    backup (``<file>.pre_migration.<ts>.bak``) before rewriting and emits a warning so
+    durable data is never silently lost. Wider rows whose length matches ``required_columns``
+    when the legacy header is a subset of ``required_columns`` are mapped positionally
+    against ``required_columns``; any other overflow fields are preserved in explicit
+    ``_extra_col_*`` columns rather than dropped or shifted onto wrong metrics.
+    """
     target = Path(csv_path)
     with locked_file(_csv_lock_path(target)):
         if not target.exists() or target.stat().st_size == 0:
             return False
         _repair_torn_csv_tail_unlocked(target)
         with target.open("r", encoding="utf-8", newline="") as stream:
-            reader = csv.DictReader(stream)
-            existing = list(reader.fieldnames or [])
-            if not existing or not any(col not in existing for col in required_columns):
+            raw_reader = csv.reader(stream)
+            existing = next(raw_reader, [])
+            if not existing:
                 return False
-            rows = list(reader)
-        new_cols = list(required_columns) + [c for c in existing if c not in required_columns]
+            raw_rows = list(raw_reader)
+
+        dedup_extra: list[str] = []
+        seen_cols = set(required_columns)
+        for col in existing:
+            if col not in seen_cols:
+                dedup_extra.append(col)
+                seen_cols.add(col)
+        new_cols = list(required_columns) + dedup_extra
+
+        wider_rows = [r for r in raw_rows if len(r) > len(existing)]
+        row_width_mismatch = any(len(raw_row) != len(existing) for raw_row in raw_rows)
+        if existing == new_cols and not row_width_mismatch:
+            return False
+
+        old_is_strict_subset = (
+            len(existing) < len(required_columns)
+            and set(existing).issubset(set(required_columns))
+        )
+
+        extra_overflow_cols: list[str] = []
+        if wider_rows:
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup_path = target.parent / f"{target.name}.pre_migration.{ts}.bak"
+            if backup_path.exists():
+                backup_path = target.parent / f"{target.name}.pre_migration.{ts}.{uuid.uuid4().hex[:6]}.bak"
+            atomic_copy_file(target, backup_path)
+            warnings.warn(
+                f"Detected {len(wider_rows)} row(s) wider than legacy header ({len(existing)} cols) "
+                f"in {target.name} during migration; saved pre-migration backup to {backup_path.name}.",
+                RuntimeWarning,
+            )
+            max_unmatched_overflow = 0
+            for r in wider_rows:
+                if not (old_is_strict_subset and len(r) == len(required_columns)):
+                    max_unmatched_overflow = max(max_unmatched_overflow, len(r) - len(existing))
+            for k in range(1, max_unmatched_overflow + 1):
+                extra_name = f"_extra_col_{k}"
+                while extra_name in new_cols or extra_name in extra_overflow_cols:
+                    extra_name = f"_{extra_name}"
+                extra_overflow_cols.append(extra_name)
+            new_cols.extend(extra_overflow_cols)
+
         with _atomic_write_file(target, newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=new_cols, extrasaction="ignore")
             writer.writeheader()
-            for row in rows:
-                writer.writerow({c: row.get(c, fill_value) for c in new_cols})
+            for raw_row in raw_rows:
+                row_map: dict[str, str] = {}
+                if len(raw_row) > len(existing) and old_is_strict_subset and len(raw_row) == len(required_columns):
+                    for idx, col in enumerate(required_columns):
+                        row_map[col] = raw_row[idx]
+                else:
+                    for idx, col in enumerate(existing):
+                        val = raw_row[idx] if idx < len(raw_row) else fill_value
+                        if col not in row_map or (row_map[col] == "" and val != ""):
+                            row_map[col] = val
+                    if len(raw_row) > len(existing):
+                        for extra_idx, extra_val in enumerate(raw_row[len(existing):]):
+                            if extra_idx < len(extra_overflow_cols):
+                                row_map[extra_overflow_cols[extra_idx]] = extra_val
+                writer.writerow({c: row_map.get(c, fill_value) for c in new_cols})
         return True
 
 
-def locked_append_csv_row(csv_path: str | os.PathLike, row_values: list) -> None:
-    """Append one row to ``csv_path`` under an exclusive sidecar lock."""
+def locked_append_csv_row(
+    csv_path: str | os.PathLike,
+    row_values: list | dict[str, object],
+    columns: list[str] | None = None,
+    *,
+    fill_value: str = "",
+) -> None:
+    """Append one row to ``csv_path`` under an exclusive sidecar lock.
+
+    When ``columns`` is supplied (or ``row_values`` is a dict), values are aligned
+    to the target CSV's actual header by column name. If the file does not yet exist
+    or is empty and ``columns`` is supplied (for either list or dict rows), writes
+    both the header and the row atomically.
+    """
     target = Path(csv_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    formatted = ["" if v is None else v for v in row_values]
     with locked_file(_csv_lock_path(target)):
         _repair_torn_csv_tail_unlocked(target)
+        header: list[str] = []
+        if target.exists() and target.stat().st_size > 0:
+            with target.open("r", encoding="utf-8", newline="") as stream:
+                header = next(csv.reader(stream), [])
+
+        if isinstance(row_values, dict) or columns is not None:
+            row_map = row_values if isinstance(row_values, dict) else dict(zip(columns, row_values))
+            target_cols = header or list(columns if columns is not None else row_map.keys())
+            formatted = [
+                fill_value if row_map.get(col) is None else row_map.get(col, fill_value)
+                for col in target_cols
+            ]
+            if not header:
+                with _atomic_write_file(target, newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(target_cols)
+                    writer.writerow(formatted)
+                return
+        else:
+            formatted = [fill_value if v is None else v for v in row_values]
+            if header and len(formatted) < len(header):
+                formatted.extend([fill_value] * (len(header) - len(formatted)))
+
         with target.open("a", encoding="utf-8", newline="") as stream:
             csv.writer(stream).writerow(formatted)
             stream.flush()
