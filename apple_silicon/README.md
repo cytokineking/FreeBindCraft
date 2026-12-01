@@ -6,26 +6,22 @@ FreeBindCraft runs natively on Apple Silicon Macs. AlphaFold and ProteinMPNN use
 
 ## Install
 
-From the repository directory:
+From the repository directory, install the native dependencies and model weights for the PyRosetta-free quick start.
 
 ```bash
 xcode-select --install  # If Apple Command Line Tools are not installed
-bash install_bindcraft.sh
+bash install_bindcraft.sh --no-pyrosetta
 ```
 
-Finish the Command Line Tools installation before running the second command. Dependencies and model weights install inside the checkout; no Conda environment is needed.
+Finish the Command Line Tools installation before running the second command. The installer sets up MetalJAX, OpenMM/FASPR, and PyTorch/`tmol` inside the checkout and manages its own Python environment.
 
-Running `install_bindcraft.sh` installs MetalJAX, OpenMM/FASPR, PyTorch/`tmol`, and PyRosetta by default. Calling `bash install_apple_silicon.sh` directly installs PyTorch/`tmol` and OpenMM/FASPR without PyRosetta (`--with-pyrosetta` adds it; `--no-tmol` omits PyTorch/`tmol`).
-
-```bash
-bash install_apple_silicon.sh --no-pyrosetta   # PyTorch/tmol + OpenMM/FASPR only (PyRosetta-free)
-```
+For an install that also includes PyRosetta, use `bash install_bindcraft.sh` with no flags. The platform-specific `install_apple_silicon.sh` defaults to omitting PyRosetta and accepts `--with-pyrosetta` to include it. Both installers accept `--no-tmol` to skip PyTorch/`tmol`.
 
 To update an existing installation, pull the latest code and rerun the installer.
 
 ## Run
 
-Try the small ubiquitin example (using the PyRosetta-free `--backend tmol` engine or classic OpenMM/FASPR):
+This command runs a single attempt with the small ubiquitin example.
 
 ```bash
 ./run_apple_silicon.sh \
@@ -39,26 +35,28 @@ This designs a 70-residue binder against ubiquitin. Results go to `runs/ubiquiti
 
 Use your own target and advanced settings for other jobs. Change `design_path` in the target settings to choose a new output directory. No environment activation is needed.
 
-Pass `--backend pyrosetta`, `--backend tmol`, or `--backend openmm` (or `--no-pyrosetta` for OpenMM/FASPR). If PyRosetta is omitted at install time, the launcher selects `--no-pyrosetta` unless `--backend tmol` is passed. See the [README](../README.md#scoring--relaxation-engines-pyrosetta-tmol-openmm) for the 3-engine feature matrix and M5 Max vs. RTX PRO 6000 benchmark comparison.
+Choose the engine with `--backend pyrosetta`, `--backend tmol`, or `--backend openmm`. When PyRosetta is absent, the launcher defaults to OpenMM. Pass `--backend tmol` explicitly to use the PyTorch worker. [Engine comparison](../technical_overview/FreeBindCraft_Technical_Overview.md#engine-comparison)
 
 ## Performance and memory
 
 On the M5 Max, the small benchmark takes about four minutes and uses about 8 GiB of memory. The larger CA2 benchmark takes about 33 minutes and uses about 29 GiB. See the [NVIDIA comparison and time breakdowns](benchmarks/README.md).
 
-For repeated seeds at interleaved exact binder lengths, the launcher accepts `--trajectory-cache`, `--attempts-per-length N` (default 5 attempts per visit), and `--accepted-per-length N` (default 1 accepted design per visit). See [usage, scheduling and design speedups](../README.md#exact-length-trajectory-cache).
+For repeated attempts at the same binder length, the launcher accepts `--trajectory-cache`. [Cache settings and scheduling](../docs/campaigns.md#exact-length-trajectory-cache) · [Design-only cache timings](../performance_data/trajectory_cache.md)
 
 The default favors speed by running without chunking. For lower memory use on targets plus binders exceeding 384 residues, set `FREEBINDCRAFT_METAL_CHUNKING=1` before your run command. This processes smaller batches and runs more slowly. Leave memory available for macOS and other applications.
 
 <details>
 <summary>Troubleshooting</summary>
 
-To check the GPU and native tools:
+If MetalJAX reports `RESOURCE_EXHAUSTED` during model loading and names `METALJAX_MEM_SYS_MB`, the limit applies to memory across the Mac. Retry when other workloads have released memory.
+
+To check the GPU and native tools, run the installation check from the checkout.
 
 ```bash
 JAX_PLATFORMS=metal .venv-metaljax/bin/python extras/check_apple_installation.py
 ```
 
-The backend optimizations are opt-out. For diagnosing a problem:
+These switches disable individual optimizations for troubleshooting.
 
 | Optimization | How to disable it |
 |---|---|

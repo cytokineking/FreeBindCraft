@@ -52,4 +52,4 @@ Device names link to manufacturer specifications. FP32 figures are theoretical p
 
 *RTX 5090 FP32 estimated from core count and boost clock. Apple does not publish an FP32 rate. Mac memory is shared by CPU and GPU. The H100 was tested at a 500 W power cap.*
 
-Benchmarked October 2026.
+Benchmarked October 2026. [All FreeBindCraft benchmarks](../../performance_data/README.md)

@@ -2,6 +2,8 @@
 
 This folder contains accessory scripts and documents to support BindCraft runs, analysis, and testing.
 
+In v1.0.9, the two comparison scripts and `rescore_accepted_with_rosetta.py` check the PyRosetta binding before it loads. In a fresh process the comparison scripts skip their PyRosetta columns and the rescoring script exits during initialization. [Scoring reference](../technical_overview/FreeBindCraft_Technical_Overview.md#pyrosetta-startup)
+
 ## Contents
 
 - `analyze_bindcraft_rejections.py`
