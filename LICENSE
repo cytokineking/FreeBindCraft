@@ -1,91 +1,215 @@
-Elastic License 2.0
+Ariax Bio Source-Available License 1.0
+SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+Licensor: Ariax Bio, LLC | Commercial licensing: licensing@ariax.bio
 
 Acceptance
 
-By using the software, you agree to all of the terms and conditions below.
+By running, copying, modifying, or distributing the Licensed Work after receiving notice
+of this License, You accept its terms as both express conditions on the rights granted
+and binding obligations. If accepting for an entity, You represent that You have
+authority to bind it. Rights independently available under law or another license
+(including any earlier grant for the material it covered) remain unaffected.
 
-Copyright License
+1. Definitions
 
-The licensor grants you a non-exclusive, royalty-free, worldwide,
-non-sublicensable, non-transferable license to use, copy, distribute, make
-available, and prepare derivative works of the software, in each case subject to
-the limitations and conditions below.
+"Licensed Work" means the software, code, model parameters, data, documentation, and
+other material Licensor owns or may license and designates under this License, in any
+form, including any protectable portion, adaptation, or extraction of it, and any
+modification licensed under Section 4 (excluding separately licensed third-party
+material and general ideas or uncopied concepts). Designation may cover a repository,
+release, directory, or file; a more specific notice controls for rights its issuer may
+grant.
 
-Limitations
+"You" ("Your"): the individual or entity exercising this License. "Affiliate": an entity
+controlling, controlled by, or under common control with an entity via more than 50% of
+voting interests or enforceable power to direct management, while control lasts. "Your
+Group": You and Your Affiliates.
 
-You may not provide the software to third parties as a hosted or managed
-service, where the service provides users with access to any substantial set of
-the features or functionality of the software.
+"Personnel": Your Group's employees, officers, faculty, postdocs, students, and
+contractors (including contingent workers and entity contractors and their staff) acting
+under Your Group's direction solely for its permitted activities and bound by these
+terms. You are responsible for their compliance. A contractor supplying its own offering
+is not Personnel for that offering, and customers, clients, and external service users
+are never Personnel while acting in those capacities.
 
-You may not move, change, disable, or circumvent the license key functionality
-in the software, and you may not remove or obscure any functionality in the
-software that is protected by the license key.
+"Third Party": anyone outside Your Group, except Personnel acting in that capacity.
 
-You may not alter, remove, or obscure any licensing, copyright, or other notices
-of the licensor in the software. Any use of the licensor's trademarks is subject
-to applicable law.
+"Outputs": results of running the Licensed Work (such as sequences, structures,
+predictions, scores, datasets, and reports) and downstream products made from them
+(including molecules, therapeutics, diagnostics, and assays). The Licensed Work and
+modified or derivative versions of it—including altered or fine-tuned versions of any
+model parameters it contains—are not Outputs.
 
-Patents
+"Execution Service": any offering or practice in which a Third Party can cause the
+Licensed Work to run on inputs or instructions the Third Party supplies (directly or
+through a web UI, API, notebook, agent tool, plugin, queue, file drop, wrapper, hidden
+or batch backend stage, intermediary, or a person who merely approves, selects presets,
+checks quality, or relays requests), or is charged on demand by the run, job, or compute
+consumed in running it.
 
-The licensor grants you a license, under any patent claims the licensor can
-license, or becomes able to license, to make, have made, use, sell, offer for
-sale, import and have imported the software, in each case subject to the
-limitations and conditions in this license. This license does not cover any
-patent claims that you cause to be infringed by modifications or additions to the
-software. If you or your company make any written claim that the software
-infringes or contributes to infringement of any patent, your patent license for
-the software granted under these terms ends immediately. If your company makes
-such a claim, your patent license ends immediately for work on behalf of your
-company.
+"Commercial Offering": any product, platform, workbench, appliance, or service offered
+to Third Parties for a fee or commercial advantage, including free, trial, and academic
+tiers.
 
-Notices
+2. Grant and Outputs
 
-You must ensure that anyone who gets a copy of any part of the software from you
-also gets a copy of these terms.
+Subject to Sections 3–6, Licensor grants You a perpetual, worldwide, non-exclusive,
+royalty-free, non-sublicensable copyright license—irrevocable except under Section 6 and
+transferable only under Section 8—to run, copy, display, perform, modify, and make
+derivative works of the Licensed Work for any purpose, and to distribute it under
+Section 4. This includes academic and non-commercial research and the internal uses
+described in Section 3(i), on owned, rented, shared, cloud, serverless, or HPC
+infrastructure where You (or Section 3(iii) participants) control the workload, with
+ordinary provider administration permitted.
 
-If you modify the software, you must include in any modified copies of the
-software prominent notices stating that you have modified the software.
+Outputs: As between Licensor and You or any recipient of Outputs, Licensor claims no
+ownership or other right in any Output and imposes no royalty, license-back, disclosure,
+or restriction on using, patenting, manufacturing, licensing, or commercializing
+Outputs. Licensor will not assert a claim against anyone merely for receiving, holding,
+or using Outputs; remedies for unlicensed use of the Licensed Work lie solely against
+those who engaged in that use or supplied the offering through which it occurred. Any
+portion of the Licensed Work or third-party material actually reproduced in an Output
+stays under its own terms.
 
-No Other Rights
+3. Limitations (Commercial License Required)
 
-These terms do not imply any licenses other than those expressly granted in
-these terms.
+This Section controls over Sections 2 and 4 and applies by substance, not label. Without
+a separate signed commercial license from Licensor (licensing@ariax.bio), You may not,
+directly or through others, regardless of price, infrastructure owner, or whose copy or
+account is used:
 
-Termination
+  (a) provide or operate an Execution Service; or
+  (b) (1) license the Licensed Work for a fee;
+      (2) embed, bundle, wrap, link, or invoke it as a feature or component of a
+          Commercial Offering (including a preconfigured marketplace VM or container
+          image);
+      (3) use it to develop, test, validate, or operate an Execution Service, any such
+          Commercial Offering, or a commercial launcher, plugin, managed deployment, or
+          BYOC/BYOL control plane marketed or configured to deploy or run the Licensed
+          Work for Third Parties; or
+      (4) use it through an unauthorized supplier-configured Commercial Offering
+          described in (2) or (3), even in Your own account or with Your own copy.
+      Standard-form agency terms and a customer's acceptance of this License do not
+      authorize a restricted offering.
 
-If you use the software in violation of these terms, such use is not licensed,
-and your licenses will automatically terminate. If the licensor provides you
-with a notice of your violation, and you cease all violation of this license no
-later than 30 days after you receive that notice, your licenses will be
-reinstated retroactively. However, if you violate these terms after such
-reinstatement, any additional violation of these terms will cause your licenses
-to terminate automatically and permanently.
+The following are not restricted, except that paragraph (b) controls over (i) and over
+the distribution permission in (v), and no item below permits using the Licensed Work
+through an unauthorized offering restricted by paragraph (a) or (b):
 
-No Liability
+  (i)   Internal use: Use, modification, and execution of the Licensed Work by Your
+        Group and its Personnel on infrastructure where You control the workload for
+        Your Group's own academic, non-commercial, or commercial research, discovery,
+        development, manufacturing, and production (for example, internal pharmaceutical
+        or biotechnology R&D, including through private internal portals, APIs,
+        notebooks, workbenches, pipelines, and agent tools accessible solely to Your
+        Group and Personnel), excluding developing, testing, validating, or operating
+        any offering restricted by paragraph (a) or (b).
+  (ii)  Professional services: Contract research, modeling, design, and consulting
+        operated internally by You (personally or through Personnel) on infrastructure
+        where You control the workload, where: clients cannot access Your running
+        deployment or execution environment; You (if an individual) or human Personnel
+        exercise project-specific scientific or professional judgment material to
+        methods or deliverables and control whether and how the Licensed Work runs; and
+        clients receive Outputs (whether or not supplying inputs or objectives).
+        Project, target, deliverable, milestone, and time-based fees, pass-through of
+        actual infrastructure cost, internal automation, standard protocols, and batch
+        size do not disqualify an engagement. Standard-form terms relabeling platform
+        users as clients, principals, or collaborators do not qualify.
+  (iii) Academic shared systems: Operation by an accredited educational institution,
+        non-profit research institute, or government lab on shared institutional systems
+        (including cost-recovery core facilities), limited to its Personnel, visiting
+        researchers, and named non-commercial collaborators on that institution's own
+        course or research project—excluding public or open-registration portals or APIs
+        (even if login-gated) and any service operated or sponsored by a commercial
+        entity.
+  (iv)  General-purpose infrastructure: Cloud, HPC, container, notebook, and workflow
+        providers that do not market or offer the Licensed Work as a managed or
+        preconfigured feature.
+  (v)   Distribution and Outputs: Distribution of the Licensed Work itself under Section
+        4 for independent installation and execution, and delivering or reusing Outputs.
 
-As far as the law allows, the software comes as is, without any warranty or
-condition, and the licensor will not be liable to you for any damages arising
-out of these terms or the use or nature of the software, under any kind of
-legal claim.
+4. Distribution and Contributions
 
-Definitions
+You may distribute verbatim or modified copies in any form (patches, binaries,
+notebooks, containers) privately or publicly if You: (a) keep all copyright, patent,
+license, and attribution notices intact; (b) provide this License and accompanying
+third-party notices; and (c) mark modified source files prominently (or state
+modifications in an accompanying notice for binaries).
 
-The licensor is the entity offering these terms, and the software is the
-software the licensor makes available under these terms, including any portion
-of it.
+Recipients receive rights directly from each grantor. By distributing a modification,
+You grant every downstream recipient the Sections 2 and 4 copyright permissions and the
+Section 5 patent license for Your rights in that modification on these terms (subject,
+for Your own modifications only, to any confidentiality or scope terms agreed with a
+private recipient). Covered material stays under this License; separate works merely
+packaged or used alongside keep their own terms. You need not publish private changes,
+disclose source, or monitor recipients' future use, though Section 3 governs any
+restricted offering You also supply. Separately licensed third-party and previously
+released material (listed in a notice file or not) stays under its own terms, and You
+are responsible for complying with them.
 
-you refers to the individual or entity agreeing to these terms.
+Contributions: Unless a signed agreement with Licensor states otherwise, You retain
+ownership of anything You intentionally submit to Licensor for inclusion in the Licensed
+Work ("Contribution") and grant Licensor and its successors and assigns a perpetual,
+irrevocable, worldwide, non-exclusive, royalty-free, transferable, sublicensable
+copyright and patent license to use, copy, modify, distribute, display, perform, make,
+have made, sell, offer for sale, import, and relicense the Contribution and derivatives
+on any terms, including commercial terms. You represent that You have authority to grant
+this and have identified any third-party material included.
 
-your company is any legal entity, sole proprietorship, or other kind of
-organization that you work for, plus all organizations that have control over,
-are under the control of, or are under common control with that
-organization. control means ownership of substantially all the assets of an
-entity, or the power to direct its management and policies by vote, contract, or
-otherwise. Control can be direct or indirect.
+5. Patents
 
-your licenses are all the licenses granted to you for the software under
-these terms.
+For permitted activities, Licensor and each Section 4 distributor of a modification
+grant You a perpetual, worldwide, non-exclusive, royalty-free patent license—irrevocable
+except under Sections 5 and 6—to make, have made, use, offer for sale, sell, and import
+the Licensed Work. Licensor's grant covers claims it controls necessarily infringed by
+the Licensed Work as supplied by Licensor; a distributor's grant covers claims it
+controls necessarily infringed by its modification alone or combined with the Licensed
+Work as distributed by it. Claims infringed solely by later changes or combinations are
+excluded.
 
-use means anything you do with the software requiring one of your licenses.
+If You or an Affiliate file or direct an affirmative patent infringement action
+(excluding a defensive counterclaim or cross-claim to an action first brought against
+You or an Affiliate) alleging that the Licensed Work as supplied directly or indirectly
+infringes a patent, all Section 5 patent grants to You and Your Affiliates for the
+Licensed Work at issue terminate upon filing. Only patent grants terminate on this
+ground.
 
-trademark means trademarks, service marks, and similar rights.
+6. Termination, Cure, and Survival
+
+Out-of-scope use is unlicensed when it occurs. Your grants for the affected Licensed
+Work (including later versions) terminate automatically upon any willful material breach
+(including any willful Section 3 violation), or if You fail to completely cure any other
+material breach within 30 days after first discovering it or receiving Licensor's written
+notice, whichever comes first. A recurrence of a previously cured material breach
+terminates Your grants without a new cure period; reinstatement requires Licensor's
+written consent. Cure preserves Licensor's remedies and damages for prior
+unlicensed use and does not restore a Section 5-terminated patent grant. Termination
+does not affect compliant downstream recipients. The Outputs paragraph, Contributions
+license, effects of patent termination, and Sections 1, 6, 7, and 8 survive termination.
+
+7. Disclaimer of Warranty; Limitation of Liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, LICENSOR AND CONTRIBUTORS PROVIDE THE LICENSED
+WORK AND OUTPUTS "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OR CONDITION OF ANY KIND
+(INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, SAFETY, OR
+NON-INFRINGEMENT), AND ARE NOT LIABLE UNDER ANY LEGAL THEORY FOR ANY DAMAGES (INCLUDING
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, PUNITIVE, OR CONSEQUENTIAL DAMAGES, OR
+LOST DATA, PROFITS, OR BUSINESS INTERRUPTION) ARISING FROM THIS LICENSE OR USE OR
+INABILITY TO USE THE LICENSED WORK OR OUTPUTS, EVEN IF ADVISED OF THEIR POSSIBILITY.
+WHERE LIABILITY CANNOT BE EXCLUDED, THE AGGREGATE LIABILITY OF LICENSOR AND CONTRIBUTORS
+IS LIMITED TO US $100. A GRANTOR MAY PURSUE CLAIMS FOR A CONTRIBUTOR'S OWN BREACH OF
+THIS LICENSE OR UNLICENSED USE OF THE LICENSED WORK WITHOUT REGARD TO THIS SECTION'S
+EXCLUSIONS OR CAP.
+
+8. General
+
+Licensor reserves all ungranted rights and may license rights it controls on other
+terms; a separate signed agreement with Licensor controls for what it covers. No rights
+are granted in Licensor's trademarks, names, or logos (including "Ariax Bio") beyond
+lawful identification, attribution, and notices. You may transfer this License without
+consent solely to an Affiliate or a successor in a merger, acquisition, reorganization,
+or transfer of substantially all relevant business or assets if the transferee assumes
+these terms, without expanding permitted uses or reviving terminated rights; any other
+transfer is void. Each party is responsible for export-control, sanctions, and legal
+compliance. Unenforceable provisions shall be severed or reformed only as necessary,
+leaving the rest in effect. Headings do not affect interpretation.

@@ -76,7 +76,7 @@ markupsafe==3.0.4
 matplotlib==3.11.2
 matplotlib-inline==0.2.2
 mdurl==0.1.2
-metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc3/metaljax-0.11.9+fbc3-py3-none-macosx_14_0_arm64.whl#sha256=0fa13c5def15e89024c624b81f5537492d269c6cb209602a5ba1e00baf25faa2
+metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc4/metaljax-0.11.9+fbc4-py3-none-macosx_26_0_arm64.whl#sha256=e45aff4fdac2be642ee2cec71fec61c1fc3a5ee043bd944c432cbc851f565bc7
 mistune==3.3.4
 ml-collections==1.1.0
 ml-dtypes==0.6.0

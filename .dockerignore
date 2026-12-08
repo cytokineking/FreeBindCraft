@@ -37,3 +37,16 @@ results/
 .ssh/
 .codex/
 .agents/
+
+.uv-cache/
+.python/
+.micromamba/
+.metaljax-src/
+.claude/
+mosaic/
+remote_artifacts/
+bindcraft_out/
+inputs/
+ipSAE.py
+FASPR-master/
+ColabDesign-main/

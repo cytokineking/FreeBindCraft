@@ -12,9 +12,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -116,17 +118,27 @@ if mode == "silent_exit":
     sys.exit(0)
 
 if mode == "fail_worker1" and worker_id == 1:
-    # Claim one trajectory, do not write a PDB, and crash immediately.
+    # Claim one trajectory, do not write a PDB, signal sibling worker, and crash immediately.
     paths = cs.generate_directories(out_dir)
     state = cs.CampaignState(out_dir)
-    claim_id, reason, _ = state.claim_trajectory(
-        worker_id, design_paths=paths, expected_invocation_id=inv_id
-    )
-    if claim_id is not None:
-        state.reserve_design_name(
-            claim_id, f"FAIL_l80_s{worker_id}", paths, expected_invocation_id=inv_id
+    claim_id = None
+    try:
+        claim_id, reason, _ = state.claim_trajectory(
+            worker_id, design_paths=paths, expected_invocation_id=inv_id
         )
+        if claim_id is not None:
+            state.reserve_design_name(
+                claim_id, f"FAIL_l80_s{worker_id}", paths, expected_invocation_id=inv_id
+            )
+    finally:
+        (out_dir / ".worker1_claimed").write_text(str(claim_id or ""), encoding="utf-8")
     sys.exit(17)
+
+if mode == "fail_worker1" and worker_id != 1:
+    # Synchronize strictly with worker 1's claim sentinel (no wall-clock race deadline).
+    sentinel = out_dir / ".worker1_claimed"
+    while not sentinel.exists():
+        time.sleep(0.005)
 
 paths = cs.generate_directories(out_dir)
 traj_labels, design_labels, _ = cs.generate_dataframe_labels()
@@ -182,15 +194,21 @@ while True:
     assert checkpoint.begin_attempt(design_name, cs.accepted_pdb_names(paths))
 
     time.sleep(rng.uniform(0.005, 0.02))
-    # Decide deterministically (independent of which worker wins a claim) whether to accept
+    # Decide deterministically (synchronized across concurrent workers) whether to accept
     accept = False
     if mode == "goal":
         accept = True
-    elif mode == "exhaust_partial":
-        # Exactly 2 accepted designs across the campaign regardless of worker scheduling
-        accept = len(cs.matched_accepted_designs(paths, mpnn_csv)) < 2 and (worker_id in (0, 1))
-    elif mode == "max_attempts":
-        accept = len(cs.matched_accepted_designs(paths, mpnn_csv)) < 1
+    elif mode in ("exhaust_partial", "max_attempts"):
+        quota_limit = 2 if mode == "exhaust_partial" else 1
+        quota_lock = out_dir / ".test_accept_quota.lock"
+        quota_file = out_dir / ".test_accept_quota.json"
+        with cs.locked_file(quota_lock):
+            current = 0
+            if quota_file.is_file():
+                current = int(json.loads(quota_file.read_text(encoding="utf-8")).get("accepted", 0))
+            if current < quota_limit:
+                cs.atomic_write_json(quota_file, {"accepted": current + 1})
+                accept = True
 
     if accept:
         (Path(paths["Trajectory/Relaxed"]) / f"{design_name}.pdb").write_text(f"TRAJ {design_name}\n")
@@ -227,6 +245,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
         self.assertIsNone(defaults.workers_per_gpu)
         self.assertIsNone(defaults.max_workers_per_gpu)
         self.assertIsNone(defaults.worker_launch_stagger)
+        self.assertIsNone(defaults.gpu_memory_cap)
         self.assertFalse(defaults.finalize_only)
 
         parsed = _parse_cli(
@@ -236,6 +255,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
             "--workers-per-gpu", "auto",
             "--max-workers-per-gpu", "2",
             "--worker-launch-stagger", "1.5",
+            "--gpu-memory-cap", "0.80",
             "--finalize-only",
         )
         self.assertFalse(parsed.auto_multi_gpu)
@@ -244,7 +264,9 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
         self.assertEqual(parsed.workers_per_gpu, "auto")
         self.assertEqual(parsed.max_workers_per_gpu, 2)
         self.assertEqual(parsed.worker_launch_stagger, 1.5)
+        self.assertEqual(parsed.gpu_memory_cap, "0.80")
         self.assertTrue(parsed.finalize_only)
+        self.assertEqual(_parse_cli("--gpu-memory-cap", "auto").gpu_memory_cap, "auto")
 
         for bad in (
             ("--design-workers", "0"),
@@ -252,6 +274,12 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
             ("--workers-per-gpu", "0"),
             ("--workers-per-gpu", "many"),
             ("--worker-launch-stagger", "-0.5"),
+            ("--gpu-memory-cap", "0"),
+            ("--gpu-memory-cap", "-0.2"),
+            ("--gpu-memory-cap", "1.1"),
+            ("--gpu-memory-cap", "nan"),
+            ("--gpu-memory-cap", "inf"),
+            ("--gpu-memory-cap", "high"),
         ):
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as caught:
@@ -266,6 +294,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
             "workers_per_gpu": 2,
             "max_workers_per_gpu": 4,
             "worker_launch_stagger": 3.0,
+            "gpu_memory_cap": 0.78,
         }
         # JSON beats default
         cfg = design_workers.resolve_multi_gpu_config(_parse_cli(), adv)
@@ -279,6 +308,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
             "BINDCRAFT_WORKERS_PER_GPU": "auto",
             "BINDCRAFT_MAX_WORKERS_PER_GPU": "3",
             "BINDCRAFT_WORKER_LAUNCH_STAGGER": "0.5",
+            "BINDCRAFT_GPU_MEMORY_CAP": "0.82",
         }
         with patch.dict(os.environ, env_patch, clear=False):
             cfg_env = design_workers.resolve_multi_gpu_config(_parse_cli(), adv)
@@ -288,6 +318,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg_env["workers_per_gpu"], "auto")
         self.assertEqual(cfg_env["max_workers_per_gpu"], 3)
         self.assertEqual(cfg_env["worker_launch_stagger"], 0.5)
+        self.assertEqual(cfg_env["gpu_memory_cap"], 0.82)
 
         # CLI beats env
         cli = _parse_cli(
@@ -297,6 +328,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
             "--workers-per-gpu", "1",
             "--max-workers-per-gpu", "2",
             "--worker-launch-stagger", "0",
+            "--gpu-memory-cap", "0.90",
         )
         with patch.dict(os.environ, env_patch, clear=False):
             cfg_cli = design_workers.resolve_multi_gpu_config(cli, adv)
@@ -306,6 +338,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg_cli["workers_per_gpu"], 1)
         self.assertEqual(cfg_cli["max_workers_per_gpu"], 2)
         self.assertEqual(cfg_cli["worker_launch_stagger"], 0.0)
+        self.assertEqual(cfg_cli["gpu_memory_cap"], 0.90)
 
     def test_plan_design_workers_multi_gpu_budget_and_tmol_headroom(self):
         fake_gpus = [f"GPU-00000000-0000-0000-0000-00000000000{i}" for i in range(4)]
@@ -313,13 +346,15 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
 
         with patch.object(design_workers, "visible_design_gpus", return_value=fake_gpus), \
              patch.object(design_workers, "design_gpu_memory_gb", return_value=fake_mem), \
-             patch.object(design_workers, "available_host_memory_gb", return_value=256.0):
-            # Default: 1 worker per visible GPU -> 4 workers across 4 cards
+             patch.object(design_workers, "design_gpu_capabilities", return_value={}), \
+             patch.object(design_workers, "available_host_memory_gb", return_value=256.0), \
+             patch.object(design_workers, "available_cpu_cores", return_value=32):
+            # Default: 1 worker per visible GPU -> 4 workers across 4 cards, unified 0.85 occupancy cap
             base_cfg = design_workers.resolve_multi_gpu_config(_parse_cli(), {})
             plan = design_workers.plan_design_workers(base_cfg, residue_count=250, backend="tmol")
             self.assertEqual(len(plan), 4)
             self.assertEqual([w["card"] for w in plan], [0, 1, 2, 3])
-            self.assertEqual([w["memory_fraction"] for w in plan], [0.0, 0.0, 0.0, 0.0])
+            self.assertTrue(all(0.75 < w["memory_fraction"] <= 0.85 for w in plan))
 
             # Trajectory budget < GPU count caps fan-out to budget
             capped = design_workers.plan_design_workers(base_cfg, residue_count=250, trajectory_budget=2, backend="tmol")
@@ -345,6 +380,619 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
             bad_cfg = design_workers.resolve_multi_gpu_config(_parse_cli("--gpu-ids", "9"), {})
             with self.assertRaisesRegex(ValueError, "not visible"):
                 design_workers.plan_design_workers(bad_cfg)
+
+    def test_smart_cuda_auto_packing_cliff_protection_and_memory_cap_semantics(self):
+        l40_id = "GPU-00000000-0000-0000-0000-000000000040"
+        rtx_id = "GPU-00000000-0000-0000-0000-000000000096"
+        g24_id = "GPU-00000000-0000-0000-0000-000000000024"
+        cueq_meta = {
+            l40_id: {"uuid": l40_id, "cc_major": 8, "cc_minor": 9, "sm_count": 142, "compute_mode": 0, "has_cueq_pkg": True},
+            rtx_id: {"uuid": rtx_id, "cc_major": 12, "cc_minor": 0, "sm_count": 188, "compute_mode": 0, "has_cueq_pkg": True},
+            g24_id: {"uuid": g24_id, "cc_major": 8, "cc_minor": 9, "sm_count": 58, "compute_mode": 0, "has_cueq_pkg": True},
+        }
+        auto_cfg = design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "auto"), {})
+
+        # 1. Total-device-occupancy budget accounts for pre-existing GPU occupancy + openmm/tmol reserves
+        self.assertAlmostEqual(design_workers.compute_cuda_card_budget_gb(47.0, 48.0, 0.85), 39.8, places=3)
+        self.assertAlmostEqual(design_workers.compute_cuda_card_budget_gb(30.0, 48.0, 0.85), 22.8, places=3)
+        self.assertGreater(
+            design_workers.estimate_non_jax_gpu_reserve_gb("openmm"),
+            design_workers.estimate_non_jax_gpu_reserve_gb("pyrosetta"),
+        )
+        # Floored (never rounded up): 17.40 / 48.0 = 0.3625 -> 0.362
+        fracs_l40 = design_workers.design_worker_memory_fractions(46.5, 48.0, 2, backend="tmol", memory_cap=0.85)
+        self.assertEqual(fracs_l40, [0.362, 0.362])
+
+        # 2. L40 48 GB + CA2 (N=406) + pyrosetta -> picks k=2 unchunked (k=3 rejected by memory + cliff)
+        with patch.object(design_workers, "visible_design_gpus", return_value=[l40_id]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={l40_id: (46.5, 48.0)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value=cueq_meta), \
+             patch.object(design_workers, "available_host_memory_gb", return_value=128.0), \
+             patch.object(design_workers, "available_cpu_cores", return_value=16):
+            plan_l40_pr = design_workers.plan_design_workers(auto_cfg, residue_count=406, backend="pyrosetta")
+            self.assertEqual(len(plan_l40_pr), 2)
+            self.assertEqual(plan_l40_pr[0]["unchunked_max_len"], 512)
+
+            # Pure cliff veto: at N=390 under free=47.5/48.0 cap=0.95, k=3 fits memory+10% slack
+            # (~14.28 >= 13.94 GiB) yet drops below the 14.5 GiB unchunking tier (384 < 390),
+            # so auto vetoes k=3 strictly on the cliff.
+            cliff_cfg = design_workers.resolve_multi_gpu_config(
+                _parse_cli("--workers-per-gpu", "auto", "--gpu-memory-cap", "0.95"), {}
+            )
+            with patch.object(design_workers, "design_gpu_memory_gb", return_value={l40_id: (47.5, 48.0)}):
+                plan_cliff = design_workers.plan_design_workers(cliff_cfg, residue_count=390, backend="pyrosetta")
+            self.assertEqual(len(plan_cliff), 2)
+            self.assertIn("cliff", plan_cliff[0]["decision"])
+
+            # Pure cliff protection back to k=1: on a 32 GB card (free=31.5, cap=0.95) at N=390,
+            # k=2 fits memory+10% slack (~14.18 >= 13.94 GiB) yet drops below 14.5 GiB (chunked).
+            k_g32, trace_g32 = design_workers.choose_cuda_workers_for_card(
+                cliff_cfg, 31.5, 390, backend="pyrosetta", total_gb=32.0, card_meta=cueq_meta[l40_id]
+            )
+            self.assertEqual(k_g32, 1)
+            self.assertEqual(trace_g32["reason"], "auto_unchunking_cliff_protected")
+
+            # L40 + CA2 (N=406) + tmol -> GPU-saturated, auto stays at k=1
+            plan_l40_tmol_ca2 = design_workers.plan_design_workers(auto_cfg, residue_count=406, backend="tmol")
+            self.assertEqual(len(plan_l40_tmol_ca2), 1)
+            self.assertIn("auto_gpu_saturated", plan_l40_tmol_ca2[0]["decision"])
+
+            # L40 + Ubiquitin (N=146) + tmol -> high overlap gain, auto packs k=2
+            plan_l40_tmol_ubq = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(plan_l40_tmol_ubq), 2)
+
+            # Default inter-rung stagger becomes 20 s automatically when sharing a GPU, 0 when explicit 0
+            self.assertEqual(
+                design_workers.effective_launch_stagger_seconds(_parse_cli(), {}, auto_cfg, plan_l40_pr),
+                design_workers.AUTO_PACKED_LAUNCH_STAGGER_SECONDS,
+            )
+            explicit_zero_cli = _parse_cli("--worker-launch-stagger", "0")
+            explicit_zero_cfg = design_workers.resolve_multi_gpu_config(explicit_zero_cli, {})
+            self.assertEqual(
+                design_workers.effective_launch_stagger_seconds(explicit_zero_cli, {}, explicit_zero_cfg, plan_l40_pr),
+                0.0,
+            )
+
+        # 3. 24 GB card + CA2 (N=406) + pyrosetta -> k=2 vetoed by cliff/VRAM, stays at k=1; Ubiquitin -> k=2
+        with patch.object(design_workers, "visible_design_gpus", return_value=[g24_id]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={g24_id: (23.2, 24.0)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value=cueq_meta), \
+             patch.object(design_workers, "available_host_memory_gb", return_value=128.0), \
+             patch.object(design_workers, "available_cpu_cores", return_value=16):
+            self.assertEqual(len(design_workers.plan_design_workers(auto_cfg, residue_count=406, backend="pyrosetta")), 1)
+            self.assertEqual(len(design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="pyrosetta")), 2)
+
+        # 4. 96 GB card + CA2 + pyrosetta -> picks k=2 (throughput-optimal, never blindly 7!)
+        with patch.object(design_workers, "visible_design_gpus", return_value=[rtx_id]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={rtx_id: (94.0, 96.0)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value=cueq_meta), \
+             patch.object(design_workers, "available_host_memory_gb", return_value=256.0), \
+             patch.object(design_workers, "available_cpu_cores", return_value=32):
+            plan_96 = design_workers.plan_design_workers(auto_cfg, residue_count=406, backend="pyrosetta")
+            self.assertEqual(len(plan_96), 2)
+            self.assertEqual(plan_96[0]["unchunked_max_len"], 768)
+
+        # 5. Exclusive_Process compute mode & platform allocator force auto=1
+        excl_meta = dict(cueq_meta[l40_id], compute_mode=3)
+        k_excl, trace_excl = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 46.5, 146, backend="pyrosetta", total_gb=48.0, card_meta=excl_meta
+        )
+        self.assertEqual(k_excl, 1)
+        self.assertEqual(trace_excl["reason"], "exclusive_compute_mode")
+
+        with patch.dict(os.environ, {"XLA_PYTHON_CLIENT_ALLOCATOR": "platform"}, clear=False):
+            with self.assertWarns(RuntimeWarning):
+                k_plat, trace_plat = design_workers.choose_cuda_workers_for_card(
+                    auto_cfg, 46.5, 146, backend="pyrosetta", total_gb=48.0, card_meta=cueq_meta[l40_id]
+                )
+        self.assertEqual(k_plat, 1)
+        self.assertEqual(trace_plat["reason"], "unenforceable_allocator")
+
+        # 6. XLA_PYTHON_CLIENT_PREALLOCATE=false does NOT suppress fraction injection;
+        # set_xla_mem_fraction_env strips XLA_CLIENT_MEM_FRACTION to avoid jaxlib crash.
+        env_prealloc = {"XLA_PYTHON_CLIENT_PREALLOCATE": "false", "XLA_CLIENT_MEM_FRACTION": "0.95"}
+        self.assertFalse(design_workers.has_explicit_xla_fraction_env({"XLA_PYTHON_CLIENT_PREALLOCATE": "false"}))
+        design_workers.set_xla_mem_fraction_env(env_prealloc, 0.412)
+        self.assertNotIn("XLA_CLIENT_MEM_FRACTION", env_prealloc)
+        self.assertEqual(env_prealloc["XLA_PYTHON_CLIENT_MEM_FRACTION"], "0.412")
+        self.assertEqual(env_prealloc["XLA_PYTHON_CLIENT_PREALLOCATE"], "false")
+
+    def test_apple_silicon_metal_planning_caps_and_single_worker_env(self):
+        # Metal default cap is 0.75; explicit 0.85 honored; > 0.90 clamped with warning
+        self.assertEqual(design_workers.resolve_effective_gpu_memory_cap("auto", platform_name="metal"), 0.75)
+        self.assertEqual(design_workers.resolve_effective_gpu_memory_cap(0.85, platform_name="metal"), 0.85)
+        with self.assertWarns(RuntimeWarning):
+            self.assertEqual(design_workers.resolve_effective_gpu_memory_cap(0.95, platform_name="metal"), 0.90)
+
+        m5_128 = {
+            "device_id": "metal:0",
+            "total_gb": 128.0,
+            "claimed_gb": 20.0,
+            "available_gb": 108.0,
+            "recommended_working_set_gb": 96.0,
+            "has_metal_flash": True,
+        }
+        mac_24 = {
+            "device_id": "metal:0",
+            "total_gb": 24.0,
+            "claimed_gb": 6.0,
+            "available_gb": 18.0,
+            "recommended_working_set_gb": 16.0,
+            "has_metal_flash": False,
+        }
+        with patch.object(design_workers, "_metal_active", return_value=True), \
+             patch.object(design_workers, "discover_metal_device", return_value=m5_128):
+            self.assertEqual(design_workers.visible_design_gpus(), ["metal:0"])
+            # Metal auto stays conservative at k=1
+            auto_cfg = design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "auto"), {})
+            plan_auto = design_workers.plan_design_workers(auto_cfg, residue_count=406, backend="tmol")
+            self.assertEqual(len(plan_auto), 1)
+            self.assertEqual(plan_auto[0]["platform"], "metal")
+            self.assertEqual(plan_auto[0]["metal_sys_mb"], int(0.75 * 128 * 1024))
+
+            # Manual --workers-per-gpu 2 on 128 GB M5 Max unlocks 2 partitioned workers
+            man2_cfg = design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "2"), {})
+            plan_2 = design_workers.plan_design_workers(man2_cfg, residue_count=406, backend="tmol")
+            self.assertEqual(len(plan_2), 2)
+            self.assertEqual([w["rung"] for w in plan_2], [0, 1])
+            self.assertEqual(plan_2[0]["metal_sys_mb"], 98304)
+            # (96 - 20 - 4 drift cushion) / 2 - 1.5 = 34.5 GiB = 35328 MiB per worker
+            self.assertEqual(plan_2[0]["metal_budget_mb"], 35328)
+
+            # Single-worker Metal env injection sets METALJAX_MEM_SYS_MB & BUDGET_MB without touching CUDA vars
+            test_env = {"JAX_PLATFORMS": "metal"}
+            res = design_workers.apply_single_worker_memory_env(
+                auto_cfg, backend="tmol", gpu_id="metal:0", environ=test_env
+            )
+            self.assertTrue(res["applied"])
+            self.assertEqual(test_env["METALJAX_MEM_SYS_MB"], "98304")
+            self.assertEqual(test_env["METALJAX_MEM_BUDGET_MB"], str(int((96.0 - 1.5) * 1024)))
+            self.assertNotIn("XLA_PYTHON_CLIENT_MEM_FRACTION", test_env)
+
+        # Low-RAM 24 GB Mac refuses manual k=2 packing and caps back to 1
+        with patch.object(design_workers, "_metal_active", return_value=True), \
+             patch.object(design_workers, "discover_metal_device", return_value=mac_24):
+            man2_cfg = design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "2"), {})
+            with self.assertWarns(RuntimeWarning):
+                plan_24 = design_workers.plan_design_workers(man2_cfg, residue_count=146, backend="pyrosetta")
+            self.assertEqual(len(plan_24), 1)
+
+        # Single-worker CUDA env injection uses unified occupancy semantics (replaces old 0.70 tmol hack)
+        cuda_env = {"XLA_PYTHON_CLIENT_PREALLOCATE": "false", "XLA_CLIENT_MEM_FRACTION": ""}
+        with patch.object(design_workers, "_metal_active", return_value=False), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-0": (94.0, 96.0)}):
+            res_cuda = design_workers.apply_single_worker_memory_env(
+                design_workers.resolve_multi_gpu_config(_parse_cli(), {}),
+                backend="tmol", gpu_id="GPU-0", environ=cuda_env,
+            )
+        self.assertTrue(res_cuda["applied"])
+        self.assertNotIn("XLA_CLIENT_MEM_FRACTION", cuda_env)
+        # (94.0 - 14.4 - 2.25) / 96.0 = 0.8057 -> floored 0.805
+        self.assertEqual(cuda_env["XLA_PYTHON_CLIENT_MEM_FRACTION"], "0.805")
+
+    def test_track_a_calibrated_auto_packing_cuda_and_metal_policies(self):
+        """Verify empirically calibrated Track A auto-packing rules across CUDA tiers and Metal."""
+        l40_id = "GPU-00000000-0000-0000-0000-000000000040"
+        h100_id = "GPU-00000000-0000-0000-0000-000000000080"
+        g24_id = "GPU-00000000-0000-0000-0000-000000000024"
+        # Use real-world reported VRAM sizes (47.99 / 79.65 GiB), never brittle literal 48/80 GiB.
+        meta = {
+            l40_id: {"uuid": l40_id, "cc_major": 8, "cc_minor": 9, "sm_count": 142, "compute_mode": 0, "has_cueq_pkg": True},
+            h100_id: {"uuid": h100_id, "cc_major": 9, "cc_minor": 0, "sm_count": 114, "compute_mode": 0, "has_cueq_pkg": True},
+            g24_id: {"uuid": g24_id, "cc_major": 8, "cc_minor": 9, "sm_count": 58, "compute_mode": 0, "has_cueq_pkg": True},
+        }
+        auto_cfg = design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "auto"), {})
+
+        # 1. CUDA tmol: packs k=2 for small N<=160 on >=40 GiB cards, stays k=1 for N>160 (fixes L40/A6000 regression)
+        for card_id, (free_gb, total_gb) in ((l40_id, (46.5, 47.99)), (h100_id, (78.0, 79.65))):
+            k146, _ = design_workers.choose_cuda_workers_for_card(
+                auto_cfg, free_gb, 146, backend="tmol", total_gb=total_gb, card_meta=meta[card_id], environ={},
+            )
+            self.assertEqual(k146, 2, msg=f"expected k=2 for {card_id} N=146 tmol")
+            for n_sat in (224, 320, 406):
+                k_sat, trace_sat = design_workers.choose_cuda_workers_for_card(
+                    auto_cfg, free_gb, n_sat, backend="tmol", total_gb=total_gb, card_meta=meta[card_id], environ={},
+                )
+                self.assertEqual(k_sat, 1, msg=f"expected k=1 for {card_id} N={n_sat} tmol")
+                self.assertEqual(trace_sat["reason"], "auto_gpu_saturated")
+
+        # 2. CUDA <40 GiB cards (24 GB RTX 4090 & 32 GB cc=12 RTX 5090): stay k=1 under tmol/GPU openmm, k=2 pyrosetta
+        g32_meta = {"uuid": "GPU-32", "cc_major": 12, "cc_minor": 0, "sm_count": 170, "compute_mode": 0, "has_cueq_pkg": True}
+        for total_gb_s, free_gb_s, card_m in ((23.99, 23.2, meta[g24_id]), (31.99, 31.2, g32_meta)):
+            for n_sm in (100, 146):
+                for gpu_b in ("tmol", "openmm"):
+                    k_sm_gpu, _ = design_workers.choose_cuda_workers_for_card(
+                        auto_cfg, free_gb_s, n_sm, backend=gpu_b, total_gb=total_gb_s, card_meta=card_m, environ={},
+                    )
+                    self.assertEqual(k_sm_gpu, 1, msg=f"expected k=1 for {total_gb_s} GiB {gpu_b} N={n_sm}")
+        k24_pr, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 23.2, 146, backend="pyrosetta", total_gb=23.99, card_meta=meta[g24_id], environ={},
+        )
+        self.assertEqual(k24_pr, 2)
+
+        # 2b. Wide range [100, 204] on L40 tmol stays k=1 (uses max_n=204, never midpoint 152)
+        k_wide, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 46.5, 204, min_residue_count=100, backend="tmol", total_gb=47.99,
+            card_meta=meta[l40_id], environ={},
+        )
+        self.assertEqual(k_wide, 1)
+
+        # 3. CUDA OpenMM defaults to GPU relax (k=1 at N=224); case-sensitive CPU check matches OpenMM runtime
+        k_omm_gpu, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 46.5, 224, backend="openmm", total_gb=47.99, card_meta=meta[l40_id], environ={},
+        )
+        self.assertEqual(k_omm_gpu, 1)
+        # Lowercase 'cpu,CUDA' falls through to CUDA in OpenMM -> must stay GPU profile (k=1)
+        k_omm_lower, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 46.5, 224, backend="openmm", total_gb=47.99, card_meta=meta[l40_id],
+            environ={"OPENMM_PLATFORM_ORDER": "cpu,CUDA"},
+        )
+        self.assertEqual(k_omm_lower, 1)
+        k_omm_cpu, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 46.5, 224, backend="openmm", total_gb=47.99, card_meta=meta[l40_id],
+            environ={"OPENMM_PLATFORM_ORDER": "CPU"},
+        )
+        self.assertEqual(k_omm_cpu, 2)
+
+        # 4. CUDA PyRosetta: capped at k=2 (never speculative k=3/4 even on H100 N=100 + MPS); k=1 above N=420
+        k_h100_100, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 78.0, 100, backend="pyrosetta", total_gb=79.65, card_meta=meta[h100_id],
+            mps_active=True, environ={},
+        )
+        self.assertEqual(k_h100_100, 2)
+        k_h100_512, trace_512 = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 78.0, 512, backend="pyrosetta", total_gb=79.65, card_meta=meta[h100_id], environ={},
+        )
+        self.assertEqual(k_h100_512, 1)
+        self.assertEqual(trace_512["reason"], "auto_gpu_saturated")
+
+        # 5. Structured (target_residue_count, binder_length_min, binder_length_max) never under-sizes
+        self.assertEqual(
+            design_workers._resolve_length_bounds(None, 406, target_residue_count=76),
+            (406, 406),
+        )
+        k_struct, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 46.5, None, backend="tmol", total_gb=47.99,
+            target_residue_count=76, binder_length_min=24, binder_length_max=70,
+            card_meta=meta[l40_id], environ={},
+        )
+        self.assertEqual(k_struct, 2)
+        k_struct_lg, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 46.5, None, backend="tmol", total_gb=47.99,
+            target_residue_count=174, binder_length_min=50, binder_length_max=150,
+            card_meta=meta[l40_id], environ={},
+        )
+        self.assertEqual(k_struct_lg, 1)
+
+        # 6. Apple Silicon Metal auto: isolate from ambient FREEBINDCRAFT_METAL_* / METALJAX_* env vars
+        clean_metal_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("FREEBINDCRAFT_METAL_", "METALJAX_"))
+        }
+        m5_128_clean = {
+            "device_id": "metal:0", "total_gb": 128.0, "claimed_gb": 36.0,
+            "available_gb": 92.0, "recommended_working_set_gb": 107.5, "has_metal_flash": True,
+        }
+        with patch.dict(os.environ, clean_metal_env, clear=True), \
+             patch.object(design_workers, "_metal_active", return_value=True), \
+             patch.object(design_workers, "discover_metal_device", return_value=m5_128_clean), \
+             patch.object(design_workers, "available_cpu_cores", return_value=16):
+            p_m5_146 = design_workers.plan_design_workers(
+                auto_cfg, target_residue_count=76, binder_length_min=70, binder_length_max=70, backend="tmol",
+            )
+            self.assertEqual(len(p_m5_146), 2)
+            self.assertIn("metal_auto_packed", p_m5_146[0]["decision"])
+
+            # Saturated N=224 stays k=1
+            p_m5_224 = design_workers.plan_design_workers(auto_cfg, residue_count=224, backend="tmol")
+            self.assertEqual(len(p_m5_224), 1)
+            self.assertIn("metal_auto_saturated", p_m5_224[0]["decision"])
+
+            # --max-workers-per-gpu 1 stays binding on Metal auto
+            cap1_cfg = design_workers.resolve_multi_gpu_config(
+                _parse_cli("--workers-per-gpu", "auto", "--max-workers-per-gpu", "1"), {},
+            )
+            p_m5_cap1 = design_workers.plan_design_workers(cap1_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(p_m5_cap1), 1)
+            self.assertIn("metal_auto_ceiling_1", p_m5_cap1[0]["decision"])
+
+            # --no-fast-kernels disables flash -> stays k=1
+            p_m5_nof = design_workers.plan_design_workers(
+                auto_cfg, residue_count=146, backend="tmol", fast_kernels_enabled=False,
+            )
+            self.assertEqual(len(p_m5_nof), 1)
+            self.assertIn("metal_auto_no_flash", p_m5_nof[0]["decision"])
+
+        # Sub-MiB boundary check: floored budget_mb (6479 MiB) < ceil(need_gb*1024) (6480 MiB) must NOT admit k=2
+        m5_boundary = dict(m5_128_clean, claimed_gb=76.3446044921875, available_gb=51.6553955078125)
+        with patch.dict(os.environ, clean_metal_env, clear=True), \
+             patch.object(design_workers, "_metal_active", return_value=True), \
+             patch.object(design_workers, "discover_metal_device", return_value=m5_boundary), \
+             patch.object(design_workers, "available_cpu_cores", return_value=16):
+            p_edge = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(p_edge), 1)
+            self.assertIn("metal_auto_memory_bound", p_edge[0]["decision"])
+
+        # Busy desktop M5 128 GB (claimed=86 GiB under default cap=0.75 -> 96 GiB sys) stays k=1 safely
+        m5_128_busy = dict(m5_128_clean, claimed_gb=86.0, available_gb=42.0)
+        with patch.dict(os.environ, clean_metal_env, clear=True), \
+             patch.object(design_workers, "_metal_active", return_value=True), \
+             patch.object(design_workers, "discover_metal_device", return_value=m5_128_busy), \
+             patch.object(design_workers, "available_cpu_cores", return_value=16):
+            p_busy = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(p_busy), 1)
+            self.assertIn("metal_auto_memory_bound", p_busy[0]["decision"])
+
+        # Untested 64 GB flash-enabled Mac stays conservative k=1 under auto
+        m5_64 = dict(m5_128_clean, total_gb=64.0, claimed_gb=16.0, available_gb=48.0, recommended_working_set_gb=48.0)
+        with patch.dict(os.environ, clean_metal_env, clear=True), \
+             patch.object(design_workers, "_metal_active", return_value=True), \
+             patch.object(design_workers, "discover_metal_device", return_value=m5_64), \
+             patch.object(design_workers, "available_cpu_cores", return_value=14):
+            p_64 = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(p_64), 1)
+            self.assertIn("metal_auto_ram_conservative", p_64[0]["decision"])
+
+    def test_council_p1_regressions_and_real_launch_env_capture(self):
+        """Cover every council-flagged edge case including end-to-end child environment capture."""
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("XLA_", "METALJAX_", "FREEBINDCRAFT_", "TF_FORCE_UNIFIED_MEMORY",
+                                 "JAX_PLATFORMS", "JAX_PLATFORM_NAME",
+                                 "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                                 "RAYON_NUM_THREADS", "OPENMM_PLATFORM_ORDER"))
+        }
+        g96 = "GPU-00000000-0000-0000-0000-000000000096"
+        g48 = "GPU-00000000-0000-0000-0000-000000000048"
+        g24 = "GPU-00000000-0000-0000-0000-000000000024"
+        cueq_meta = {
+            g96: {"uuid": g96, "cc_major": 12, "cc_minor": 0, "sm_count": 188, "compute_mode": 0, "has_cueq_pkg": True},
+            g48: {"uuid": g48, "cc_major": 8, "cc_minor": 9, "sm_count": 142, "compute_mode": 0, "has_cueq_pkg": True},
+            g24: {"uuid": g24, "cc_major": 8, "cc_minor": 9, "sm_count": 58, "compute_mode": 0, "has_cueq_pkg": True},
+        }
+
+        with patch.dict(os.environ, clean_env, clear=True):
+            # 1. Monotonicity & no cap bypass: busy 96 GB card (46 used, 50 free) at cap=0.50 -> frac=0.0 (never 98.9%!)
+            self.assertEqual(
+                design_workers.design_worker_memory_fractions(50.0, 96.0, 1, backend="tmol", memory_cap=0.50),
+                [0.0],
+            )
+            # Valid small cap 0.05 never jumps upward to 0.10
+            frac_005 = design_workers.design_worker_memory_fractions(94.0, 96.0, 1, backend="pyrosetta", memory_cap=0.05)[0]
+            self.assertGreater(frac_005, 0.0)
+            self.assertLessEqual(frac_005, 0.05)
+            # Nearly full 48 GB card (6 GB free) at cap=0.85 leaves 0 budget -> raises ValueError instead of OOMing
+            with patch.object(design_workers, "visible_design_gpus", return_value=[g48]), \
+                 patch.object(design_workers, "design_gpu_memory_gb", return_value={g48: (6.0, 48.0)}), \
+                 patch.object(design_workers, "design_gpu_capabilities", return_value=cueq_meta):
+                with self.assertWarns(RuntimeWarning), self.assertRaisesRegex(ValueError, "usable capacity"):
+                    design_workers.plan_design_workers(
+                        design_workers.resolve_multi_gpu_config(_parse_cli(), {}),
+                        residue_count=146, backend="tmol",
+                    )
+
+            # 2. Missing telemetry still applies conservative fallback cap to multi-GPU launched children
+            with patch.object(design_workers, "visible_design_gpus", return_value=[g48, g96]), \
+                 patch.object(design_workers, "design_gpu_memory_gb", return_value={}), \
+                 patch.object(design_workers, "design_gpu_capabilities", return_value={}):
+                cfg_cap20 = design_workers.resolve_multi_gpu_config(_parse_cli("--gpu-memory-cap", "0.20"), {})
+                with self.assertWarns(RuntimeWarning):
+                    plan_notel = design_workers.plan_design_workers(cfg_cap20, residue_count=146, backend="tmol")
+                self.assertEqual(len(plan_notel), 2)
+                self.assertTrue(all(0.0 < w["memory_fraction"] <= 0.20 for w in plan_notel))
+
+            # 3. Tighter inherited XLA fraction (0.15 on 96 GB = 14.4 GiB) MUST govern BOTH fraction and unchunked tier (384, never 768!)
+            with patch.dict(os.environ, {"XLA_PYTHON_CLIENT_MEM_FRACTION": "0.15"}, clear=False), \
+                 patch.object(design_workers, "visible_design_gpus", return_value=[g96]), \
+                 patch.object(design_workers, "design_gpu_memory_gb", return_value={g96: (94.0, 96.0)}), \
+                 patch.object(design_workers, "design_gpu_capabilities", return_value=cueq_meta), \
+                 patch.object(design_workers, "available_host_memory_gb", return_value=256.0), \
+                 patch.object(design_workers, "available_cpu_cores", return_value=32):
+                cfg_k2 = design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "2"), {})
+                plan_tight = design_workers.plan_design_workers(cfg_k2, residue_count=146, backend="pyrosetta")
+                self.assertEqual(len(plan_tight), 2)
+                self.assertAlmostEqual(plan_tight[0]["memory_fraction"], 0.15, places=3)
+                self.assertEqual(plan_tight[0]["unchunked_max_len"], 384)
+
+            # 4. Dual XLA_CLIENT_MEM_FRACTION + XLA_PYTHON_CLIENT_MEM_FRACTION normalized in standalone mode
+            dual_env = {"XLA_CLIENT_MEM_FRACTION": "0.40", "XLA_PYTHON_CLIENT_MEM_FRACTION": "0.40"}
+            with patch.object(design_workers, "_metal_active", return_value=False):
+                design_workers.apply_single_worker_memory_env(
+                    design_workers.resolve_multi_gpu_config(_parse_cli(), {}),
+                    backend="tmol", environ=dual_env,
+                )
+            self.assertNotIn("XLA_CLIENT_MEM_FRACTION", dual_env)
+            self.assertEqual(dual_env["XLA_PYTHON_CLIENT_MEM_FRACTION"], "0.400")
+
+            # 5. Kernel env overrides: FREEBINDCRAFT_CUDA_FLASH_ATTN=cudnn reverts to stock_or_cudnn_o3 (23.5 GiB need)
+            with patch.dict(os.environ, {"FREEBINDCRAFT_CUDA_FLASH_ATTN": "cudnn"}, clear=False):
+                k_cudnn, trace_cudnn = design_workers.choose_cuda_workers_for_card(
+                    design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "auto"), {}),
+                    46.5, 406, backend="pyrosetta", total_gb=48.0, card_meta=cueq_meta[g48],
+                )
+                self.assertEqual(k_cudnn, 1)
+                self.assertEqual(trace_cudnn["kernel_mode"], "stock_or_cudnn_o3")
+
+            # 6. Straddling length range [420, 530] triggers cliff protection even though N_max=530 > 512
+            self.assertTrue(design_workers._straddling_range_hits_cliff(420, 530, solo_tier_cap=512, cand_tier_cap=384))
+            self.assertFalse(design_workers._straddling_range_hits_cliff(520, 530, solo_tier_cap=512, cand_tier_cap=384))
+            k_straddle, trace_straddle = design_workers.choose_cuda_workers_for_card(
+                design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "auto", "--gpu-memory-cap", "0.70"), {}),
+                31.5, 530, backend="pyrosetta", total_gb=32.0, min_residue_count=420, card_meta=cueq_meta[g48],
+            )
+            self.assertEqual(k_straddle, 1)
+            self.assertEqual(trace_straddle["unchunked_max_len"], 512)
+
+            # 7. TF_FORCE_UNIFIED_MEMORY=1 & compute_mode==2 & Exclusive+MPS
+            with patch.dict(os.environ, {"TF_FORCE_UNIFIED_MEMORY": "1"}, clear=False):
+                with self.assertWarns(RuntimeWarning):
+                    k_um, trace_um = design_workers.choose_cuda_workers_for_card(
+                        design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "2"), {}),
+                        94.0, 146, backend="pyrosetta", total_gb=96.0, card_meta=cueq_meta[g96],
+                    )
+                self.assertEqual(k_um, 1)
+                self.assertEqual(trace_um["reason"], "unenforceable_allocator")
+
+            prohib = dict(cueq_meta[g48], compute_mode=2)
+            with self.assertWarns(RuntimeWarning):
+                k_prohib, trace_prohib = design_workers.choose_cuda_workers_for_card(
+                    design_workers.resolve_multi_gpu_config(_parse_cli(), {}),
+                    46.5, 146, backend="pyrosetta", total_gb=48.0, card_meta=prohib,
+                )
+            self.assertEqual(k_prohib, 0)
+            self.assertEqual(trace_prohib["reason"], "prohibited_compute_mode")
+
+            excl = dict(cueq_meta[g48], compute_mode=3)
+            k_mps, _ = design_workers.choose_cuda_workers_for_card(
+                design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "2"), {}),
+                46.5, 146, backend="pyrosetta", total_gb=48.0, card_meta=excl, mps_active=True,
+            )
+            self.assertEqual(k_mps, 2)
+
+            # 8. Metal admission honors FREEBINDCRAFT_METAL_FLASH_ATTN=0 and inherited METALJAX_MEM_BUDGET_MB=8192
+            m5_128 = {
+                "device_id": "metal:0", "total_gb": 128.0, "claimed_gb": 46.0,
+                "available_gb": 82.0, "recommended_working_set_gb": 107.5, "has_metal_flash": True,
+            }
+            with patch.object(design_workers, "_metal_active", return_value=True), \
+                 patch.object(design_workers, "discover_metal_device", return_value=m5_128):
+                man2 = design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "2"), {})
+                with patch.dict(os.environ, {"FREEBINDCRAFT_METAL_FLASH_ATTN": "0"}, clear=False):
+                    with self.assertWarns(RuntimeWarning):
+                        # Under dense 30 GiB estimate, (96 - 46 - 4)/2 - 1.5 = 21.5 < 30 -> capped to 1
+                        p_dense = design_workers.plan_design_workers(man2, residue_count=406, backend="tmol")
+                    self.assertEqual(len(p_dense), 1)
+                with patch.dict(os.environ, {"METALJAX_MEM_BUDGET_MB": "8192"}, clear=False):
+                    with self.assertWarns(RuntimeWarning):
+                        p_tight_m = design_workers.plan_design_workers(man2, residue_count=406, backend="tmol")
+                    self.assertEqual(len(p_tight_m), 1)
+                    self.assertEqual(p_tight_m[0]["metal_budget_mb"], 8192)
+
+            # 9. Parsers: vm_stat & cgroup v2 cpu.max
+            sample_vm = (
+                "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                "Pages wired down: 65536.\n"
+                "Anonymous pages: 131072.\n"
+                "Pages purgeable: 0.\n"
+                "Pages occupied by compressor: 65536.\n"
+            )
+            claimed, avail = design_workers._parse_vm_stat_output(sample_vm, total_gb=16.0)
+            self.assertAlmostEqual(claimed, 4.0, places=3)
+            self.assertAlmostEqual(avail, 12.0, places=3)
+            self.assertEqual(design_workers._parse_cgroup_v2_cpu_max("400000 100000\n"), 4)
+            self.assertIsNone(design_workers._parse_cgroup_v2_cpu_max("max 100000\n"))
+
+            # 10. Real launch_design_workers env capture: CUDA k=2 (192-core host -> OPENBLAS<=16, OPENMM=CUDA, XLA stripped)
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                paths = campaign_state.generate_directories(td_p)
+                cstate = campaign_state.CampaignState(td_p)
+                cstate.start_invocation(
+                    invocation_id="inv-env", target_designs=2, max_trajectories=None,
+                    max_attempts=None, rank_by="Average_i_pTM", workers_planned=2, design_paths=paths,
+                )
+                dumper = td_p / "dump_env.py"
+                dumper.write_text(
+                    "import json, os, pathlib, sys\n"
+                    "wid = os.environ['BINDCRAFT_WORKER_ID']\n"
+                    "pathlib.Path(sys.argv[1], f'env_{wid}.json').write_text(json.dumps(dict(os.environ)))\n",
+                    encoding="utf-8",
+                )
+                plan_env = [
+                    {"gpu": g96, "card": 0, "rung": 0, "platform": "cuda", "memory_fraction": 0.406, "unchunked_max_len": 768},
+                    {"gpu": g96, "card": 0, "rung": 1, "platform": "cuda", "memory_fraction": 0.406, "unchunked_max_len": 768},
+                ]
+                parent_env = dict(
+                    clean_env,
+                    XLA_PYTHON_CLIENT_PREALLOCATE="false",
+                    XLA_CLIENT_MEM_FRACTION="0.90",
+                )
+                with patch.dict(os.environ, parent_env, clear=True), \
+                     patch.object(design_workers, "available_cpu_cores", return_value=192), \
+                     self.assertWarns(RuntimeWarning), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    rc = design_workers.launch_design_workers(
+                        plan_env,
+                        worker_command=[sys.executable, str(dumper), str(td_p)],
+                        log_directory=str(td_p / "workers"),
+                        launch_stagger_seconds=0.0,
+                        campaign_state=cstate,
+                        design_paths=paths,
+                        finalize_campaign_fn=lambda check_cancelled=None: (0, None),
+                        invocation_id="inv-env",
+                    )
+                self.assertEqual(rc, 0)
+                for wid in ("0", "1"):
+                    cenv = json.loads((td_p / f"env_{wid}.json").read_text())
+                    self.assertEqual(cenv["CUDA_VISIBLE_DEVICES"], g96)
+                    self.assertEqual(cenv["XLA_PYTHON_CLIENT_MEM_FRACTION"], "0.406")
+                    self.assertNotIn("XLA_CLIENT_MEM_FRACTION", cenv)
+                    self.assertEqual(cenv["XLA_PYTHON_CLIENT_PREALLOCATE"], "false")
+                    self.assertEqual(cenv["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"], "768")
+                    self.assertEqual(cenv["OPENMM_PLATFORM_ORDER"], "CUDA")
+                    self.assertEqual(int(cenv["OPENBLAS_NUM_THREADS"]), 16)
+                    self.assertEqual(int(cenv["OMP_NUM_THREADS"]), 16)
+
+                # 11. Metal k=2 launch env: NO CUDA_VISIBLE_DEVICES, exact METALJAX_MEM_SYS_MB & BUDGET_MB
+                metal_plan = [
+                    {"gpu": "metal:0", "card": 0, "rung": 0, "platform": "metal", "metal_sys_mb": 98304, "metal_budget_mb": 34816},
+                    {"gpu": "metal:0", "card": 0, "rung": 1, "platform": "metal", "metal_sys_mb": 98304, "metal_budget_mb": 34816},
+                ]
+                td_m = td_p / "metal"
+                mpaths = campaign_state.generate_directories(td_m)
+                mstate = campaign_state.CampaignState(td_m)
+                mstate.start_invocation(
+                    invocation_id="inv-m", target_designs=2, max_trajectories=None,
+                    max_attempts=None, rank_by="Average_i_pTM", workers_planned=2, design_paths=mpaths,
+                )
+                with patch.dict(os.environ, clean_env, clear=True), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    rc_m = design_workers.launch_design_workers(
+                        metal_plan,
+                        worker_command=[sys.executable, str(dumper), str(td_m)],
+                        log_directory=str(td_m / "workers"),
+                        launch_stagger_seconds=0.0,
+                        campaign_state=mstate,
+                        design_paths=mpaths,
+                        finalize_campaign_fn=lambda check_cancelled=None: (0, None),
+                        invocation_id="inv-m",
+                    )
+                self.assertEqual(rc_m, 0)
+                menv = json.loads((td_m / "env_0.json").read_text())
+                self.assertNotIn("CUDA_VISIBLE_DEVICES", menv)
+                self.assertEqual(menv["JAX_PLATFORMS"], "metal")
+                self.assertEqual(menv["METALJAX_MEM_SYS_MB"], "98304")
+                self.assertEqual(menv["METALJAX_MEM_BUDGET_MB"], "34816")
+
+                # 12. Early worker crash during stagger aborts BEFORE spawning rung 1
+                td_c = td_p / "crash_stagger"
+                cpaths = campaign_state.generate_directories(td_c)
+                crash_state = campaign_state.CampaignState(td_c)
+                crash_state.start_invocation(
+                    invocation_id="inv-c", target_designs=2, max_trajectories=None,
+                    max_attempts=None, rank_by="Average_i_pTM", workers_planned=2, design_paths=cpaths,
+                )
+                crasher = td_c / "crash0.py"
+                crasher.write_text(
+                    "import os, pathlib, sys\n"
+                    "if os.environ['BINDCRAFT_WORKER_ID'] == '0': sys.exit(9)\n"
+                    "pathlib.Path(sys.argv[1], 'rung1_ran').write_text('1')\n",
+                    encoding="utf-8",
+                )
+                with patch.dict(os.environ, clean_env, clear=True), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    rc_c = design_workers.launch_design_workers(
+                        plan_env,
+                        worker_command=[sys.executable, str(crasher), str(td_c)],
+                        log_directory=str(td_c / "workers"),
+                        launch_stagger_seconds=10.0,
+                        campaign_state=crash_state,
+                        design_paths=cpaths,
+                        finalize_campaign_fn=lambda check_cancelled=None: (0, None),
+                        invocation_id="inv-c",
+                    )
+                self.assertEqual(rc_c, 9)
+                self.assertFalse((td_c / "rung1_ran").exists())
 
 
 class MultiWorkerSchedulerTests(unittest.TestCase):
@@ -1275,6 +1923,522 @@ for i in range(40):
         for w in range(4):
             self.assertIn(f"CustomCol_{w}", rcols)
             self.assertEqual(sum(int(r[f"CustomCol_{w}"]) for r in rrows), 40)
+
+    def test_provisional_final_csv_atomic_live_updates_dedup_and_unlocked_reader(self):
+        """4 concurrent workers write provisional final_design_stats.csv atomically while an unlocked reader polls."""
+        out_dir = Path(self.tmp.name) / "live_final_stress"
+        out_dir.mkdir()
+        final_csv = out_dir / "final_design_stats.csv"
+        cols = ["Rank", "Design", "Sequence", "Average_i_pTM"]
+        campaign_state.locked_ensure_csv(final_csv, cols)
+        os.chmod(final_csv, 0o644)
+
+        # Verify snapshot isolation for an already-open reader handle across atomic update
+        handle_before = final_csv.open("r", encoding="utf-8", newline="")
+        try:
+            self.assertTrue(
+                campaign_state.locked_append_provisional_final_row(
+                    final_csv, ["", "PRE_D0_mpnn1", "SEQ_PRE", "0.81"], cols
+                )
+            )
+            # Old open handle still reads the complete prior header-only snapshot untouched
+            self.assertEqual(handle_before.read().strip(), "Rank,Design,Sequence,Average_i_pTM")
+        finally:
+            handle_before.close()
+        # File permissions (0644) must survive atomic replacement
+        self.assertEqual(os.stat(final_csv).st_mode & 0o777, 0o644)
+
+        read_errors: list[str] = []
+        stop_reading = threading.Event()
+        max_rows_seen = [0]
+
+        def _live_reader():
+            while not stop_reading.is_set():
+                try:
+                    with final_csv.open(newline="", encoding="utf-8") as stream:
+                        rows = list(csv.DictReader(stream))
+                    if not rows:
+                        read_errors.append("empty snapshot observed after PRE_D0_mpnn1 published")
+                    designs = [r.get("Design", "") for r in rows]
+                    if len(designs) != len(set(designs)):
+                        read_errors.append(f"duplicate designs observed: {designs}")
+                    for r in rows:
+                        if r.get("Rank") != "" or not r.get("Design") or not r.get("Average_i_pTM"):
+                            read_errors.append(f"corrupt/partial row observed: {r!r}")
+                    if len(rows) > max_rows_seen[0]:
+                        max_rows_seen[0] = len(rows)
+                except Exception as exc:
+                    read_errors.append(f"unlocked read error: {exc!r}")
+
+        reader = threading.Thread(target=_live_reader, daemon=True)
+        reader.start()
+
+        worker_code = r"""
+import importlib.util, sys
+from pathlib import Path
+root, final_p, wid = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+spec = importlib.util.spec_from_file_location("cs", root / "functions/campaign_state.py")
+cs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cs)
+cols = ["Rank", "Design", "Sequence", "Average_i_pTM"]
+# All 4 workers race on the same shared Design ID; only one should insert it
+cs.locked_append_provisional_final_row(final_p, ["", "SHARED_RACE_mpnn1", "SEQ_RACE", "0.90"], cols)
+for i in range(25):
+    row = ["", f"W{wid}_D{i}_mpnn1", f"SEQ_{wid}_{i}", "0.82"]
+    assert cs.locked_append_provisional_final_row(final_p, row, cols) is True
+    # Duplicate retry for same Design must be idempotent
+    assert cs.locked_append_provisional_final_row(final_p, row, cols) is False
+"""
+        procs = [
+            subprocess.Popen([sys.executable, "-c", worker_code, str(ROOT), str(final_csv), str(w)])
+            for w in range(4)
+        ]
+        try:
+            for proc in procs:
+                self.assertEqual(proc.wait(timeout=30), 0)
+        finally:
+            stop_reading.set()
+            reader.join(timeout=5)
+
+        self.assertEqual(read_errors, [])
+        self.assertGreater(max_rows_seen[0], 0)
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            final_rows = list(csv.DictReader(stream))
+        self.assertEqual(len(final_rows), 102)
+        self.assertEqual(len({r["Design"] for r in final_rows}), 102)
+        self.assertTrue(all(r["Rank"] == "" for r in final_rows))
+        self.assertEqual(os.stat(final_csv).st_mode & 0o777, 0o644)
+
+    def test_resumed_reconcile_publish_failure_abandoned_staging_and_finalize_only(self):
+        """End-to-end resume reconciliation, publish rollback, abandoned staging cleanup, and torn-preview --finalize-only."""
+        out_dir = Path(self.tmp.name) / "resume_provisional"
+        paths = campaign_state.generate_directories(out_dir)
+        traj_labels, design_labels, final_labels = campaign_state.generate_dataframe_labels()
+        traj_csv = out_dir / "trajectory_stats.csv"
+        mpnn_csv = out_dir / "mpnn_design_stats.csv"
+        final_csv = out_dir / "final_design_stats.csv"
+        campaign_state.locked_ensure_csv(traj_csv, traj_labels)
+        campaign_state.locked_ensure_csv(mpnn_csv, design_labels)
+
+        def _add_accepted(name, seq, iptm):
+            row = {col: "" for col in design_labels}
+            row.update({"Design": name, "Sequence": seq, "Average_i_pTM": str(iptm)})
+            campaign_state.locked_append_csv_row(mpnn_csv, [row[c] for c in design_labels], design_labels)
+            (Path(paths["Accepted"]) / f"{name}_model1.pdb").write_text(f"PDB {name}\n", encoding="utf-8")
+            return [row[c] for c in design_labels]
+
+        _add_accepted("T_l70_s1_mpnn1", "A" * 70, 0.72)
+        trow = {col: "" for col in traj_labels}
+        trow["Design"] = "T_l70_s1"
+        campaign_state.locked_append_csv_row(traj_csv, [trow[c] for c in traj_labels], traj_labels)
+        (Path(paths["Trajectory/Relaxed"]) / "T_l70_s1.pdb").write_text("TRAJ1\n", encoding="utf-8")
+
+        cstate = campaign_state.CampaignState(out_dir)
+        cstate.start_invocation(
+            invocation_id="inv-1", target_designs=1, max_trajectories=None,
+            max_attempts=None, rank_by="Average_i_pTM", workers_planned=1, design_paths=paths,
+        )
+        rc, _ = cstate.finalize_campaign(
+            design_paths=paths, mpnn_csv=mpnn_csv, final_labels=final_labels, final_csv=final_csv,
+            advanced_settings={"zip_animations": False, "zip_plots": False},
+            target_settings={"number_of_final_designs": 1}, design_labels=design_labels,
+            rank_by="Average_i_pTM", stop_reason_kwargs={}, expected_invocation_id="inv-1",
+        )
+        self.assertEqual(rc, 0)
+        _verify_ranked_inventory(out_dir, 1)
+
+        # Simulate a second design accepted before crash (PDB + mpnn_csv present, final_csv missed)
+        _add_accepted("T_l70_s2_mpnn1", "C" * 70, 0.80)
+
+        # Resume invocation for target=3: owner clears finalized and reconciles provisional final_csv
+        cstate.start_invocation(
+            invocation_id="inv-2", target_designs=3, max_trajectories=None,
+            max_attempts=None, rank_by="Average_i_pTM", workers_planned=2, design_paths=paths,
+        )
+        reconciled = campaign_state.locked_reconcile_provisional_final_csv(
+            design_paths=paths, mpnn_csv=mpnn_csv, final_labels=final_labels,
+            final_csv=final_csv, design_labels=design_labels,
+        )
+        self.assertEqual(reconciled, 2)
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            prov_rows = list(csv.DictReader(stream))
+        self.assertEqual([r["Design"] for r in prov_rows], ["T_l70_s1_mpnn1", "T_l70_s2_mpnn1"])
+        self.assertTrue(all(r["Rank"] == "" for r in prov_rows))
+
+        # Worker accepts a 3rd design with highest score -> immediately visible in final_csv
+        mpnn_d3 = _add_accepted("T_l70_s3_mpnn1", "D" * 70, 0.95)
+        self.assertTrue(
+            campaign_state.locked_append_provisional_final_row(final_csv, ["", *mpnn_d3], final_labels)
+        )
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            live_rows = list(csv.DictReader(stream))
+        self.assertEqual(len(live_rows), 3)
+        self.assertEqual(live_rows[2]["Design"], "T_l70_s3_mpnn1")
+        self.assertEqual(live_rows[2]["Rank"], "")
+
+        # Simulate one-shot os.replace publish failure (fail only first replace targeting final_csv)
+        pre_publish_csv_bytes = final_csv.read_bytes()
+        real_replace = os.replace
+        failed_once = {"done": False}
+        def _fail_once(src, dst):
+            if Path(dst) == final_csv and not failed_once["done"]:
+                failed_once["done"] = True
+                raise OSError("simulated transient replace failure")
+            return real_replace(src, dst)
+
+        with patch.object(campaign_state.os, "replace", side_effect=_fail_once):
+            with self.assertRaises(OSError):
+                campaign_state.finalize_ranked_outputs(
+                    paths, mpnn_csv, final_labels, final_csv,
+                    {"zip_animations": False, "zip_plots": False},
+                    {"number_of_final_designs": 3}, design_labels,
+                    rank_by="Average_i_pTM", finalize=True, require_all_tables=True,
+                )
+
+        # Verify the injected failure actually fired and rolled back BOTH final_csv and old Ranked/
+        self.assertTrue(failed_once["done"])
+        self.assertEqual(final_csv.read_bytes(), pre_publish_csv_bytes)
+        self.assertEqual(
+            sorted(p.name for p in Path(paths["Accepted/Ranked"]).glob("*.pdb")),
+            ["1_T_l70_s1_mpnn1_model1.pdb"],
+        )
+
+        # Leave a corrupt/torn provisional final_csv, an abandoned 0-byte .Ranked.staging.* PDB,
+        # AND a 0-byte file inside the old Accepted/Ranked/ being replaced
+        final_csv.write_bytes(b"Rank,\xff\xfeCORRUPT")
+        abandoned = Path(paths["Accepted"]) / ".Ranked.staging.killed123"
+        abandoned.mkdir()
+        (abandoned / "1_T_l70_s3_mpnn1_model1.pdb").write_bytes(b"")
+        (Path(paths["Accepted/Ranked"]) / "1_T_l70_s1_mpnn1_model1.pdb").write_bytes(b"")
+
+        # CLI --finalize-only must recover cleanly without failing on corrupt final_csv or abandoned stage
+        settings_json = out_dir / "settings.json"
+        settings_json.write_text(json.dumps({
+            "design_path": str(out_dir),
+            "binder_name": "T",
+            "starting_pdb": str(ROOT / "example/PDL1.pdb"),
+            "chains": "A",
+            "target_hotspot_residues": "56",
+            "lengths": [65, 80],
+            "number_of_final_designs": 3,
+        }), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bindcraft.py"), "--settings", str(settings_json), "--finalize-only"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertFalse(abandoned.exists())
+        _verify_ranked_inventory(out_dir, 3)
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            ranked_rows = list(csv.DictReader(stream))
+        self.assertEqual(
+            [(r["Rank"], r["Design"]) for r in ranked_rows],
+            [("1", "T_l70_s3_mpnn1"), ("2", "T_l70_s2_mpnn1"), ("3", "T_l70_s1_mpnn1")],
+        )
+
+    def test_partial_backup_copy_failure_preserves_original_and_symlink_rejected(self):
+        """Partial backup copy failure must never clobber final_csv; symlinks are rejected."""
+        out_dir = Path(self.tmp.name) / "backup_and_symlink"
+        paths = campaign_state.generate_directories(out_dir)
+        _, design_labels, final_labels = campaign_state.generate_dataframe_labels()
+        mpnn_csv = out_dir / "mpnn_design_stats.csv"
+        final_csv = out_dir / "final_design_stats.csv"
+        campaign_state.locked_ensure_csv(mpnn_csv, design_labels)
+        row = {col: "" for col in design_labels}
+        row.update({"Design": "D1_mpnn1", "Sequence": "AAA", "Average_i_pTM": "0.85"})
+        campaign_state.locked_append_csv_row(mpnn_csv, [row[c] for c in design_labels], design_labels)
+        (Path(paths["Accepted"]) / "D1_mpnn1_model1.pdb").write_text("GOOD\n", encoding="utf-8")
+
+        orig_bytes = b"Rank,Design\n1,D1_mpnn1\n"
+        final_csv.write_bytes(orig_bytes)
+
+        real_copyfile = shutil.copyfile
+        def _partial_backup_fail(src, dst, *a, **k):
+            if ".prev." in str(dst):
+                Path(dst).write_bytes(b"Rank,")
+                raise OSError("disk full during backup copy")
+            return real_copyfile(src, dst, *a, **k)
+
+        with patch.object(campaign_state.shutil, "copyfile", side_effect=_partial_backup_fail):
+            with self.assertRaises(OSError):
+                campaign_state.finalize_ranked_outputs(
+                    paths, mpnn_csv, final_labels, final_csv,
+                    {"zip_animations": False, "zip_plots": False},
+                    {"number_of_final_designs": 1}, design_labels, finalize=True,
+                )
+
+        # Original final_csv must be completely untouched and partial .prev.* cleaned up
+        self.assertEqual(final_csv.read_bytes(), orig_bytes)
+        self.assertEqual(list(out_dir.glob("*.prev.*")), [])
+
+        # Symlink final_csv must be rejected by provisional append, reconcile, and finalize
+        outside = Path(self.tmp.name) / "outside_final.csv"
+        outside.write_text("Rank,Design\n", encoding="utf-8")
+        final_csv.unlink()
+        final_csv.symlink_to(outside)
+        with self.assertRaises(campaign_state.InventoryValidationError):
+            campaign_state.locked_append_provisional_final_row(final_csv, ["", "D1_mpnn1"], ["Rank", "Design"])
+        with self.assertRaises(campaign_state.InventoryValidationError):
+            campaign_state.locked_reconcile_provisional_final_csv(paths, mpnn_csv, final_labels, final_csv, design_labels)
+        with self.assertRaises(campaign_state.InventoryValidationError):
+            campaign_state.finalize_ranked_outputs(
+                paths, mpnn_csv, final_labels, final_csv,
+                {"zip_animations": False, "zip_plots": False},
+                {"number_of_final_designs": 1}, design_labels, finalize=True,
+            )
+        self.assertEqual(outside.read_text(encoding="utf-8"), "Rank,Design\n")
+
+    def test_bindcraft_record_accepted_final_row_live_and_nonfatal_on_preview_error(self):
+        """Verify bindcraft.py's _record_accepted_final_row writes atomically, skips 0-byte PDBs, and warns non-fatally on error."""
+        tree = ast.parse((ROOT / "bindcraft.py").read_text(encoding="utf-8"))
+        fn_node = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_record_accepted_final_row"
+        )
+        mod = ast.fix_missing_locations(ast.Module(body=[fn_node], type_ignores=[]))
+        out_dir = Path(self.tmp.name) / "driver_preview_helper"
+        paths = campaign_state.generate_directories(out_dir)
+        _, _, final_labels = campaign_state.generate_dataframe_labels()
+        final_csv = out_dir / "final_design_stats.csv"
+        campaign_state.locked_ensure_csv(final_csv, final_labels)
+
+        env = {
+            "_cs_mod": campaign_state,
+            "final_csv": str(final_csv),
+            "final_labels": final_labels,
+            "insert_data": lambda *a: (_ for _ in ()).throw(AssertionError("should use _cs_mod")),
+        }
+        exec(compile(mod, str(ROOT / "bindcraft.py"), "exec"), env)
+        record_fn = env["_record_accepted_final_row"]
+
+        # 1) 0-byte or .tmp accepted PDB must NOT advertise a phantom row in final_design_stats.csv
+        empty_pdb = Path(paths["Accepted"]) / "T_l70_s1_mpnn1_model1.pdb"
+        empty_pdb.write_bytes(b"")
+        tmp_named_pdb = Path(paths["Accepted"]) / "T.tmp_l70_s1_mpnn1_model1.pdb"
+        tmp_named_pdb.write_text("ATOM 1\n", encoding="utf-8")
+        row = [""] + ["T_l70_s1_mpnn1"] + [""] * (len(final_labels) - 2)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            record_fn(row, accepted_pdb_path=str(empty_pdb))
+            record_fn(row, accepted_pdb_path=str(tmp_named_pdb))
+        self.assertIn("invalid or empty", buf.getvalue())
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            self.assertEqual(list(csv.DictReader(stream)), [])
+
+        # 2) Valid accepted PDB publishes row immediately before finalization
+        empty_pdb.write_text("ATOM 1\n", encoding="utf-8")
+        record_fn(row, accepted_pdb_path=str(empty_pdb))
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Rank"], "")
+        self.assertEqual(rows[0]["Design"], "T_l70_s1_mpnn1")
+
+        # 3) Unreadable/corrupt existing CSV or transient read error NEVER wipes prior published bytes
+        orig_bytes = final_csv.read_bytes()
+        with patch.object(Path, "read_bytes", side_effect=OSError("transient read failure")):
+            with self.assertRaises(OSError):
+                campaign_state.locked_append_provisional_final_row(
+                    final_csv, [""] + ["T_l70_s2_mpnn1"] + [""] * (len(final_labels) - 2), final_labels
+                )
+        self.assertEqual(final_csv.read_bytes(), orig_bytes)
+        # Missing file with positional values and columns=None must fail cleanly
+        with self.assertRaises(ValueError):
+            campaign_state.locked_append_provisional_final_row(out_dir / "missing_final.csv", ["", "D1"], None)
+
+        # 4) Preview I/O error emits warning and returns cleanly (does not abort worker)
+        buf2 = io.StringIO()
+        with patch.object(campaign_state, "locked_append_provisional_final_row", side_effect=OSError("transient io")):
+            with contextlib.redirect_stdout(buf2):
+                record_fn(row, accepted_pdb_path=str(empty_pdb))
+        self.assertIn("Warning: failed to update provisional final_design_stats.csv", buf2.getvalue())
+
+        # 5) Corrupted provisional final_design_stats.csv mid-run self-heals live from Accepted/ + mpnn_csv
+        _, design_labels, _ = campaign_state.generate_dataframe_labels()
+        mpnn_csv = out_dir / "mpnn_design_stats.csv"
+        campaign_state.locked_ensure_csv(mpnn_csv, design_labels)
+        for dname, seq, iptm in (("T_l70_s1_mpnn1", "A" * 70, "0.75"), ("T_l70_s2_mpnn1", "C" * 70, "0.88")):
+            drow = {col: "" for col in design_labels}
+            drow.update({"Design": dname, "Sequence": seq, "Average_i_pTM": iptm})
+            campaign_state.locked_append_csv_row(mpnn_csv, [drow[c] for c in design_labels], design_labels)
+            (Path(paths["Accepted"]) / f"{dname}_model1.pdb").write_text(f"PDB {dname}\n", encoding="utf-8")
+
+        env.update({
+            "os": os,
+            "design_paths": paths,
+            "mpnn_csv": str(mpnn_csv),
+            "design_labels": design_labels,
+            "rank_by_column": "Average_i_pTM",
+        })
+        final_csv.write_bytes(b"Rank,\xff\xfeCORRUPT_MID_RUN")
+        row2 = [""] + ["T_l70_s2_mpnn1"] + [""] * (len(final_labels) - 2)
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            record_fn(row2, accepted_pdb_path=str(Path(paths["Accepted"]) / "T_l70_s2_mpnn1_model1.pdb"))
+        self.assertIn("rebuilt corrupted provisional final_design_stats.csv (2 design(s))", buf3.getvalue())
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            healed_rows = list(csv.DictReader(stream))
+        self.assertEqual([r["Design"] for r in healed_rows], ["T_l70_s1_mpnn1", "T_l70_s2_mpnn1"])
+        self.assertTrue(all(r["Rank"] == "" for r in healed_rows))
+
+        # 6) preserve_existing_valid=True merges without clobbering newer sibling rows already healed
+        self.assertTrue(
+            campaign_state.locked_append_provisional_final_row(
+                final_csv,
+                [""] + ["T_l70_s3_mpnn1"] + [""] * (len(final_labels) - 2),
+                final_labels,
+            )
+        )
+        # Reconcile with preserve_existing_valid=True when mpnn_csv only has s1 & s2 must keep s3!
+        merged_count = campaign_state.locked_reconcile_provisional_final_csv(
+            design_paths=paths,
+            mpnn_csv=mpnn_csv,
+            final_labels=final_labels,
+            final_csv=final_csv,
+            design_labels=design_labels,
+            rank_by="Average_i_pTM",
+            preserve_existing_valid=True,
+        )
+        self.assertEqual(merged_count, 3)
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            merged_rows = list(csv.DictReader(stream))
+        self.assertEqual([r["Design"] for r in merged_rows], ["T_l70_s1_mpnn1", "T_l70_s2_mpnn1", "T_l70_s3_mpnn1"])
+
+    def test_live_monitor_permissions_truncation_healer_oserror_bom_and_symlink_mpnn(self):
+        """Regression tests for all 5 operational blockers raised in Astra Max audit."""
+        out_dir = Path(self.tmp.name) / "astra_5_fixes"
+        paths = campaign_state.generate_directories(out_dir)
+        _, design_labels, final_labels = campaign_state.generate_dataframe_labels()
+        mpnn_csv = out_dir / "mpnn_design_stats.csv"
+        final_csv = out_dir / "final_design_stats.csv"
+
+        # 1) Freshly created CSVs and Ranked/ must get umask-adjusted permissions (not 0600/0700)
+        expected_file_mode = campaign_state._default_file_mode()
+        expected_dir_mode = campaign_state._default_dir_mode()
+        campaign_state.locked_ensure_csv(final_csv, final_labels)
+        self.assertEqual(os.stat(final_csv).st_mode & 0o777, expected_file_mode)
+        self.assertNotEqual(os.stat(final_csv).st_mode & 0o777, 0o600)
+
+        # 4) UTF-8 BOM-prefixed canonical mpnn_design_stats.csv must be detected, migrated, and append cleanly
+        with mpnn_csv.open("wb") as raw:
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(design_labels)
+            row_a = {c: "" for c in design_labels}
+            row_a.update({"Design": "T_l70_s1_mpnn1", "Sequence": "A" * 70, "Average_i_pTM": "0.75"})
+            w.writerow([row_a[c] for c in design_labels])
+            raw.write(b"\xef\xbb\xbf" + buf.getvalue().encode("utf-8"))
+        self.assertTrue(campaign_state.locked_migrate_csv_columns(mpnn_csv, design_labels))
+        self.assertFalse(mpnn_csv.read_bytes().startswith(b"\xef\xbb\xbf"))
+        row_b = {c: "" for c in design_labels}
+        row_b.update({"Design": "T_l70_s2_mpnn1", "Sequence": "C" * 70, "Average_i_pTM": "0.85"})
+        campaign_state.locked_append_csv_row(mpnn_csv, [row_b[c] for c in design_labels], design_labels)
+        with mpnn_csv.open(newline="", encoding="utf-8") as stream:
+            self.assertEqual([r["Design"] for r in csv.DictReader(stream)], ["T_l70_s1_mpnn1", "T_l70_s2_mpnn1"])
+
+        # Seed A and B as accepted PDBs, then test C under truncation/malformed/mixed-rank scenarios
+        for dname in ("T_l70_s1_mpnn1", "T_l70_s2_mpnn1"):
+            (Path(paths["Accepted"]) / f"{dname}_model1.pdb").write_text(f"PDB {dname}\n", encoding="utf-8")
+        row_c = {c: "" for c in design_labels}
+        row_c.update({"Design": "T_l70_s3_mpnn1", "Sequence": "D" * 70, "Average_i_pTM": "0.92"})
+        campaign_state.locked_append_csv_row(mpnn_csv, [row_c[c] for c in design_labels], design_labels)
+        pdb_c = Path(paths["Accepted"]) / "T_l70_s3_mpnn1_model1.pdb"
+        pdb_c.write_text("PDB T_l70_s3_mpnn1\n", encoding="utf-8")
+
+        tree = ast.parse((ROOT / "bindcraft.py").read_text(encoding="utf-8"))
+        fn_node = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_record_accepted_final_row"
+        )
+        env = {
+            "os": os,
+            "_cs_mod": campaign_state,
+            "design_paths": paths,
+            "mpnn_csv": str(mpnn_csv),
+            "design_labels": design_labels,
+            "final_csv": str(final_csv),
+            "final_labels": final_labels,
+            "rank_by_column": "Average_i_pTM",
+            "insert_data": lambda *a: (_ for _ in ()).throw(AssertionError("should use _cs_mod")),
+        }
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn_node], type_ignores=[])), str(ROOT / "bindcraft.py"), "exec"), env)
+        record_fn = env["_record_accepted_final_row"]
+        c_final_row = [""] + [row_c[c] for c in design_labels]
+
+        # 2a) 0-byte truncation -> accepting C rebuilds [A, B, C]
+        final_csv.write_bytes(b"")
+        with contextlib.redirect_stdout(io.StringIO()):
+            record_fn(c_final_row, accepted_pdb_path=str(pdb_c))
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            self.assertEqual([r["Design"] for r in csv.DictReader(stream)], ["T_l70_s1_mpnn1", "T_l70_s2_mpnn1", "T_l70_s3_mpnn1"])
+
+        # 2b) Header-only truncation -> accepting C rebuilds [A, B, C]
+        campaign_state.locked_ensure_csv(final_csv.with_suffix(".hdr"), final_labels)
+        shutil.copyfile(final_csv.with_suffix(".hdr"), final_csv)
+        with contextlib.redirect_stdout(io.StringIO()):
+            record_fn(c_final_row, accepted_pdb_path=str(pdb_c))
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            self.assertEqual([r["Design"] for r in csv.DictReader(stream)], ["T_l70_s1_mpnn1", "T_l70_s2_mpnn1", "T_l70_s3_mpnn1"])
+
+        # 2c) Mid-row truncation (wrong column count) or mixed numeric Rank -> rebuilds clean blank-rank [A, B, C]
+        final_csv.write_text(",".join(final_labels) + "\n,T_l70_s1_mpnn1,HALF_ROW\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            record_fn(c_final_row, accepted_pdb_path=str(pdb_c))
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            rows_after_half = list(csv.DictReader(stream))
+        self.assertEqual([r["Design"] for r in rows_after_half], ["T_l70_s1_mpnn1", "T_l70_s2_mpnn1", "T_l70_s3_mpnn1"])
+
+        final_csv.write_text(
+            ",".join(final_labels) + "\n" + ",".join(["1", "T_l70_s1_mpnn1"] + [""] * (len(final_labels) - 2)) + "\n",
+            encoding="utf-8",
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            record_fn(c_final_row, accepted_pdb_path=str(pdb_c))
+        with final_csv.open(newline="", encoding="utf-8") as stream:
+            rows_after_rank = list(csv.DictReader(stream))
+        self.assertEqual([r["Design"] for r in rows_after_rank], ["T_l70_s1_mpnn1", "T_l70_s2_mpnn1", "T_l70_s3_mpnn1"])
+        self.assertTrue(all(r["Rank"] == "" for r in rows_after_rank))
+
+        # 3) Transient OSError while reading existing healed final_csv under preserve_existing_valid=True
+        #    MUST propagate and leave the published [A, B, C] file untouched!
+        good_bytes = final_csv.read_bytes()
+        with patch.object(campaign_state, "_read_provisional_csv_unlocked", side_effect=OSError("transient nfs read")):
+            with self.assertRaises(OSError):
+                campaign_state.locked_reconcile_provisional_final_csv(
+                    design_paths=paths, mpnn_csv=mpnn_csv, final_labels=final_labels,
+                    final_csv=final_csv, design_labels=design_labels,
+                    rank_by="Average_i_pTM", preserve_existing_valid=True,
+                )
+        self.assertEqual(final_csv.read_bytes(), good_bytes)
+
+        # 1b) Fresh finalize_ranked_outputs (when final_csv was deleted) gets umask-adjusted file & Ranked/ dir modes
+        final_csv.unlink()
+        shutil.rmtree(paths["Accepted/Ranked"], ignore_errors=True)
+        campaign_state.finalize_ranked_outputs(
+            paths, mpnn_csv, final_labels, final_csv,
+            {"zip_animations": False, "zip_plots": False},
+            {"number_of_final_designs": 3}, design_labels, finalize=True,
+        )
+        self.assertEqual(os.stat(final_csv).st_mode & 0o777, expected_file_mode)
+        self.assertEqual(os.stat(paths["Accepted/Ranked"]).st_mode & 0o777, expected_dir_mode)
+
+        # 5) Symlinked authoritative mpnn_design_stats.csv must raise InventoryValidationError (never silently publish 0 designs)
+        real_mpnn = out_dir / "real_mpnn.csv"
+        shutil.move(str(mpnn_csv), str(real_mpnn))
+        mpnn_csv.symlink_to(real_mpnn)
+        ranked_before = final_csv.read_bytes()
+        with self.assertRaises(campaign_state.InventoryValidationError):
+            campaign_state.locked_reconcile_provisional_final_csv(
+                design_paths=paths, mpnn_csv=mpnn_csv, final_labels=final_labels,
+                final_csv=final_csv, design_labels=design_labels,
+            )
+        with self.assertRaises(campaign_state.InventoryValidationError):
+            campaign_state.finalize_ranked_outputs(
+                paths, mpnn_csv, final_labels, final_csv,
+                {"zip_animations": False, "zip_plots": False},
+                {"number_of_final_designs": 3}, design_labels, finalize=True,
+            )
+        self.assertEqual(final_csv.read_bytes(), ranked_before)
 
 
 if __name__ == "__main__":

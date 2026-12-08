@@ -198,6 +198,64 @@ class MetalExecutionPolicyTests(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(route))['total_residues'], 406)
         self.assertEqual(route['memory']['recycles'], 1)
 
+    def test_flash_attention_branch_uses_calibrated_fbc4_envelope_and_scratch_bound(self):
+        g = 1024 ** 3
+        flash = policy.assess_metal_memory(
+            406, 4, 2, total_bytes=128*g, available_bytes=80*g,
+            system_claimed_bytes=20*g, process_bytes=0,
+            system_ceiling_bytes=96*g, process_ceiling_bytes=36*g,
+            rematerialization=True, recycles=1, flash_attention=True,
+        )
+        self.assertEqual(flash['status'], 'admitted')
+        self.assertTrue(flash['flash_attention'])
+        self.assertEqual(flash['score_tensor_bytes'], ((406 + 3) // 4) * 4 * (406 ** 2) * 2)
+        self.assertEqual(flash['estimated_working_set_bytes'], 22*g)
+        self.assertEqual(flash['measured_reference']['runtime'], 'metaljax 0.11.9+fbc4')
+
+        # Dense (flash_attention=False) remains 30 GiB and rejects a 24 GiB process cap,
+        # whereas flash_attention=True (22 GiB) is admitted under 24 GiB.
+        admitted_flash = policy.assess_metal_memory(
+            406, 4, 2, total_bytes=64*g, available_bytes=40*g,
+            process_bytes=0, process_ceiling_bytes=24*g,
+            rematerialization=True, flash_attention=True,
+        )
+        self.assertEqual(admitted_flash['status'], 'admitted')
+        with self.assertRaisesRegex(MemoryError, 'FREEBINDCRAFT_METAL_CHUNKING=1'):
+            policy.assess_metal_memory(
+                406, 4, 2, total_bytes=64*g, available_bytes=40*g,
+                process_bytes=0, process_ceiling_bytes=24*g,
+                rematerialization=True, flash_attention=False,
+            )
+
+        # Default 75% system ceiling mirror in current_metal_memory when METALJAX_MEM_SYS_MB is unset
+        import types
+        fake_psutil = types.SimpleNamespace(
+            virtual_memory=lambda: types.SimpleNamespace(total=128*g, available=80*g)
+        )
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith('METALJAX_MEM_')}
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch.dict(sys.modules, {'psutil': fake_psutil}), \
+             patch.object(policy, '_verified_retained_model_pages', return_value=(None, {})), \
+             patch.object(policy, '_process_physical_footprint', return_value=2*g), \
+             patch.object(policy, '_system_claimed_memory', return_value=20*g):
+            cur = policy.current_metal_memory(406, 4, 2, flash_attention=True)
+        self.assertEqual(cur['system_ceiling_bytes'], int(128 * g * 0.75))
+        self.assertEqual(cur['estimated_working_set_bytes'], 22 * g)
+
+        # Parity between metal_execution_policy and design_workers.estimate_metal_working_set_gb
+        dw_path = Path(__file__).resolve().parents[1] / 'functions/design_workers.py'
+        dw_spec = importlib.util.spec_from_file_location('_parity_dw', dw_path)
+        dw = importlib.util.module_from_spec(dw_spec)
+        dw_spec.loader.exec_module(dw)
+        for length in (146, 250, 406, 512):
+            for flash_flag in (False, True):
+                pol_bytes = policy.assess_metal_memory(
+                    length, 4, 2, total_bytes=128*g, available_bytes=100*g,
+                    process_bytes=0, flash_attention=flash_flag,
+                )['estimated_working_set_bytes']
+                dw_gb = dw.estimate_metal_working_set_gb(length, flash_attention=flash_flag)
+                self.assertEqual(pol_bytes, int(dw_gb * g))
+
     def test_policy_asset_matches_installer_manifest(self):
         assets = path.parent
         manifest = json.loads((assets / 'manifest.json').read_text())

@@ -34,7 +34,8 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
                         reclaimable_claimed_cache_bytes=None,
                         reported_device_cache_bytes=None,
                         rematerialization=True, recycles=None,
-                        recycle_mode='last', model_kind=None):
+                        recycle_mode='last', model_kind=None,
+                        flash_attention=False):
     """Estimate incremental headroom without counting retained memory twice.
 
     Process bytes are macOS physical footprint, not RSS. System claimed bytes
@@ -62,12 +63,24 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
     reclaimable_claimed_cache_bytes = optional_bytes(reclaimable_claimed_cache_bytes)
     reported_device_cache_bytes = optional_bytes(reported_device_cache_bytes)
     recycles = int(recycles) if recycles is not None else None
-    score_bytes = total_residues ** 3 * num_heads * element_bytes
+    flash_active = bool(flash_attention)
+    if flash_active:
+        # fbc4 Flash Triangle Attention eliminates dense [N, H, N, N] scores but
+        # allocates a backward bias-gradient scratch tensor [ceil(N/4), H, N, N].
+        score_bytes = ((total_residues + 3) // 4) * num_heads * (total_residues ** 2) * element_bytes
+    else:
+        score_bytes = total_residues ** 3 * num_heads * element_bytes
     ratio = total_residues / 406.0
     scale = max(ratio ** 2, ratio ** 3)
     dtype_heads = max(1.0, (element_bytes / 2.0) * (num_heads / 4.0))
     calibrated = bool(rematerialization) and recycle_mode == 'last'
-    estimate = int((6 + 24 * scale * dtype_heads) * _GIB) if calibrated else None
+    if calibrated:
+        if flash_active:
+            estimate = int((4 + 18 * scale * dtype_heads) * _GIB)
+        else:
+            estimate = int((6 + 24 * scale * dtype_heads) * _GIB)
+    else:
+        estimate = None
 
     # Do not invent ownership or exceed the footprint measurement. Only the
     # supplied, physically verified subset is credited as retained model data.
@@ -98,23 +111,30 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
         'reserved_headroom_bytes': reserve,
         'rematerialization': bool(rematerialization), 'recycles': recycles,
         'recycle_mode': str(recycle_mode), 'model_kind': model_kind,
-        'measured_reference': {'residues': 406, 'peak_process_footprint_gib': 27.48,
-                               'runtime': 'metaljax 0.11.9+fbc3',
-                               'note': 'Two processes, one BF16 multimer fixture on M5; not a memory guarantee'},
+        'flash_attention': flash_active,
+        'measured_reference': (
+            {'residues': 406, 'peak_process_footprint_gib': 19.22,
+             'runtime': 'metaljax 0.11.9+fbc4',
+             'note': 'M5 Max BF16 multimer with NAX Flash Triangle Attention; not a memory guarantee'}
+            if flash_active else
+            {'residues': 406, 'peak_process_footprint_gib': 27.48,
+             'runtime': 'metaljax 0.11.9+fbc3',
+             'note': 'Two processes, one BF16 multimer fixture on M5; not a memory guarantee'}
+        ),
         'note': ('The estimate includes a safety margin and is not a guarantee; '
                  'the native runtime guards remain authoritative.'),
     }
     if total_bytes and reserve is not None and score_bytes > max(0, total_bytes - reserve):
         raise MemoryError(f'Unchunked Metal attention needs at least {score_bytes / _GIB:.2f} GiB '
-                          'for one score tensor, exceeding physical memory after system headroom; '
-                          'reduce the target size or use a larger-memory host.')
+                          'for one score/scratch tensor, exceeding physical memory after system headroom; '
+                          'set FREEBINDCRAFT_METAL_CHUNKING=1, reduce the target size, or use a larger-memory host.')
     if device_limit_bytes and score_bytes > device_limit_bytes:
         raise MemoryError(f'Unchunked Metal attention needs at least {score_bytes / _GIB:.2f} GiB '
-                          f'for one score tensor, exceeding the {device_limit_bytes / _GIB:.2f} GiB '
-                          'device limit; reduce the target size or use a larger-memory host.')
+                          f'for one score/scratch tensor, exceeding the {device_limit_bytes / _GIB:.2f} GiB '
+                          'device limit; set FREEBINDCRAFT_METAL_CHUNKING=1, reduce the target size, or use a larger-memory host.')
     if process_ceiling_bytes and score_bytes > process_ceiling_bytes:
-        raise MemoryError('One unchunked Metal score tensor exceeds the configured process limit; '
-                          'reduce the target size or use a larger-memory host.')
+        raise MemoryError('One unchunked Metal score/scratch tensor exceeds the configured process limit; '
+                          'set FREEBINDCRAFT_METAL_CHUNKING=1, reduce the target size, or use a larger-memory host.')
 
     # The total process estimate and per-device allocation limit are different
     # metrics. Do not compare the former against device remaining capacity.
@@ -182,8 +202,8 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
         raise MemoryError(f'The estimated unchunked Metal working set is {estimate / _GIB:.2f} GiB; '
                           f'at least {max(0, needed) / _GIB:.2f} GiB of additional headroom is estimated '
                           f'but {label} has {max(0, headroom) / _GIB:.2f} GiB. This estimate includes a '
-                          'safety margin and is not a guarantee; reduce the target size or use a '
-                          'larger-memory host.')
+                          'safety margin and is not a guarantee; set FREEBINDCRAFT_METAL_CHUNKING=1, '
+                          'reduce the target size, or use a larger-memory host.')
     result['status'] = 'unknown' if uncertain else 'admitted'
     return result
 
@@ -332,7 +352,8 @@ def _verified_retained_model_pages(model_params):
 def current_metal_memory(total_residues, num_heads, element_bytes, *,
                          device_limit_bytes=None, device_used_bytes=None,
                          reported_device_cache_bytes=None, model_params=None,
-                         rematerialization=True, recycles=None, recycle_mode='last', model_kind=None):
+                         rematerialization=True, recycles=None, recycle_mode='last', model_kind=None,
+                         flash_attention=False):
     # Probe retained pages before the memory samples, so any settling of model
     # arrays is included in the footprint and available-memory measurements.
     retained, evidence = _verified_retained_model_pages(model_params)
@@ -352,14 +373,20 @@ def current_metal_memory(total_residues, num_heads, element_bytes, *,
             return None
         return mb * 1024 ** 2 if mb > 0 else None
 
+    system_ceiling = ceiling('METALJAX_MEM_SYS_MB')
+    if system_ceiling is None and total:
+        # Mirror MetalJAX's native governor default ceiling (75% of physical RAM).
+        system_ceiling = int(total * 0.75)
+
     result = assess_metal_memory(
         total_residues, num_heads, element_bytes, total_bytes=total,
         available_bytes=available, process_bytes=process, system_claimed_bytes=claimed,
         retained_model_bytes=retained, reported_device_cache_bytes=reported_device_cache_bytes,
         device_limit_bytes=device_limit_bytes, device_used_bytes=device_used_bytes,
-        system_ceiling_bytes=ceiling('METALJAX_MEM_SYS_MB'),
+        system_ceiling_bytes=system_ceiling,
         process_ceiling_bytes=ceiling('METALJAX_MEM_BUDGET_MB'),
         rematerialization=rematerialization, recycles=recycles,
-        recycle_mode=recycle_mode, model_kind=model_kind)
+        recycle_mode=recycle_mode, model_kind=model_kind,
+        flash_attention=flash_attention)
     result['retained_model_measurement'] = evidence
     return result

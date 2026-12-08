@@ -1,0 +1,43 @@
+name: Repository Contracts & Unit Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  contracts-and-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run repository contract linter
+        run: python3 scripts/lint_repo.py
+      - name: Run pure-stdlib unit tests
+        run: |
+          python3 -m unittest \
+            tests/test_apple_dependency_install.py \
+            tests/test_apple_launcher.py \
+            tests/test_colabdesign_metal_installer.py \
+            tests/test_multi_gpu_campaign.py \
+            tests/test_repo_contracts.py \
+            tests/test_trajectory_cli.py \
+            tests/test_trajectory_driver_state.py \
+            tests/test_trajectory_schedule_checkpoint.py \
+            tests/test_trajectory_scheduler.py
+
+  extras-and-bio-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lightweight scientific dependencies
+        run: python3 -m pip install --no-cache-dir numpy pandas scipy biopython
+      - name: Run extras and Biopython contract unit tests
+        run: |
+          python3 -m unittest -v \
+            tests/test_extras_scripts.py \
+            tests/test_repo_contracts.py

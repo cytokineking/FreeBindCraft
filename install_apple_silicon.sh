@@ -24,6 +24,15 @@ if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
   echo 'This installer requires native Apple Silicon macOS.' >&2
   exit 1
 fi
+if [[ "${FREEBINDCRAFT_SKIP_MACOS_VERSION_CHECK:-0}" != "1" && -z "${FREEBINDCRAFT_METALJAX_WHEEL:-}" ]]; then
+  macos_ver="$(sw_vers -productVersion 2>/dev/null || true)"
+  IFS='.' read -r os_maj os_min os_pat <<< "${macos_ver:-0.0.0}"
+  os_maj="${os_maj:-0}"; os_min="${os_min:-0}"; os_pat="${os_pat:-0}"
+  if (( os_maj < 26 || (os_maj == 26 && os_min < 6) || (os_maj == 26 && os_min == 6 && os_pat < 2) )); then
+    echo "Unsupported macOS version '${macos_ver:-unknown}'. The bundled MetalJAX MLX runtime requires macOS 26.6.2+ on Apple Silicon (set FREEBINDCRAFT_METALJAX_WHEEL=/path/to/custom.whl or FREEBINDCRAFT_SKIP_MACOS_VERSION_CHECK=1 to override)." >&2
+    exit 1
+  fi
+fi
 if ! xcrun --find clang++ >/dev/null 2>&1; then
   echo 'Apple Command Line Tools are missing. Run xcode-select --install, finish the Apple installer, then rerun this script.' >&2
   exit 1
@@ -226,4 +235,4 @@ PY
 fi
 .local/bin/uv pip check --python .venv-metaljax/bin/python
 printf '\nInstalled. Run: ./run_apple_silicon.sh --settings <target.json> --max-attempts 1\n'
-printf 'Use --no-pyrosetta (OpenMM/FASPR) or --backend tmol at runtime instead of Rosetta.\n'
+printf 'At runtime, --no-pyrosetta prefers tmol, then OpenMM/FASPR. Select an engine with --backend <tmol|openmm|pyrosetta>.\n'

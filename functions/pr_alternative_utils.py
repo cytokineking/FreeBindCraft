@@ -69,6 +69,7 @@ import time
 import pathlib
 from itertools import zip_longest
 import numpy as np
+from .contracts import is_opencl_dep_noise_line
 from .generic_utils import clean_pdb
 from .logging_utils import vprint
 from .biopython_utils import hotspot_residues, biopython_align_all_ca, resolve_target_chains
@@ -1705,7 +1706,7 @@ def openmm_relax_subprocess(pdb_file_path, output_pdb_path, use_gpu_relax=True, 
         if proc.stderr:
             try:
                 for line in proc.stderr.splitlines(True):  # Preserve newlines
-                    if "Failed to read file: /tmp/dep-" not in line:
+                    if not is_opencl_dep_noise_line(line):
                         sys.stderr.write(line)
             except Exception:
                 pass

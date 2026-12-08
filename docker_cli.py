@@ -60,7 +60,7 @@ def list_json_basenames_in_image(image: str, container_path: str) -> list[str]:
     # Use python in the container for robust listing
     code = (
         "import os,glob;"
-        f"print('\n'.join(sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob('{container_path}/*.json'))))"
+        f"print('\\n'.join(sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob('{container_path}/*.json'))))"
     )
     try:
         proc = subprocess.run(
@@ -252,13 +252,13 @@ def main() -> None:
         print("1. pyrosetta (Rosetta FastRelax & InterfaceAnalyzer)")
         print("2. openmm (OpenMM + FASPR + Biopython/FreeSASA/sc-rs)")
         print("3. tmol (PyTorch/tmol FastRelax & scoring + OpenMM/Biopython/sc-rs fallbacks)")
-        backend_choice = input_with_default("Choose backend (press Enter for 1/pyrosetta):", "1").strip().lower()
+        backend_choice = input_with_default("Choose backend (press Enter for 3/tmol):", "3").strip().lower()
         backend_map = {
             '1': 'pyrosetta', 'pyrosetta': 'pyrosetta',
             '2': 'openmm', 'openmm': 'openmm',
             '3': 'tmol', 'tmol': 'tmol',
         }
-        selected_backend = backend_map.get(backend_choice, 'pyrosetta')
+        selected_backend = backend_map.get(backend_choice, 'tmol')
 
         # Ranking method selection
         print("\nRanking method for final designs:")
@@ -331,10 +331,7 @@ def main() -> None:
                         "-s", settings_path_out,
                         "-f", f"/app/settings_filters/{selected_filter_name}.json",
                         "-a", f"/app/settings_advanced/{selected_adv_name}.json"])
-            if selected_backend == 'openmm':
-                cmd.append("--no-pyrosetta")
-            elif selected_backend == 'tmol':
-                cmd.extend(["--backend", "tmol"])
+            cmd.extend(["--backend", selected_backend])
             if verbose:
                 cmd.append("--verbose")
             if not plots_on:
@@ -347,7 +344,9 @@ def main() -> None:
             print("\nLaunching Docker:")
             print(" ".join(cmd))
             # Execute
-            subprocess.run(cmd)
+            res = subprocess.run(cmd)
+            if res.returncode != 0:
+                sys.exit(res.returncode)
             return
         else:
             print("Let's re-enter the details.\n")

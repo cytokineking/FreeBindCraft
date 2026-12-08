@@ -30,27 +30,57 @@ def apply(package, assets):
     actual = {name: sha(package / name) for name in files}
     if actual == after:
         return dict(status='already applied', **manifest)
+    matched_previous = None
     if actual != before:
-        raise RuntimeError('ColabDesign source differs from the exact pinned baseline; package unchanged')
+        for prev in manifest.get('previous_revisions', []):
+            prev_files = prev.get('files') or {}
+            # Allow either a clean previous revision or an interrupted partial upgrade
+            # where every file strictly matches either the target `after` or that exact `prev`.
+            if set(prev_files) == set(files) and all(
+                actual[name] in (prev_files[name], after[name]) for name in files
+            ):
+                matched_previous = prev
+                break
+        if matched_previous is None:
+            raise RuntimeError('ColabDesign source differs from the exact pinned baseline; package unchanged')
     patch = full_patch
     for name, values in files.items():
         if 'payload' in values and sha(assets / values['payload']) != values['after']:
             raise RuntimeError('ColabDesign helper checksum mismatch; package unchanged')
+    if matched_previous is not None:
+        rev_patch = assets / matched_previous['reverse_patch']
+        if sha(rev_patch) != matched_previous['reverse_patch_sha256']:
+            raise RuntimeError('ColabDesign upgrade reverse-patch checksum mismatch; package unchanged')
     # Patch and verify a private staging copy before changing the target files.
     with tempfile.TemporaryDirectory(prefix='fbc-colabdesign-patch-') as temporary:
         stage = Path(temporary)
-        for name, digest in actual.items():
-            if digest is not None:
+        non_payload_files = [name for name in files if 'payload' not in files[name]]
+        for name in non_payload_files:
+            if actual[name] is not None:
                 target = stage / 'colabdesign' / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(package / name, target)
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(stage))
+        need_patch_apply = True
+        if matched_previous is not None:
+            if all(actual[name] == after[name] for name in non_payload_files):
+                need_patch_apply = False
+            else:
+                subprocess.run(
+                    ['git', 'apply', '-R', '--no-index', str(assets / matched_previous['reverse_patch'])],
+                    cwd=stage, env=env, check=True,
+                )
+                reverted = {name: sha(stage / 'colabdesign' / name) for name in non_payload_files}
+                expected_before = {name: before[name] for name in non_payload_files}
+                if reverted != expected_before:
+                    raise RuntimeError('ColabDesign reverse-patch checksum mismatch; package unchanged')
         for name, values in files.items():
             if 'payload' in values:
                 target = stage / 'colabdesign' / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(assets / values['payload'], target)
-        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(stage))
-        subprocess.run(['git', 'apply', '--no-index', str(patch)], cwd=stage, env=env, check=True)
+        if need_patch_apply:
+            subprocess.run(['git', 'apply', '--no-index', str(patch)], cwd=stage, env=env, check=True)
         if {name: sha(stage / 'colabdesign' / name) for name in files} != after:
             raise RuntimeError('Patched ColabDesign checksum mismatch; package unchanged')
         for name in sorted(files):
@@ -64,7 +94,7 @@ def apply(package, assets):
                 pending.replace(target)
             finally:
                 pending.unlink(missing_ok=True)
-    return dict(status='applied', **manifest)
+    return dict(status=('upgraded' if matched_previous is not None else 'applied'), **manifest)
 
 
 def update_record(package, files):

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+
 """PyRosetta-free relaxation and interface scoring backed by tmol and fallbacks.
 
 Uses ``tmol`` (executed in an isolated worker subprocess by default so PyTorch

@@ -186,6 +186,25 @@ class PrepIntegrationTests(unittest.TestCase):
             self.assertEqual(self.model.get_execution_policy()['memory']['status'], 'admitted')
             self.assertEqual(self.build_sizes, [None])
 
+    def test_flash_attention_flag_passed_to_preflight_when_patched(self):
+        fake_attn = types.SimpleNamespace(_fbc_flash_patched=True)
+        fake_modules = types.SimpleNamespace(Attention=fake_attn)
+        fake_pkg = types.ModuleType('colabdesign.af.alphafold.model')
+        fake_pkg.modules = fake_modules
+        with patch.dict(sys.modules, {
+            'colabdesign.af.alphafold.model': fake_pkg,
+            'colabdesign.af.alphafold.model.modules': fake_modules,
+        }), patch.object(self.helper, 'current_metal_memory', return_value={'status': 'admitted'}) as mem:
+            with patch.dict(os.environ, {'FREEBINDCRAFT_METAL_FLASH_QKVG': '1'}, clear=False):
+                self.model._prep_model()
+                self.assertTrue(mem.call_args.kwargs.get('flash_attention'))
+            with patch.dict(os.environ, {'FREEBINDCRAFT_METAL_FLASH_QKVG': '0'}, clear=False):
+                self.model._prep_model()
+                self.assertFalse(mem.call_args.kwargs.get('flash_attention'))
+            fake_attn._fbc_flash_patched = False
+            self.model._prep_model()
+            self.assertFalse(mem.call_args.kwargs.get('flash_attention'))
+
 
 if __name__ == '__main__':
     unittest.main()

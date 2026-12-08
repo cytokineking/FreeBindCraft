@@ -8,7 +8,7 @@ Run in the installed environment:
 
 normal uses the unmodified CLI, default filters, and two bounded GPU runs.
 accepted replays only the expensive trajectory-generation boundary from a
-published PDL1 structure. MPNN, AF2 validation, OpenMM, scoring, CSV persistence
+published PDL1 structure. MPNN, AF2 validation, relaxation, scoring, CSV persistence
 and selection run for real through bindcraft.py with explicit no_filters.
 ranking resumes historical accepted outputs through the unmodified CLI,
 including CSV migration and an alternate-metric fixture with known ordering.
@@ -181,7 +181,7 @@ def replay_main(folder, forwarded):
     metrics = {name: float(row['Average_' + field]) for name, field in
                [('plddt','pLDDT'), ('ptm','pTM'), ('i_ptm','i_pTM'), ('pae','pAE'), ('i_pae','i_pAE')]}
     def replay(design_name, starting_pdb, chain, hotspots, length, seed, helicity,
-               models, advanced, paths, failure_csv, runtime=None):
+               models, advanced, paths, failure_csv, runtime=None, telemetry=None):
         assert length == 65
         shutil.copy2(folder / 'trajectory-reference.pdb', Path(paths['Trajectory']) / (design_name + '.pdb'))
         print('WORKFLOW CHECK: replaying the published PDL1 trajectory boundary.', flush=True)

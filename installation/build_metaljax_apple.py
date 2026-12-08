@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import tarfile
 import urllib.request
+import zipfile
 
 
 def run(command, **kwargs):
@@ -140,12 +141,17 @@ def main():
     dylib = source/'plugin-native/bazel-bin/metal/libmetal_pjrt_native.dylib'
     out = tools/'frozen-wheels'
     out.mkdir(exist_ok=True)
+    for stale in out.glob(f"metaljax-{release['version']}-*.whl"):
+        stale.unlink()
     constraints = tools/'build-constraints.txt'
     constraints.write_text(f"hatchling=={release['hatchling']}\n")
     uv = shutil.which('uv') or str(root/'.local/bin/uv')
     env.update(METALJAX_NATIVE_DYLIB=str(dylib), METALJAX_VENDORED_MLX=str(sdk))
     run([uv, 'build', '--wheel', '--build-constraint', constraints, '--out-dir', out], cwd=source, env=env)
     wheel, = out.glob(f"metaljax-{release['version']}-*.whl")
+    with zipfile.ZipFile(wheel) as zf:
+        with zf.open('metaljax/lib/libmetal_pjrt_native.dylib') as member:
+            wheel_plugin_sha = hashlib.file_digest(member, 'sha256').hexdigest()
     manifest = dict(source_commit=release['source_commit'], release=release, build_flags=flags,
                     builder_sha256=sha(Path(__file__)),
                     bazel_batch=args.batch,
@@ -155,9 +161,11 @@ def main():
                     compiler=subprocess.check_output(['xcrun', 'clang++', '--version'], text=True).strip(),
                     python=subprocess.check_output([str(python), '--version'], text=True).strip(),
                     jax=target['jax'], jaxlib=target['jaxlib'], macos=platform.mac_ver()[0],
-                    plugin_sha256=sha(dylib), wheel_sha256=sha(wheel),
+                    bazel_plugin_sha256=sha(dylib),
+                    plugin_sha256=wheel_plugin_sha,
+                    wheel_sha256=sha(wheel),
                     runtime_sha256={p.name: sha(p) for p in sorted((sdk/'lib').iterdir()) if p.is_file()},
-                    matches_manifest_plugin=sha(dylib) == release['plugin_sha256'],
+                    matches_manifest_plugin=wheel_plugin_sha == release['plugin_sha256'],
                     matches_manifest_wheel=sha(wheel) == release['wheel']['sha256'])
     (out/'build-manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
     if args.install:

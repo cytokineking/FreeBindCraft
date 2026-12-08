@@ -3,10 +3,25 @@ import sys
 import argparse
 import json
 import ast
+import math
 from typing import Dict, Any, List, Tuple, Set, Optional
 
 import pandas as pd
 import numpy as np
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from bindcraft_stdlib import load_contracts
+
+_contracts = load_contracts()
+FilterSpec = _contracts.FilterSpec
+key_prefix_and_base = _contracts.key_prefix_and_base
+extract_active_filters = _contracts.extract_active_filters
+resolve_filter_json_path = _contracts.resolve_filter_json_path
+classify_filter_value = _contracts.classify_filter_value
+filter_value_fails = _contracts.filter_value_fails
 
 
 PYROSETTA_BASE_KEYS: Set[str] = {
@@ -17,19 +32,6 @@ PYROSETTA_BASE_KEYS: Set[str] = {
     "n_InterfaceUnsatHbonds",
     "Binder_Energy_Score",
 }
-
-
-class FilterSpec:
-    def __init__(self, json_key: str, base_key: str, threshold: float, higher: bool, is_interface_aas: bool = False, aa: Optional[str] = None):
-        self.json_key = json_key
-        self.base_key = base_key
-        self.threshold = threshold
-        self.higher = higher
-        self.is_interface_aas = is_interface_aas
-        self.aa = aa
-
-    def signature(self) -> Tuple[Optional[float], Optional[bool]]:
-        return (self.threshold, self.higher)
 
 
 def parse_args() -> argparse.Namespace:
@@ -80,131 +82,106 @@ def load_json(path: str) -> Dict[str, Any]:
 
 
 def get_cwd_filters_path(basename_without_ext: str) -> str:
-    # Filters JSON is expected in the current working directory
+    # Prefer current working directory, falling back to repo settings_filters/.
+    resolved = resolve_filter_json_path(basename_without_ext, cwd=os.getcwd(), repo_root=REPO_ROOT)
+    if resolved is not None:
+        return str(resolved)
     return os.path.join(os.getcwd(), f"{basename_without_ext}.json")
 
 
-def key_prefix_and_base(json_key: str) -> Tuple[Optional[str], Optional[str]]:
-    """Return (prefix, base) for keys following BindCraft labeling.
-    Recognizes 'Average_' and numeric prefixes '1_'..'5_'. Returns (None, None) otherwise.
-    """
-    if json_key.startswith("Average_"):
-        return ("Average_", json_key.split("_", 1)[1])
-    for n in ["1_", "2_", "3_", "4_", "5_"]:
-        if json_key.startswith(n):
-            return (n, json_key.split("_", 1)[1])
-    return (None, None)
-
-
-def extract_active_filters(filters_json: Dict[str, Any]) -> List[FilterSpec]:
-    active: List[FilterSpec] = []
-    for key, spec in filters_json.items():
-        prefix, base = key_prefix_and_base(key)
-        if prefix is None or base is None:
-            continue
-        # InterfaceAAs is nested per amino acid
-        if base == "InterfaceAAs":
-            if not isinstance(spec, dict):
-                continue
-            for aa, aa_spec in spec.items():
-                if not isinstance(aa_spec, dict):
-                    continue
-                threshold = aa_spec.get("threshold", None)
-                if threshold is None:
-                    continue
-                higher = bool(aa_spec.get("higher", False))
-                active.append(
-                    FilterSpec(
-                        json_key=key,
-                        base_key=f"InterfaceAAs_{aa}",
-                        threshold=float(threshold),
-                        higher=higher,
-                        is_interface_aas=True,
-                        aa=aa,
-                    )
-                )
-        else:
-            if not isinstance(spec, dict):
-                continue
-            threshold = spec.get("threshold", None)
-            if threshold is None:
-                continue
-            higher = bool(spec.get("higher", False))
-            active.append(
-                FilterSpec(json_key=key, base_key=base, threshold=float(threshold), higher=higher)
-            )
-    return active
-
-
 def safe_float(val: Any) -> Optional[float]:
-    try:
-        if pd.isna(val):
-            return None
-        return float(val)
-    except Exception:
-        return None
-
-
-def parse_interface_aas_cell(cell: Any) -> Optional[Dict[str, float]]:
-    # Cell is typically a string representation of a dict
-    if isinstance(cell, dict):
-        # Ensure float values
-        out: Dict[str, float] = {}
-        for k, v in cell.items():
-            sv = safe_float(v)
-            if sv is not None:
-                out[str(k)] = sv
-        return out
-    if isinstance(cell, str):
-        cell = cell.strip()
-        if not cell:
-            return None
-        try:
-            parsed = ast.literal_eval(cell)
-            if isinstance(parsed, dict):
-                out: Dict[str, float] = {}
-                for k, v in parsed.items():
-                    sv = safe_float(v)
-                    if sv is not None:
-                        out[str(k)] = sv
-                return out
-        except Exception:
-            return None
+    kind, num = classify_filter_value(val)
+    if kind == "finite":
+        return num
     return None
 
 
-def evaluate_row_against_filters(row: pd.Series, active_filters: List[FilterSpec]) -> Set[str]:
+def _safe_eval_interface_aas_literal(text: str) -> Any:
+    """Safely parse a Python dict literal for InterfaceAAs, including bare nan/inf tokens."""
+    tree = ast.parse(text, mode="eval")
+
+    def _eval_node(node: ast.AST) -> Any:
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            lowered = node.id.lower()
+            if lowered == "nan":
+                return float("nan")
+            if lowered == "inf":
+                return float("inf")
+            raise ValueError(f"Unsupported identifier {node.id!r}")
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            val = _eval_node(node.operand)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"Unsupported unary operand {val!r}")
+            return +val if isinstance(node.op, ast.UAdd) else -val
+        if isinstance(node, ast.List):
+            return [_eval_node(elt) for elt in node.elts]
+        if isinstance(node, ast.Tuple):
+            return tuple(_eval_node(elt) for elt in node.elts)
+        if isinstance(node, ast.Set):
+            return {_eval_node(elt) for elt in node.elts}
+        if isinstance(node, ast.Dict):
+            out: Dict[str, Any] = {}
+            for k_node, v_node in zip(node.keys, node.values):
+                if k_node is None:
+                    raise ValueError("Dict unpacking not supported")
+                k = _eval_node(k_node)
+                if not isinstance(k, str):
+                    raise ValueError(f"Non-string InterfaceAAs key {k!r}")
+                out[k] = _eval_node(v_node)
+            return out
+        raise ValueError(f"Unsupported AST node {type(node).__name__}")
+
+    return _eval_node(tree.body)
+
+
+def parse_interface_aas_cell(cell: Any) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Parse an InterfaceAAs cell into ``(status, mapping)``.
+
+    Returns:
+      - ``("missing", None)`` for honest unavailable None / empty string
+      - ``("dict", {...})`` for a valid mapping (preserving nonfinite values so filters reject them)
+      - ``("invalid", None)`` for non-empty non-dict values (matching check_filters() rejection)
+    """
+    if cell is None:
+        return ("missing", None)
+    if isinstance(cell, dict):
+        return ("dict", {str(k): v for k, v in cell.items()})
+    if isinstance(cell, str):
+        stripped = cell.strip()
+        if not stripped or stripped.lower() == "none":
+            return ("missing", None)
+        try:
+            parsed = _safe_eval_interface_aas_literal(stripped)
+            if isinstance(parsed, dict):
+                return ("dict", {str(k): v for k, v in parsed.items()})
+            return ("invalid", None)
+        except Exception:
+            return ("invalid", None)
+    if isinstance(cell, (float, np.floating)) and math.isnan(float(cell)):
+        return ("invalid", None)
+    return ("invalid", None)
+
+
+def evaluate_row_against_filters(row: Any, active_filters: List[FilterSpec]) -> Set[str]:
     failed: Set[str] = set()
     for fs in active_filters:
         if fs.is_interface_aas:
-            cell = row.get(fs.json_key) if fs.json_key != "Average_InterfaceAAs" else row.get("Average_InterfaceAAs")
-            # Note: for numbered keys, CSV has e.g. '1_InterfaceAAs'
-            if fs.json_key != "Average_InterfaceAAs" and fs.json_key[0].isdigit():
-                cell = row.get(fs.json_key)
-            parsed = parse_interface_aas_cell(cell)
-            if not parsed:
+            cell = row.get(fs.json_key)
+            status, parsed = parse_interface_aas_cell(cell)
+            if status == "missing":
                 continue
-            value = parsed.get(fs.aa)
-            sv = safe_float(value)
-            if sv is None:
+            if status == "invalid" or parsed is None:
+                failed.add(fs.base_key)
                 continue
-            if fs.higher:
-                if sv < fs.threshold:
-                    failed.add(fs.base_key)
-            else:
-                if sv > fs.threshold:
-                    failed.add(fs.base_key)
+            value = parsed.get(fs.aa) if fs.aa is not None else None
+            if filter_value_fails(value, fs.threshold, fs.higher):
+                failed.add(fs.base_key)
         else:
             value = row.get(fs.json_key)
-            sv = safe_float(value)
-            if sv is None:
-                continue
-            if fs.higher:
-                if sv < fs.threshold:
-                    failed.add(fs.base_key)
-            else:
-                if sv > fs.threshold:
-                    failed.add(fs.base_key)
+            if filter_value_fails(value, fs.threshold, fs.higher):
+                failed.add(fs.base_key)
     return failed
 
 
@@ -217,7 +194,11 @@ def compute_hypothetical_rank(pyro_only_row: pd.Series, final_csv: str) -> Optio
             return None
         if "Average_i_pTM" not in df_final.columns:
             return None
-        accepted_scores = df_final["Average_i_pTM"].dropna().astype(float).tolist()
+        accepted_scores = [
+            float(s)
+            for s in pd.to_numeric(df_final["Average_i_pTM"], errors="coerce").dropna().tolist()
+            if math.isfinite(float(s))
+        ]
         if len(accepted_scores) == 0:
             return None
         candidate = safe_float(pyro_only_row.get("Average_i_pTM"))
@@ -241,10 +222,10 @@ def main() -> None:
     design_mode = (args.filter_mode == "design")
 
     if args.filter_mode == "default":
-        global_filters_path = os.path.join(os.getcwd(), "default_filters.json")
+        global_filters_path = get_cwd_filters_path("default_filters")
         ensure_file_exists(global_filters_path, "default filters JSON")
     elif args.filter_mode == "relaxed":
-        global_filters_path = os.path.join(os.getcwd(), "relaxed_filters.json")
+        global_filters_path = get_cwd_filters_path("relaxed_filters")
         ensure_file_exists(global_filters_path, "relaxed filters JSON")
     elif args.filter_mode == "custom":
         if not args.filters_path:
@@ -266,9 +247,9 @@ def main() -> None:
         required_basenames: Set[str] = set()
         for mpnn_path in mpnn_csv_paths:
             try:
-                df_tmp = pd.read_csv(mpnn_path, usecols=["Filters"])  # minimal scan
+                df_tmp = pd.read_csv(mpnn_path, usecols=["Filters"], keep_default_na=False)  # minimal scan
                 if "Filters" in df_tmp.columns:
-                    vals = df_tmp["Filters"].dropna().astype(str).unique().tolist()
+                    vals = [v.strip() for v in df_tmp["Filters"].astype(str).unique().tolist() if v.strip()]
                     required_basenames.update(vals)
             except Exception:
                 # If Filters column missing, we can't resolve per-row filters
@@ -294,9 +275,9 @@ def main() -> None:
         rel_run_dir = os.path.relpath(run_dir, input_dir)
         final_csv_path = os.path.join(run_dir, "final_design_stats.csv")
 
-        # Load MPNN CSV
+        # Load MPNN CSV preserving empty cells ("") separately from literal "nan"/"inf"
         try:
-            df = pd.read_csv(mpnn_path)
+            df = pd.read_csv(mpnn_path, keep_default_na=False)
         except Exception as e:
             print(f"WARNING: Skipping {mpnn_path} due to read error: {e}")
             continue

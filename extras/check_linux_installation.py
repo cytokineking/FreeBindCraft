@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -37,10 +37,33 @@ import numpy as np
 import openmm
 import pdbfixer
 
-report = {'packages': {name: version(name) for name in
-    ['jax', 'jaxlib', 'jax-cuda12-plugin', 'numpy', 'flax', 'colabdesign', 'openmm']},
+def _opt_version(pkg):
+    try:
+        return version(pkg)
+    except PackageNotFoundError:
+        return None
+
+
+report = {'packages': {
+    **{name: version(name) for name in
+       ['jax', 'jaxlib', 'jax-cuda12-plugin', 'filelock', 'numpy', 'flax', 'colabdesign', 'openmm']},
+    **{name: _opt_version(name) for name in
+       ['cuequivariance', 'cuequivariance-jax', 'cuequivariance-ops-cu12', 'cuequivariance-ops-jax-cu12']},
+},
     'pyrosetta_installed': importlib.util.find_spec('pyrosetta') is not None,
     'gpu_execution_checked': not args.skip_gpu_check, 'nvidia_driver_versions': driver_versions}
+if args.skip_gpu_check:
+    from functions.cuda_utils import _nvidia_package_roots
+    nvrtc_found = any(
+        os.path.isfile(os.path.join(r, 'nvidia', 'cuda_nvrtc', 'lib', 'libnvrtc.so.12'))
+        for r in _nvidia_package_roots()
+    )
+    report['pip_nvrtc_present'] = nvrtc_found
+    if report['packages'].get('cuequivariance-ops-jax-cu12'):
+        if importlib.util.find_spec('cuequivariance_ops_jax') is None:
+            raise RuntimeError('cuequivariance-ops-jax-cu12 is installed but cuequivariance_ops_jax module is not importable')
+        if not nvrtc_found:
+            raise RuntimeError('Missing pip-installed nvidia/cuda_nvrtc/lib/libnvrtc.so.12 required by cuEquivariance')
 if not args.no_pyrosetta:
     import pyrosetta
     pyrosetta.init('-mute all')
@@ -92,6 +115,25 @@ if not args.skip_gpu_check:
     np.testing.assert_allclose(np.asarray(gradient), reference_gradient, rtol=.01, atol=2e-5)
     report['jit_loss'] = float(loss)
     report['gradient_max_absolute_error'] = float(np.max(np.abs(np.asarray(gradient) - reference_gradient)))
+
+    from functions.cuda_utils import _cuda_compute_capability, cuda_device_info, enable_cuda_fast_kernels
+    cuda_info = cuda_device_info()
+    enabled_cuda = enable_cuda_fast_kernels()
+    report['cuda_device_info'] = cuda_info
+    report['enabled_cuda_kernels'] = enabled_cuda
+    cc = _cuda_compute_capability()
+    flash_pref = os.environ.get('FREEBINDCRAFT_CUDA_FLASH_ATTN', '1').strip().lower()
+    if (
+        os.environ.get('FREEBINDCRAFT_CUDA_FAST_KERNELS', '1').strip().lower() not in ('0', 'false', 'f', 'no', 'n', 'off')
+        and flash_pref in ('1', 'true', 'yes', 'on', 'auto', 'cueq', 'cuequivariance')
+        and cuda_info.get('cueq_ops_version')
+        and cc >= (8, 0)
+        and enabled_cuda.get('flash_attn') != 'cueq_tri_attn'
+    ):
+        raise RuntimeError(
+            f'cuEquivariance ops {cuda_info["cueq_ops_version"]} is installed on sm_{cc[0]}{cc[1]} '
+            f'but flash_attn selected {enabled_cuda.get("flash_attn")!r} instead of cueq_tri_attn'
+        )
 
     system = openmm.System()
     system.addParticle(12)

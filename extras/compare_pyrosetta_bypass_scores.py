@@ -26,7 +26,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from functions.pyrosetta_utils import score_interface, PYROSETTA_AVAILABLE, pr
+from functions.pyrosetta_utils import score_interface, PYROSETTA_AVAILABLE, load_pyrosetta
 from functions.biopython_utils import calculate_clash_score
 
 # Per-process latch for PyRosetta init in parallel mode
@@ -54,7 +54,8 @@ def ensure_binaries_executable():
 
 def try_init_pyrosetta(dalphaball_path: str, verbose: bool = True) -> bool:
     """Attempt to initialize PyRosetta with sane defaults. Returns True on success, False otherwise."""
-    if not PYROSETTA_AVAILABLE or pr is None:
+    loaded_pr = load_pyrosetta() if PYROSETTA_AVAILABLE else None
+    if loaded_pr is None:
         if verbose:
             print("PyRosetta not available in this environment; using Biopython-only metrics.", flush=True)
         return False
@@ -62,7 +63,7 @@ def try_init_pyrosetta(dalphaball_path: str, verbose: bool = True) -> bool:
     try:
         if verbose:
             print(f"Attempting to initialize PyRosetta with DAlphaBall at: {dalphaball_path}", flush=True)
-        pr.init(init_flags)
+        loaded_pr.init(init_flags)
         if verbose:
             print("PyRosetta initialized successfully.", flush=True)
         return True
@@ -190,6 +191,7 @@ def main():
 
     # Attempt to initialize PyRosetta unless explicitly disabled
     enable_pyrosetta = False
+    dalphaball_path = None
     if not args.no_pyrosetta:
         dalphaball_path = os.path.join(REPO_ROOT, "functions", "DAlphaBall.gcc")
         enable_pyrosetta = try_init_pyrosetta(dalphaball_path, verbose=True)

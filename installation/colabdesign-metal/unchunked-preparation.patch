@@ -1,6 +1,6 @@
 --- a/colabdesign/af/prep.py
 +++ b/colabdesign/af/prep.py
-@@ -23,16 +23,64 @@
+@@ -23,16 +23,76 @@
  class _af_prep:
  
    def _prep_model(self, **kwargs):
@@ -30,6 +30,17 @@
 +          stats = jax.devices()[0].memory_stats() or {}
 +        except (AttributeError, NotImplementedError, RuntimeError):
 +          stats = {}
++        try:
++          import os as _os
++          from colabdesign.af.alphafold.model import modules as _af_modules
++          _qkvg_ok = _os.environ.get("FREEBINDCRAFT_METAL_FLASH_QKVG", "1").strip().lower() not in ("0", "false", "no", "off")
++          _flash_attn = bool(
++              getattr(getattr(_af_modules, "Attention", None), "_fbc_flash_patched", False)
++              and global_config.bfloat16
++              and _qkvg_ok
++          )
++        except Exception:
++          _flash_attn = False
 +        memory = current_metal_memory(
 +            total_residues, heads, 2 if global_config.bfloat16 else 4,
 +            device_limit_bytes=stats.get("bytes_limit"),
@@ -41,7 +52,8 @@
 +            rematerialization=global_config.get("use_remat", True),
 +            recycles=self.opt.get("num_recycles", cfg.model.num_recycle),
 +            recycle_mode=self._args.get("recycle_mode", "last"),
-+            model_kind="multimer" if self._args.get("use_multimer", False) else "monomer")
++            model_kind="multimer" if self._args.get("use_multimer", False) else "monomer",
++            flash_attention=_flash_attn)
 +      else:
 +        # The unchunked working-set estimate does not apply to chunked jobs.
 +        memory = {"status": "native_guards_only"}

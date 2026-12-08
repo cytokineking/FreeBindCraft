@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+
 """Exact-length scheduling and crash-safe checkpoints for the optional cache.
 
 The scheduler is independent of JAX. Its checkpoint reconciles progress with
@@ -21,6 +25,7 @@ _OPERATIONAL_ADVANCED_KEYS = frozenset({
     'workers_per_gpu',
     'max_workers_per_gpu',
     'worker_launch_stagger',
+    'gpu_memory_cap',
     'af_params_dir',
     'dssp_path',
     'dalphaball_path',

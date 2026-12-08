@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+
 """Crash-safe shared campaign state, locked CSV I/O, and single-owner ranking.
 
 Pure Python standard library only (no JAX, PyTorch, or pandas imports) so the
@@ -17,7 +21,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
+import threading
 import uuid
 import warnings
 import zipfile
@@ -67,6 +73,19 @@ class InventoryValidationError(ValueError):
     """Final ranked outputs failed integrity validation."""
 
 
+CORE_LABELS: tuple[str, ...] = (
+    "pLDDT", "pTM", "i_pTM", "pAE", "i_pAE", "ipSAE", "i_pLDDT", "ss_pLDDT",
+    "Unrelaxed_Clashes", "Relaxed_Clashes", "Binder_Energy_Score",
+    "Surface_Hydrophobicity", "ShapeComplementarity", "PackStat", "dG", "dSASA",
+    "dG/dSASA", "Interface_SASA_%", "Interface_Hydrophobicity", "n_InterfaceResidues",
+    "n_InterfaceHbonds", "InterfaceHbondsPercentage", "n_InterfaceUnsatHbonds",
+    "InterfaceUnsatHbondsPercentage", "Interface_Helix%", "Interface_BetaSheet%",
+    "Interface_Loop%", "Binder_Helix%", "Binder_BetaSheet%", "Binder_Loop%",
+    "InterfaceAAs", "Hotspot_RMSD", "Target_RMSD", "Binder_pLDDT", "Binder_pTM",
+    "Binder_pAE", "Binder_RMSD",
+)
+
+
 def generate_dataframe_labels() -> tuple[list[str], list[str], list[str]]:
     """Return canonical CSV column headers (pure stdlib, no pandas/JAX)."""
     trajectory_labels = [
@@ -81,17 +100,7 @@ def generate_dataframe_labels() -> tuple[list[str], list[str], list[str]]:
         "InterfaceAAs", "Target_RMSD", "TrajectoryTime", "Notes", "TargetSettings",
         "Filters", "AdvancedSettings",
     ]
-    core_labels = [
-        "pLDDT", "pTM", "i_pTM", "pAE", "i_pAE", "ipSAE", "i_pLDDT", "ss_pLDDT",
-        "Unrelaxed_Clashes", "Relaxed_Clashes", "Binder_Energy_Score",
-        "Surface_Hydrophobicity", "ShapeComplementarity", "PackStat", "dG", "dSASA",
-        "dG/dSASA", "Interface_SASA_%", "Interface_Hydrophobicity", "n_InterfaceResidues",
-        "n_InterfaceHbonds", "InterfaceHbondsPercentage", "n_InterfaceUnsatHbonds",
-        "InterfaceUnsatHbondsPercentage", "Interface_Helix%", "Interface_BetaSheet%",
-        "Interface_Loop%", "Binder_Helix%", "Binder_BetaSheet%", "Binder_Loop%",
-        "InterfaceAAs", "Hotspot_RMSD", "Target_RMSD", "Binder_pLDDT", "Binder_pTM",
-        "Binder_pAE", "Binder_RMSD",
-    ]
+    core_labels = list(CORE_LABELS)
     design_labels = [
         "Design", "Protocol", "Length", "Seed", "Helicity", "Target_Hotspot",
         "Sequence", "InterfaceResidues", "MPNN_score", "MPNN_seq_recovery",
@@ -182,11 +191,36 @@ def locked_file(lock_path: str | os.PathLike):
             stream.close()
 
 
+_UMASK_LOCK = threading.Lock()
+
+
+def _default_file_mode() -> int:
+    """Return process umask-adjusted mode for newly created regular files (e.g. 0o644)."""
+    with _UMASK_LOCK:
+        cur = os.umask(0o077)
+        os.umask(cur)
+    return 0o666 & ~cur
+
+
+def _default_dir_mode() -> int:
+    """Return process umask-adjusted mode for newly created directories (e.g. 0o755)."""
+    with _UMASK_LOCK:
+        cur = os.umask(0o077)
+        os.umask(cur)
+    return 0o777 & ~cur
+
+
 @contextmanager
 def _atomic_write_file(path: str | os.PathLike, *, mode: str = "w", newline: str | None = None):
     """Write to a sibling temp file, fsync, and atomically replace ``path``."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    try:
+        if target.exists() and not target.is_symlink():
+            existing_mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        existing_mode = None
     tmp_name = None
     kwargs = {"dir": target.parent, "prefix": f".{target.name}.", "suffix": ".tmp", "delete": False}
     if "b" not in mode:
@@ -199,6 +233,7 @@ def _atomic_write_file(path: str | os.PathLike, *, mode: str = "w", newline: str
             yield stream
             stream.flush()
             os.fsync(stream.fileno())
+        os.chmod(tmp_name, existing_mode if existing_mode is not None else _default_file_mode())
         os.replace(tmp_name, target)
         tmp_name = None
     finally:
@@ -297,11 +332,24 @@ class CampaignOwnerLock:
         self.release()
 
 
-def _is_valid_regular_file(path: Path) -> bool:
+def _is_valid_regular_file(path: str | os.PathLike) -> bool:
+    p = Path(path)
     try:
-        return (not path.is_symlink()) and path.is_file() and path.stat().st_size > 0
+        return (not p.is_symlink()) and p.is_file() and p.stat().st_size > 0
     except OSError:
         return False
+
+
+def is_valid_accepted_pdb_path(path: str | os.PathLike) -> bool:
+    """Return True iff ``path`` is a nonempty regular PDB accepted by inventory rules."""
+    p = Path(path)
+    name = p.name
+    if (not name.endswith(".pdb") or name.startswith(".")
+            or _DEBUG_PDB_MARKER in name or ".tmp" in name or ".beta_check" in name):
+        return False
+    if not ACCEPTED_PDB_RE.fullmatch(name):
+        return False
+    return _is_valid_regular_file(p)
 
 
 def _list_pdb_names(directory: str | os.PathLike, *, require_nonempty: bool = False) -> list[str]:
@@ -343,9 +391,9 @@ def _read_csv_column_locked(csv_path: str | os.PathLike, column: str) -> set[str
     values: set[str] = set()
     with locked_file(_csv_lock_path(path)):
         try:
-            with path.open("r", encoding="utf-8", newline="") as stream:
+            with path.open("r", encoding="utf-8-sig", newline="") as stream:
                 for row in csv.DictReader(stream):
-                    val = (row.get(column) or "").strip()
+                    val = (row.get(column) or row.get(f"\ufeff{column}") or "").strip()
                     if val:
                         values.add(val)
         except OSError:
@@ -543,11 +591,15 @@ def locked_migrate_csv_columns(
         if not target.exists() or target.stat().st_size == 0:
             return False
         _repair_torn_csv_tail_unlocked(target)
-        with target.open("r", encoding="utf-8", newline="") as stream:
+        with target.open("rb") as raw_stream:
+            raw_has_bom = raw_stream.read(3) == b"\xef\xbb\xbf"
+        with target.open("r", encoding="utf-8-sig", newline="") as stream:
             raw_reader = csv.reader(stream)
-            existing = next(raw_reader, [])
-            if not existing:
+            raw_existing = next(raw_reader, [])
+            if not raw_existing:
                 return False
+            existing = [col.lstrip("\ufeff") for col in raw_existing]
+            had_bom_col = raw_has_bom or (existing != raw_existing)
             raw_rows = list(raw_reader)
 
         dedup_extra: list[str] = []
@@ -560,7 +612,7 @@ def locked_migrate_csv_columns(
 
         wider_rows = [r for r in raw_rows if len(r) > len(existing)]
         row_width_mismatch = any(len(raw_row) != len(existing) for raw_row in raw_rows)
-        if existing == new_cols and not row_width_mismatch:
+        if existing == new_cols and not row_width_mismatch and not had_bom_col:
             return False
 
         old_is_strict_subset = (
@@ -632,8 +684,8 @@ def locked_append_csv_row(
         _repair_torn_csv_tail_unlocked(target)
         header: list[str] = []
         if target.exists() and target.stat().st_size > 0:
-            with target.open("r", encoding="utf-8", newline="") as stream:
-                header = next(csv.reader(stream), [])
+            with target.open("r", encoding="utf-8-sig", newline="") as stream:
+                header = [c.lstrip("\ufeff") for c in next(csv.reader(stream), [])]
 
         if isinstance(row_values, dict) or columns is not None:
             row_map = row_values if isinstance(row_values, dict) else dict(zip(columns, row_values))
@@ -657,6 +709,265 @@ def locked_append_csv_row(
             csv.writer(stream).writerow(formatted)
             stream.flush()
             os.fsync(stream.fileno())
+
+
+def _read_provisional_csv_unlocked(
+    target: Path,
+    columns: list[str] | None,
+    key_column: str,
+    *,
+    strict_provisional: bool = False,
+) -> tuple[list[str], list[list[str]]]:
+    """Read and validate an existing provisional CSV in memory without mutating ``target``."""
+    if not target.exists() or target.stat().st_size == 0:
+        return [], []
+    raw_bytes = target.read_bytes()
+    records, in_quotes_at_eof = _scan_csv_record_boundaries(raw_bytes)
+    if in_quotes_at_eof or not records:
+        raise InventoryValidationError(f"Unreadable or truncated provisional {target.name}")
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+        parsed = list(csv.reader(io.StringIO(text, newline="")))
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise InventoryValidationError(f"Unreadable provisional {target.name}: {exc}") from exc
+    if not parsed or not parsed[0]:
+        raise InventoryValidationError(f"Empty header in provisional {target.name}")
+    existing_header = [c.lstrip("\ufeff") for c in parsed[0]]
+    existing_rows = list(parsed[1:])
+    if columns and key_column in columns and key_column not in existing_header:
+        if existing_rows:
+            raise InventoryValidationError(
+                f"Provisional {target.name} missing required column {key_column!r}"
+            )
+        # Empty/truncated stub header with no data rows: reset cleanly to canonical schema.
+        return [], []
+    if strict_provisional and existing_rows:
+        expected_width = len(existing_header)
+        rank_idx = existing_header.index("Rank") if "Rank" in existing_header else None
+        key_idx = existing_header.index(key_column) if key_column in existing_header else None
+        seen_keys: set[str] = set()
+        for row in existing_rows:
+            if len(row) != expected_width:
+                raise InventoryValidationError(
+                    f"Truncated or malformed row width in provisional {target.name} "
+                    f"({len(row)} != {expected_width})"
+                )
+            if rank_idx is not None and row[rank_idx].strip() != "":
+                raise InventoryValidationError(
+                    f"Non-blank Rank value {row[rank_idx]!r} in provisional {target.name}"
+                )
+            if key_idx is not None:
+                dkey = row[key_idx].strip()
+                if not dkey or dkey in seen_keys:
+                    raise InventoryValidationError(
+                        f"Blank or duplicate {key_column!r} ({dkey!r}) in provisional {target.name}"
+                    )
+                seen_keys.add(dkey)
+    return existing_header, existing_rows
+
+
+def locked_append_provisional_final_row(
+    final_csv: str | os.PathLike,
+    row_values: list | dict[str, object],
+    columns: list[str] | None = None,
+    *,
+    key_column: str = "Design",
+    fill_value: str = "",
+    expected_min_rows: int | None = None,
+) -> bool:
+    """Atomically append one deduplicated provisional row to ``final_design_stats.csv``.
+
+    Holds ``.final_design_stats.csv.lock`` across a read-only snapshot, strict provisional
+    validation, deduplication, and atomic temp-file replacement so concurrent workers
+    serialize cleanly and unlocked live readers never observe in-place mutations or
+    partially written rows. Raises ``InventoryValidationError`` on corrupt/truncated/drifted
+    provisional files so callers can trigger an authoritative rebuild from ``Accepted/`` +
+    ``mpnn_design_stats.csv`` without ever erasing prior rows. Returns ``True`` if a new
+    row was written, or ``False`` if ``key_column`` already exists in the file.
+    """
+    target = Path(final_csv)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with locked_file(_csv_lock_path(target)):
+        if target.is_symlink():
+            raise InventoryValidationError(f"{target.name} must not be a symlink")
+
+        existing_header, existing_rows = _read_provisional_csv_unlocked(
+            target, columns, key_column, strict_provisional=True
+        )
+
+        if isinstance(row_values, dict) or columns is not None:
+            row_map = row_values if isinstance(row_values, dict) else dict(zip(columns, row_values))
+            target_cols = existing_header or list(columns if columns is not None else row_map.keys())
+            formatted = [
+                fill_value if row_map.get(col) is None else str(row_map.get(col, fill_value))
+                for col in target_cols
+            ]
+        else:
+            if not existing_header:
+                raise ValueError("columns required when creating provisional final CSV from positional values")
+            target_cols = existing_header
+            formatted = [fill_value if v is None else str(v) for v in row_values]
+            if len(formatted) < len(target_cols):
+                formatted.extend([fill_value] * (len(target_cols) - len(formatted)))
+
+        already_present = False
+        if target_cols and key_column in target_cols:
+            key_idx = target_cols.index(key_column)
+            new_key = formatted[key_idx].strip() if key_idx < len(formatted) else ""
+            if new_key:
+                for row in existing_rows:
+                    if key_idx < len(row) and row[key_idx].strip() == new_key:
+                        already_present = True
+                        break
+
+        resulting_count = len(existing_rows) + (0 if already_present else 1)
+        if expected_min_rows is not None and resulting_count < expected_min_rows:
+            raise InventoryValidationError(
+                f"Provisional {target.name} has {resulting_count} row(s), fewer than "
+                f"{expected_min_rows} accepted PDB(s)"
+            )
+        if already_present:
+            return False
+
+        normalized_rows: list[list[str]] = [list(row) for row in existing_rows]
+
+        with _atomic_write_file(target, newline="") as stream:
+            writer = csv.writer(stream)
+            if target_cols:
+                writer.writerow(target_cols)
+            writer.writerows(normalized_rows)
+            writer.writerow(formatted)
+        return True
+
+
+def _load_authoritative_mpnn_rows(
+    mpnn_path: Path,
+    *,
+    require_when_accepted: bool,
+) -> list[dict[str, str]]:
+    """Read authoritative ``mpnn_design_stats.csv`` under lock; fail cleanly if invalid when needed."""
+    if mpnn_path.is_symlink():
+        if require_when_accepted:
+            raise InventoryValidationError(f"Authoritative table must not be a symlink: {mpnn_path.name}")
+        return []
+    try:
+        is_valid = mpnn_path.is_file() and mpnn_path.stat().st_size > 0
+    except OSError as exc:
+        if require_when_accepted:
+            raise InventoryValidationError(f"Unable to access authoritative table {mpnn_path.name}: {exc}") from exc
+        return []
+    if not is_valid:
+        if require_when_accepted:
+            raise InventoryValidationError(f"Missing or empty authoritative table: {mpnn_path.name}")
+        return []
+    with locked_file(_csv_lock_path(mpnn_path)):
+        try:
+            with mpnn_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                return list(csv.DictReader(stream))
+        except (OSError, UnicodeDecodeError, csv.Error) as exc:
+            raise InventoryValidationError(f"Failed to read authoritative table {mpnn_path.name}: {exc}") from exc
+
+
+def locked_reconcile_provisional_final_csv(
+    design_paths: dict[str, str],
+    mpnn_csv: str | os.PathLike,
+    final_labels: list[str],
+    final_csv: str | os.PathLike,
+    design_labels: list[str],
+    *,
+    rank_by: str | None = None,
+    preserve_existing_valid: bool = False,
+) -> int:
+    """Atomically rebuild provisional ``final_design_stats.csv`` with blank ranks.
+
+    Reconstitutes every accepted design matching valid PDBs in ``Accepted/`` and rows
+    in ``mpnn_design_stats.csv``. Used both by the campaign owner before launching
+    workers on resume and as a live self-heal fallback if a worker encounters a corrupt
+    or drifted provisional file. When ``preserve_existing_valid`` is True and a sibling
+    worker has already healed ``final_csv`` concurrently, any newer valid rows already
+    in ``final_csv`` are merged rather than overwritten by an older snapshot (transient
+    read ``OSError`` propagates so healthy published rows are never overwritten).
+    """
+    accepted_dir = Path(design_paths["Accepted"])
+    mpnn_path = Path(mpnn_csv)
+    final_path = Path(final_csv)
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+
+    binder_by_design = valid_accepted_pdb_map(design_paths)
+    rows: list[dict[str, str]] = (
+        _load_authoritative_mpnn_rows(mpnn_path, require_when_accepted=True)
+        if binder_by_design
+        else []
+    )
+
+    # Preserve appearance order for unique designs; if duplicate Design rows exist,
+    # select the highest-scoring row matching finalize_ranked_outputs() semantics.
+    best_by_design: dict[str, tuple[tuple[int, float], dict[str, str]]] = {}
+    ordered_designs: list[str] = []
+    for row in rows:
+        design_name = (row.get("Design") or row.get("\ufeffDesign") or "").strip()
+        if not design_name:
+            continue
+        binder = binder_by_design.get(design_name)
+        if binder is None:
+            continue
+        src_pdb = accepted_dir / binder
+        if not is_valid_accepted_pdb_path(src_pdb):
+            continue
+        score_key = _sort_metric_key(row.get(rank_by)) if rank_by else (0, 0.0)
+        if design_name not in best_by_design:
+            ordered_designs.append(design_name)
+            best_by_design[design_name] = (score_key, row)
+        elif rank_by and score_key < best_by_design[design_name][0]:
+            best_by_design[design_name] = (score_key, row)
+
+    provisional_rows: list[list[str]] = []
+    for design_name in ordered_designs:
+        row = best_by_design[design_name][1]
+        provisional_rows.append([
+            "" if label == "Rank" else (
+                design_name if label == "Design" else row.get(label, "")
+            )
+            for label in final_labels
+        ])
+
+    with locked_file(_csv_lock_path(final_path)):
+        if final_path.is_symlink():
+            raise InventoryValidationError(f"{final_path.name} must not be a symlink")
+        out_header = list(final_labels)
+        out_rows = list(provisional_rows)
+        if preserve_existing_valid and final_path.exists() and final_path.stat().st_size > 0:
+            try:
+                cur_header, cur_rows = _read_provisional_csv_unlocked(
+                    final_path, final_labels, "Design", strict_provisional=True
+                )
+            except InventoryValidationError:
+                # Only replace on genuine provisional corruption; let transient OSError propagate
+                # so an older healer snapshot can never overwrite rows published by sibling workers.
+                cur_header, cur_rows = [], []
+            if cur_header and "Design" in cur_header:
+                # Sibling healer already produced a valid CSV; merge missing designs without
+                # dropping rows written concurrently after our mpnn_csv snapshot.
+                out_header = cur_header
+                cur_design_idx = cur_header.index("Design")
+                existing_keys = {
+                    r[cur_design_idx].strip()
+                    for r in cur_rows
+                    if cur_design_idx < len(r) and r[cur_design_idx].strip()
+                }
+                merged_rows: list[list[str]] = [list(r) for r in cur_rows]
+                for prov_row in provisional_rows:
+                    row_map = dict(zip(final_labels, prov_row))
+                    dkey = (row_map.get("Design") or "").strip()
+                    if dkey and dkey not in existing_keys:
+                        existing_keys.add(dkey)
+                        merged_rows.append([row_map.get(col, "") for col in out_header])
+                out_rows = merged_rows
+        with _atomic_write_file(final_path, newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(out_header)
+            writer.writerows(out_rows)
+    return len(out_rows)
 
 
 def locked_append_dict_csv_row(
@@ -1006,9 +1317,21 @@ def validate_ranked_inventory(
             if not _is_valid_regular_file(output / table_name):
                 raise InventoryValidationError(f"Missing or empty scientific table: {table_name}")
         # Every *.pdb under Accepted and Trajectory/Relaxed must be a nonempty regular non-symlink file.
+        # Exclude abandoned internal ranking staging/backup directories under Accepted/, and when
+        # validating a staging directory prior to publication also exclude the old Accepted/Ranked
+        # directory being replaced (active stage is validated explicitly via ranked_dir below).
+        transient_ranked_prefixes = (".Ranked.staging.", ".Ranked.prev.", ".Ranked.failed.")
+        validating_staging_dir = ranked.resolve() != (accepted / "Ranked").resolve()
         for tree in (accepted, relaxed):
             if tree.is_dir():
                 for path in tree.rglob("*.pdb"):
+                    if tree == accepted:
+                        rel_parts = path.relative_to(accepted).parts
+                        if rel_parts and (
+                            rel_parts[0].startswith(transient_ranked_prefixes)
+                            or (validating_staging_dir and rel_parts[0] == "Ranked")
+                        ):
+                            continue
                     if not _is_valid_regular_file(path):
                         raise InventoryValidationError(f"Missing or empty scientific PDB: {path}")
 
@@ -1079,10 +1402,8 @@ def finalize_ranked_outputs(
         binder_by_design = valid_accepted_pdb_map(design_paths)
         rows: list[dict[str, str]] = []
         mpnn_path = Path(mpnn_csv)
-        if binder_by_design and _is_valid_regular_file(mpnn_path):
-            with locked_file(_csv_lock_path(mpnn_path)):
-                with mpnn_path.open("r", encoding="utf-8", newline="") as stream:
-                    rows = list(csv.DictReader(stream))
+        if binder_by_design:
+            rows = _load_authoritative_mpnn_rows(mpnn_path, require_when_accepted=True)
             rows.sort(key=lambda row: _sort_metric_key(row.get(rank_by)))
 
         final_rows: list[list] = []
@@ -1090,7 +1411,7 @@ def finalize_ranked_outputs(
         matched_designs: set[str] = set()
         rank = 1
         for row in rows:
-            design_name = (row.get("Design") or "").strip()
+            design_name = (row.get("Design") or row.get("\ufeffDesign") or "").strip()
             if not design_name or design_name in matched_designs:
                 continue
             binder = binder_by_design.get(design_name)
@@ -1124,6 +1445,7 @@ def finalize_ranked_outputs(
         tmp_csv: Path | None = None
         backup_ranked: Path | None = None
         backup_csv: Path | None = None
+        cand_backup_csv: Path | None = None
         rollback_failed = False
 
         try:
@@ -1164,17 +1486,29 @@ def finalize_ranked_outputs(
             # Hold final_csv lock across BOTH publication and any rollback.
             with locked_file(_csv_lock_path(final_path)):
                 try:
-                    if final_path.exists() and not final_path.is_symlink():
-                        backup_csv = final_path.parent / f".{final_path.name}.prev.{token}"
-                        shutil.copyfile(final_path, backup_csv)
-                        with open(backup_csv, "rb") as stream:
+                    if final_path.is_symlink():
+                        raise InventoryValidationError("final_design_stats.csv must not be a symlink")
+                    existing_csv_mode: int | None = None
+                    if final_path.exists():
+                        existing_csv_mode = stat.S_IMODE(final_path.stat().st_mode)
+                        cand_backup_csv = final_path.parent / f".{final_path.name}.prev.{token}"
+                        shutil.copyfile(final_path, cand_backup_csv)
+                        os.chmod(cand_backup_csv, existing_csv_mode)
+                        with open(cand_backup_csv, "rb") as stream:
                             os.fsync(stream.fileno())
+                        # Only promote to rollback backup after copy + chmod + fsync completes.
+                        backup_csv = cand_backup_csv
+                        cand_backup_csv = None
+                    os.chmod(tmp_csv, existing_csv_mode if existing_csv_mode is not None else _default_file_mode())
 
                     if ranked_dir.is_symlink():
                         raise InventoryValidationError("Accepted/Ranked must not be a symlink")
+                    existing_ranked_mode: int | None = None
                     if ranked_dir.exists():
+                        existing_ranked_mode = stat.S_IMODE(ranked_dir.stat().st_mode)
                         backup_ranked = accepted_dir / f".Ranked.prev.{token}"
                         os.rename(ranked_dir, backup_ranked)
+                    os.chmod(staging_dir, existing_ranked_mode if existing_ranked_mode is not None else _default_dir_mode())
 
                     os.rename(staging_dir, ranked_dir)
                     os.replace(tmp_csv, final_path)
@@ -1213,6 +1547,8 @@ def finalize_ranked_outputs(
         finally:
             if tmp_csv is not None and tmp_csv.exists():
                 tmp_csv.unlink(missing_ok=True)
+            if cand_backup_csv is not None and cand_backup_csv.exists():
+                cand_backup_csv.unlink(missing_ok=True)
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
             if not rollback_failed and backup_csv is not None and backup_csv.exists():

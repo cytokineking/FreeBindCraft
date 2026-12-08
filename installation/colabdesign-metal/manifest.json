@@ -2,16 +2,26 @@
   "repository": "https://github.com/sokrypton/ColabDesign.git",
   "source_commit": "8fd167defd1b0f98e29f00584ff4f3987e6935dc",
   "patch": "unchunked-preparation.patch",
-  "patch_sha256": "0fa06a1be89bc2c1dec337d7e397b26d0816ec496dbf72f439fcde37cc2e6d3c",
+  "patch_sha256": "208c9539b5630fc4b55a7c41632ba9e0915e9789b1574ab73b82945b55e9bc7a",
   "files": {
     "af/prep.py": {
       "before": "b2ebf1ccb2c8f8fd0cb65871fbc307f65fc32d582ffe2547f118c1102de6df38",
-      "after": "99b63607fd5b3966a9be4897d5d4c42d17679eb60cd38ad8eb00b027d84a1cbf"
+      "after": "2cac72be6b5ee4364961cf84eb6d03a0839a05ddb8d6252df8296b0fb827e79d"
     },
     "af/metal_execution_policy.py": {
       "before": null,
-      "after": "cabe1af51d75fbf5cba9a3f2949b74d258b830e01d27efad2a874e9a953d5676",
+      "after": "0bcd0552f66d5fcd51f35e70ea3a5335862d5e1ec890be4aa4e10b638930a945",
       "payload": "metal_execution_policy.py"
     }
-  }
+  },
+  "previous_revisions": [
+    {
+      "files": {
+        "af/prep.py": "99b63607fd5b3966a9be4897d5d4c42d17679eb60cd38ad8eb00b027d84a1cbf",
+        "af/metal_execution_policy.py": "cabe1af51d75fbf5cba9a3f2949b74d258b830e01d27efad2a874e9a953d5676"
+      },
+      "reverse_patch": "unchunked-preparation-v1.patch",
+      "reverse_patch_sha256": "0fa06a1be89bc2c1dec337d7e397b26d0816ec496dbf72f439fcde37cc2e6d3c"
+    }
+  ]
 }

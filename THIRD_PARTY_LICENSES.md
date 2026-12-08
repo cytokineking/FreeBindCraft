@@ -1,13 +1,20 @@
 # Third-Party Licenses and Upstream Notices
 
-FreeBindCraft incorporates or builds upon upstream software, bundled tools, and runtime libraries under their respective licenses, preserved below.
+FreeBindCraft incorporates, builds upon, or downloads upstream software, bundled tools,
+data files, and runtime libraries under their respective original licenses, preserved
+below. Ariax Bio, LLC's original material designated in this release is governed by
+[LICENSE](LICENSE) (`LicenseRef-AriaxBio-SAL-1.0`); earlier grants continue on their own
+terms for the material they covered, and third-party and upstream components retain
+their original licenses regardless of whether they are bundled, downloaded at install
+time, or invoked at runtime.
 
 ---
 
 ## 1. BindCraft (Upstream Repository)
 
 Source: https://github.com/martinpacesa/BindCraft  
-Original notice from upstream `LICENSE`:
+Includes contributions from upstream BindCraft authors and pre-`v1.0.8` MIT contributors
+prior to commit `c1fcd0e5`. Original notice from upstream `LICENSE`:
 
 ```text
 MIT License
@@ -35,12 +42,13 @@ SOFTWARE.
 
 ---
 
-## 2. ipSAE (`ipSAE.py`, `functions/ipsae_utils.py`)
+## 2. ipSAE (`functions/ipsae_utils.py`)
 
 Adapted from Roland Dunbrack (Fox Chase Cancer Center):  
 https://www.biorxiv.org/content/10.1101/2025.02.10.637595v1
 
-Original header notice (`ipSAE.py` / `functions/ipsae_utils.py`):
+Original upstream notice (paraphrased in `functions/ipsae_utils.py`; the module retains
+its MIT license):
 
 ```text
 Roland Dunbrack
@@ -52,10 +60,10 @@ MIT license: script can be modified and redistributed for non-commercial and com
 
 ---
 
-## 3. FASPR (`FASPR-master/`, `functions/FASPR`)
+## 3. FASPR and Rotamer Library (`functions/FASPR`, `functions/dun2010bbdep.bin`)
 
 Source: https://github.com/tommyhuangthu/FASPR  
-Verbatim notice from `FASPR-master/LICENSE`:
+Verbatim notice from the upstream FASPR license:
 
 ```text
 MIT License
@@ -81,12 +89,19 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+`functions/dun2010bbdep.bin` is the bundled FASPR binary conversion of the 2010
+Backbone-Dependent Rotamer Library (Shapovalov & Dunbrack, Fox Chase Cancer Center;
+used only by the optional `openmm` / FASPR packing path). See the Dunbrack lab BBDEP2010
+overview (https://dunbrack.fccc.edu/lab/bbdep2010) and operative BBDEP2010 terms
+(https://dunbrack.fccc.edu/lab/bbdep2010_lic) for attribution and redistribution
+requirements applicable to that rotamer dataset.
+
 ---
 
-## 4. ColabDesign (`ColabDesign-main/`)
+## 4. ColabDesign, AlphaFold2, and ProteinMPNN
 
 Source: https://github.com/sokrypton/ColabDesign  
-Verbatim notice from `ColabDesign-main/LICENSE.txt`:
+Verbatim notice from the upstream ColabDesign license:
 
 ```text
 /*
@@ -99,19 +114,62 @@ Verbatim notice from `ColabDesign-main/LICENSE.txt`:
  */
 ```
 
+- **Ariax Bio Apple Silicon patches (`installation/colabdesign-metal/`):** The patch
+  metadata and `metal_execution_policy.py` authored by Ariax Bio, LLC are governed by
+  [LICENSE](LICENSE); unmodified ColabDesign source files retain their upstream terms.
+- **AlphaFold2 code (inside ColabDesign):** Derived from Google DeepMind AlphaFold under
+  **Apache-2.0** (`Copyright 2021 DeepMind Technologies Limited`).
+- **AlphaFold2 model parameters (`params/`, downloaded by installers and `Dockerfile`):**
+  Google DeepMind `alphafold_params_2022-12-06.tar` under **CC-BY-4.0**
+  (`Copyright 2021 DeepMind Technologies Limited`; see `params/LICENSE` after download and
+  https://github.com/google-deepmind/alphafold#model-parameters). These downloaded
+  third-party parameters are governed solely by `CC-BY-4.0` and are not claimed as
+  Licensor weights under [LICENSE](LICENSE).
+- **ProteinMPNN (model code and weights bundled in ColabDesign):**
+  https://github.com/dauparas/ProteinMPNN under **MIT** (`Copyright (c) 2022 Justas Dauparas`).
+
 ---
 
 ## 5. Additional External Tools and Runtime Dependencies
 
 | Component | Repository / Source | License |
 | --- | --- | --- |
-| `tmol` & `tmol-ops-cu12` | https://github.com/RosettaCommons/tmol | BSD-3-Clause (`Copyright (c) 2026, Institute for Protein Design, University of Washington`) |
-| `sc-rs` (`functions/sc`) | https://github.com/cytokineking/sc-rs | MIT |
+| `tmol` & `tmol-ops-cu12` (`1.0.0`) | https://github.com/RosettaCommons/tmol | BSD-3-Clause (`Copyright (c) 2026, Institute for Protein Design, University of Washington`; retain full copyright notice, conditions, and disclaimer when redistributing) |
+| `sc-rs` (`functions/sc`) | https://github.com/cytokineking/sc-rs | MIT (`installation/sc-rs-Cargo.lock` lists statically linked Rust crate dependencies and their upstream notices) |
 | `FreeSASA` | https://github.com/mittinatten/freesasa | MIT |
 | `PDBFixer` | https://github.com/openmm/pdbfixer | MIT |
 | `PyTorch` | https://pytorch.org | BSD-3-Clause |
 | `JAX` | https://github.com/jax-ml/jax | Apache-2.0 |
-| `OpenMM` | https://openmm.org | Open-source (PSF-like / MIT / LGPL per upstream distribution) |
+| `MetalJAX` (`metaljax 0.11.9+fbc4`) *(Apple Silicon)* | https://github.com/cytokineking/metaljax (upstream: https://github.com/eterevsky/metaljax) | Apache-2.0 (`Copyright (c) Oleg Eterevsky`; includes OpenXLA/PJRT under Apache-2.0 and vendored Apple `MLX` under MIT; preserve wheel `LICENSE`, `LICENSES/MLX-MIT.txt`, and `THIRD_PARTY_NOTICES` when redistributing) |
+| `MLX` (vendored in `metaljax`) *(Apple Silicon)* | https://github.com/ml-explore/mlx | MIT (`Copyright (c) 2023 Apple Inc.`) |
+| `cuEquivariance` (`cuequivariance`, `cuequivariance-jax`) | https://github.com/NVIDIA/cuEquivariance | Apache-2.0 (`Copyright (c) NVIDIA CORPORATION & AFFILIATES`) |
+| `cuEquivariance Ops` (`cuequivariance-ops-cu12`, `cuequivariance-ops-jax-cu12`, `0.14.0`) *(Linux CUDA)* | https://pypi.org/project/cuequivariance-ops-cu12/ | License Agreement for NVIDIA Math Libraries Software Development Kits (`LicenseRef-NvidiaProprietary`; proprietary binary wheels with package `Third_party_attr.txt` notices and redistribution conditions; automatic Tier-2 cuDNN/stock runtime fallback if omitted) |
+| NVIDIA CUDA runtime wheels (`nvidia-*-cu12`, `cuda-bindings`) & base container image *(Linux CUDA)* | https://developer.nvidia.com/cuda-toolkit | NVIDIA CUDA Toolkit / Math Libraries End User License Agreements (`LicenseRef-NvidiaProprietary`) |
+| `OpenMM` | https://openmm.org | MIT (core library and CPU platform) and LGPL-3.0 (CUDA and OpenCL plugins) |
 | `Biopython` | https://biopython.org | Biopython License Agreement |
-| `DSSP` (`functions/dssp`) | https://github.com/PDB-REDO/dssp | Upstream license for bundled standalone binary |
-| `PyRosetta` & `functions/DAlphaBall.gcc` *(optional)* | https://www.pyrosetta.org | Rosetta Commons License (separate commercial license required for non-academic use) |
+| `DSSP` (`functions/dssp`, bundled Linux x86_64 `mkdssp 2.0.4`) | https://swift.cmbi.umcn.nl/gv/dssp/ | Boost Software License 1.0 (CMBI `dssp` 2.0.4) |
+| `DSSP` (`dssp 4.6.1`, Apple Silicon via `installation/dssp-osx-arm64.txt`) | https://github.com/PDB-REDO/dssp | BSD-2-Clause (PDB-REDO `dssp` 4.6.1) |
+| `ffmpeg` *(installed via conda-forge on Linux)* | https://ffmpeg.org | LGPL-2.1-or-later or GPL-2.0-or-later depending on the installed conda-forge build variant (inspect installed package metadata when redistributing container images) |
+| `DAlphaBall` (`functions/DAlphaBall.gcc`, optional helper used only by `pyrosetta`) | https://github.com/RosettaCommons/rosetta/tree/369e400415dd5c585f80dcf7b647147ee520e8ba/source/external/DAlpahBall | LGPL-2.1-or-later (`Copyright (C) 2002-2008 Patrice Koehl`; exact pinned source fetcher and build recipe in `installation/build_dalphaball_apple.py`; dynamically links `libgmp` / `libgfortran`; omitted from all layers of default `WITH_PYROSETTA=false` final Docker images via multi-stage copy) |
+| `PyRosetta` *(optional, omitted with `--no-pyrosetta` and default `Dockerfile`)* | https://www.pyrosetta.org | PyRosetta / Rosetta Commons License (separate commercial license required for non-academic use; never installed when `--no-pyrosetta` is passed) |
+
+---
+
+## 6. Container Image Redistribution Notice
+
+Locally built Docker images ([Dockerfile](Dockerfile)) install pinned third-party
+runtime packages (including Conda/Ubuntu OS packages, `tmol`, `OpenMM`, `ffmpeg`, and
+NVIDIA CUDA / `cuequivariance-ops` wheels) and download DeepMind AlphaFold2 parameters
+(`CC-BY-4.0`) into `/app/params/`. If you redistribute a built container image (as
+permitted under Section 4 of [LICENSE](LICENSE)):
+
+1. **PyRosetta builds (`WITH_PYROSETTA=true`):** Redistribute an image containing
+   PyRosetta only if your applicable PyRosetta agreement expressly permits that
+   distribution.
+2. **Verify NVIDIA redistribution compliance:** NVIDIA `cuequivariance-ops-*-cu12` and
+   CUDA runtime wheels carry specific SDK redistribution terms and `Third_party_attr.txt`
+   attribution obligations; either verify compliance for your distribution or omit
+   proprietary NVIDIA wheels and let recipients install them directly.
+3. **Preserve upstream notices:** Retain `/app/LICENSE`, `/app/THIRD_PARTY_LICENSES.md`,
+   DeepMind's `/app/params/LICENSE` (`CC-BY-4.0`), and full BSD-3-Clause / MIT / LGPL /
+   GPL notices for installed runtime packages.

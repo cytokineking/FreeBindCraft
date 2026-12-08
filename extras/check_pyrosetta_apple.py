@@ -27,7 +27,7 @@ os.environ.setdefault('MPLCONFIGDIR', str(ROOT/'.local/matplotlib'))
 import numpy as np
 import jax
 from functions.generic_utils import check_jax_gpu
-from functions.pyrosetta_utils import PYROSETTA_AVAILABLE, pr, pr_relax, score_interface
+from functions.pyrosetta_utils import PYROSETTA_AVAILABLE, load_pyrosetta, pr_relax, score_interface
 from functions.colabdesign_utils import mpnn_gen_sequence
 
 
@@ -38,6 +38,7 @@ def main():
     parser.add_argument('--dalphaball', type=Path, default=ROOT/'.local/src/DAlphaBall/DAlphaBall.gcc')
     args = parser.parse_args()
     assert platform.machine() == 'arm64' and sys.platform == 'darwin'
+    pr = load_pyrosetta() if PYROSETTA_AVAILABLE else None
     assert PYROSETTA_AVAILABLE and pr is not None, 'PyRosetta is required; no relaxation fallback is permitted'
     check_jax_gpu()
     assert jax.default_backend().lower() == 'metal'

@@ -1,15 +1,9 @@
 **/.claude/
-BindCraft-original/
 /mosaic/
 /remote_artifacts/
 .DS_Store
-relax_amber.ipynb
 BindCraft-main-v1.5.code-workspace
 **/__pycache__/
-**/FASPR-master/
-*.cc
-**/ColabDesign-main/
-ipSAE.py
 /.venv*/
 /.python/
 /.uv-cache/
@@ -18,3 +12,7 @@ ipSAE.py
 /params/
 /runs/
 /.metaljax-src/
+/bindcraft_out/
+/inputs/
+bindcraft_*.log
+.pytest_cache/

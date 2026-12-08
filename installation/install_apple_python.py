@@ -24,7 +24,8 @@ def sha(path):
 
 def download_verified(asset, directory):
     directory.mkdir(parents=True, exist_ok=True)
-    destination = directory/Path(urllib.parse.urlsplit(asset['url']).path).name
+    filename = urllib.parse.unquote(Path(urllib.parse.urlsplit(asset['url']).path).name)
+    destination = directory/filename
     if destination.is_file() and sha(destination) == asset['sha256']:
         return destination
     # Separate temporary files also make concurrent downloads safe.

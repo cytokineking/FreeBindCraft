@@ -1,3 +1,7 @@
+# Portions Copyright (c) 2024 Martin Pacesa (MIT License; see THIRD_PARTY_LICENSES.md).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+
 ####################################
 ################## General functions
 ####################################
@@ -153,10 +157,46 @@ def check_jax_gpu():
         print("Available JAX devices:")
         for i, device in enumerate(devices):
             print(f"{device.device_kind}{i + 1}: {device.platform}")
+        enabled_kernels = {}
         if jax.default_backend().lower() == 'metal':
-            from .metal_utils import enable_metal_alignment
+            import importlib.metadata
+            from .metal_utils import (
+                enable_metal_alignment,
+                enable_metal_fast_kernels,
+                metal_plugin_capabilities,
+            )
             enable_metal_alignment()
-            print("Enabled GPU quaternion alignment for JAX Metal (no CPU fallback).")
+            enabled_kernels = enable_metal_fast_kernels() or {}
+            try:
+                mj_ver = importlib.metadata.version('metaljax')
+            except Exception:
+                mj_ver = 'unknown'
+            caps = metal_plugin_capabilities()
+            print(f"Enabled GPU quaternion alignment for JAX Metal (metaljax={mj_ver}, caps=0x{caps:x}, no CPU fallback).")
+            if enabled_kernels:
+                print(f"Enabled accelerated Metal kernels: {', '.join(sorted(enabled_kernels))}")
+        elif jax.default_backend().lower() in ('gpu', 'cuda'):
+            from .cuda_utils import cuda_device_info, enable_cuda_fast_kernels
+            enabled_kernels = enable_cuda_fast_kernels() or {}
+            info = cuda_device_info()
+            cc = info.get("compute_capability") or "unknown"
+            cueq_ver = info.get("cueq_version") or "none"
+            kernel_items = {k: v for k, v in enabled_kernels.items() if k != "xla_cache"}
+            xla_cached = bool(enabled_kernels.get("xla_cache"))
+            cache_note = " (xla_cache enabled)" if xla_cached else ""
+            if kernel_items:
+                parts = [
+                    f"{k}={v}" if not isinstance(v, bool) else k
+                    for k, v in sorted(kernel_items.items())
+                ]
+                print(
+                    f"Enabled accelerated CUDA kernels (cc={cc}, cueq={cueq_ver}): {', '.join(parts)}{cache_note}"
+                )
+            else:
+                print(
+                    f"Accelerated CUDA kernels disabled or unavailable (cc={cc}, cueq={cueq_ver}); using stock ColabDesign ops{cache_note}."
+                )
+        return dict(enabled_kernels)
 
 # check all input files being passed
 def perform_input_check(args):
@@ -399,7 +439,7 @@ def check_filters(mpnn_data, design_labels, filters):
         # special conditions for interface amino acid counts
         if label == 'Average_InterfaceAAs' or label == '1_InterfaceAAs' or label == '2_InterfaceAAs' or label == '3_InterfaceAAs' or label == '4_InterfaceAAs' or label == '5_InterfaceAAs':
             aa_values = mpnn_dict.get(label)
-            if aa_values is None:
+            if aa_values is None or (isinstance(aa_values, str) and not aa_values.strip()):
                 continue
             if not isinstance(aa_values, dict):
                 for aa, aa_conditions in conditions.items():
@@ -411,7 +451,7 @@ def check_filters(mpnn_data, design_labels, filters):
                 if threshold is None:
                     continue
                 value = aa_values.get(aa)
-                if value is None:
+                if value is None or (isinstance(value, str) and not value.strip()):
                     continue
                 if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
                     unmet_conditions.append(f"{label}_{aa}")
@@ -423,10 +463,10 @@ def check_filters(mpnn_data, design_labels, filters):
                     if value > threshold:
                         unmet_conditions.append(f"{label}_{aa}")
         else:
-            # if no threshold or honest unavailable None, skip
+            # if no threshold or honest unavailable None/empty string, skip
             threshold = conditions["threshold"]
             value = mpnn_dict.get(label)
-            if value is None or threshold is None:
+            if value is None or threshold is None or (isinstance(value, str) and not value.strip()):
                 continue
             if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
                 unmet_conditions.append(label)

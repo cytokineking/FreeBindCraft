@@ -6,9 +6,13 @@ repo_dir="$PWD"
 forwarded=()
 for arg in "$@"; do
   case "$arg" in
-    --no-attention-epilogues) export METALJAX_EVO_ATTN=0 ;;
+    --no-attention-epilogues)
+      export METALJAX_EVO_ATTN=0
+      export FREEBINDCRAFT_METAL_FLASH_ATTN=0 ;;
+    --no-fast-kernels)
+      export FREEBINDCRAFT_METAL_FAST_KERNELS=0 ;;
     --help|-h)
-      echo 'Apple launcher option: --no-attention-epilogues disables attention epilogues.'
+      echo 'Apple launcher options: --no-attention-epilogues disables Metal attention kernels; --no-fast-kernels disables non-bit-exact fast Metal kernels; --gpu-memory-cap sets unified memory ceiling (default 0.75, max 0.90); --workers-per-gpu sets concurrent Metal workers (default 1).'
       forwarded+=("$arg") ;;
     *) forwarded+=("$arg") ;;
   esac
@@ -39,8 +43,4 @@ if [[ ! -x "$python" ]]; then
   echo 'Run ./install_bindcraft.sh before starting an Apple Silicon job.' >&2
   exit 1
 fi
-if "$python" -c 'import importlib.util, sys; sys.exit(importlib.util.find_spec("pyrosetta") is None)'; then
-  exec "$python" -u bindcraft.py "$@"
-else
-  exec "$python" -u bindcraft.py --no-pyrosetta "$@"
-fi
+exec "$python" -u bindcraft.py "$@"

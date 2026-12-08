@@ -40,7 +40,15 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from functions.pyrosetta_utils import score_interface, PYROSETTA_AVAILABLE, pr, pr_relax
+from functions.contracts import (
+    CORE_LABELS as _CANONICAL_CORE_LABELS,
+    FilterSpec,
+    extract_active_filters,
+    filter_value_fails,
+    key_prefix_and_base,
+    resolve_filter_json_path,
+)
+from functions.pyrosetta_utils import score_interface, PYROSETTA_AVAILABLE, load_pyrosetta, pr_relax
 
 
 ###############################################################################
@@ -63,7 +71,8 @@ def ensure_binaries_executable() -> None:
 
 
 def try_init_pyrosetta(dalphaball_path: str, verbose: bool = True) -> bool:
-    if not PYROSETTA_AVAILABLE or pr is None:
+    loaded_pr = load_pyrosetta() if PYROSETTA_AVAILABLE else None
+    if loaded_pr is None:
         if verbose:
             print("PyRosetta not available in this environment; aborting.", flush=True)
         return False
@@ -71,7 +80,7 @@ def try_init_pyrosetta(dalphaball_path: str, verbose: bool = True) -> bool:
     try:
         if verbose:
             print(f"Initializing PyRosetta with DAlphaBall at: {dalphaball_path}", flush=True)
-        pr.init(init_flags)
+        loaded_pr.init(init_flags)
         if verbose:
             print("PyRosetta initialized successfully.", flush=True)
         return True
@@ -81,85 +90,8 @@ def try_init_pyrosetta(dalphaball_path: str, verbose: bool = True) -> bool:
         return False
 
 
-###############################################################################
-# Filter spec parsing (adapted from extras/analyze_bindcraft_rejections.py)
-###############################################################################
-
-class FilterSpec:
-    def __init__(self, json_key: str, base_key: str, threshold: float, higher: bool, is_interface_aas: bool = False, aa: Optional[str] = None):
-        self.json_key = json_key
-        self.base_key = base_key
-        self.threshold = threshold
-        self.higher = higher
-        self.is_interface_aas = is_interface_aas
-        self.aa = aa
-
-
-def key_prefix_and_base(json_key: str) -> Tuple[Optional[str], Optional[str]]:
-    """Return (prefix, base) for keys following BindCraft labeling.
-    Recognizes 'Average_' and numeric prefixes '1_'..'5_'. Returns (None, None) otherwise.
-    """
-    if json_key.startswith("Average_"):
-        return ("Average_", json_key.split("_", 1)[1])
-    for n in ["1_", "2_", "3_", "4_", "5_"]:
-        if json_key.startswith(n):
-            return (n, json_key.split("_", 1)[1])
-    return (None, None)
-
-
-def extract_active_filters(filters_json: Dict[str, Any]) -> List[FilterSpec]:
-    active: List[FilterSpec] = []
-    for key, spec in filters_json.items():
-        prefix, base = key_prefix_and_base(key)
-        if prefix is None or base is None:
-            continue
-        if base == "InterfaceAAs":
-            if not isinstance(spec, dict):
-                continue
-            for aa, aa_spec in spec.items():
-                if not isinstance(aa_spec, dict):
-                    continue
-                threshold = aa_spec.get("threshold", None)
-                if threshold is None:
-                    continue
-                higher = bool(aa_spec.get("higher", False))
-                active.append(
-                    FilterSpec(
-                        json_key=key,
-                        base_key=f"InterfaceAAs_{aa}",
-                        threshold=float(threshold),
-                        higher=higher,
-                        is_interface_aas=True,
-                        aa=aa,
-                    )
-                )
-        else:
-            if not isinstance(spec, dict):
-                continue
-            threshold = spec.get("threshold", None)
-            if threshold is None:
-                continue
-            higher = bool(spec.get("higher", False))
-            active.append(
-                FilterSpec(json_key=key, base_key=base, threshold=float(threshold), higher=higher)
-            )
-    return active
-
-
-###############################################################################
-# Bypass (CSV) metrics extraction
-###############################################################################
-
-# Core labels as defined in functions/generic_utils.generate_dataframe_labels()
-CORE_LABELS: List[str] = [
-    'pLDDT', 'pTM', 'i_pTM', 'pAE', 'i_pAE', 'i_pLDDT', 'ss_pLDDT', 'Unrelaxed_Clashes',
-    'Relaxed_Clashes', 'Binder_Energy_Score', 'Surface_Hydrophobicity', 'ShapeComplementarity',
-    'PackStat', 'dG', 'dSASA', 'dG/dSASA', 'Interface_SASA_%', 'Interface_Hydrophobicity',
-    'n_InterfaceResidues', 'n_InterfaceHbonds', 'InterfaceHbondsPercentage', 'n_InterfaceUnsatHbonds',
-    'InterfaceUnsatHbondsPercentage', 'Interface_Helix%', 'Interface_BetaSheet%', 'Interface_Loop%',
-    'Binder_Helix%', 'Binder_BetaSheet%', 'Binder_Loop%', 'InterfaceAAs', 'Hotspot_RMSD', 'Target_RMSD',
-    'Binder_pLDDT', 'Binder_pTM', 'Binder_pAE', 'Binder_RMSD'
-]
+# Core labels imported from canonical contract (functions/contracts.py)
+CORE_LABELS: List[str] = list(_CANONICAL_CORE_LABELS)
 
 
 def get_bypass_metrics_for_design(row: pd.Series, model_index: int) -> Dict[str, Any]:
@@ -345,22 +277,14 @@ def rescore_one_pdb(pdb_path: str, binder_chain: str, model_index: int,
                     continue
                 if pref_model != model_index:
                     continue
-            if not rosetta_interface_aas:
+            if rosetta_interface_aas is None or (isinstance(rosetta_interface_aas, str) and not rosetta_interface_aas.strip()):
+                continue
+            if not isinstance(rosetta_interface_aas, dict):
+                failed.add(f"InterfaceAAs_{fs.aa}")
                 continue
             val = rosetta_interface_aas.get(fs.aa) if fs.aa else None
-            if val is None:
-                continue
-            try:
-                val_f = float(val)
-                thr = float(fs.threshold)
-                if fs.higher:
-                    if val_f < thr:
-                        failed.add(f"InterfaceAAs_{fs.aa}")
-                else:
-                    if val_f > thr:
-                        failed.add(f"InterfaceAAs_{fs.aa}")
-            except Exception:
-                continue
+            if filter_value_fails(val, float(fs.threshold), fs.higher):
+                failed.add(f"InterfaceAAs_{fs.aa}")
             continue
 
         # Non-InterfaceAAs keys
@@ -377,19 +301,8 @@ def rescore_one_pdb(pdb_path: str, binder_chain: str, model_index: int,
                 continue
 
         val = rosetta_metrics_by_base.get(base)
-        if val is None:
-            continue
-        try:
-            val_f = float(val)
-            thr = float(fs.threshold)
-            if fs.higher:
-                if val_f < thr:
-                    failed.add(base)
-            else:
-                if val_f > thr:
-                    failed.add(base)
-        except Exception:
-            continue
+        if filter_value_fails(val, float(fs.threshold), fs.higher):
+            failed.add(base)
 
     out["rosetta_filters_pass"] = (len(failed) == 0)
     out["rosetta_failed_filters"] = ",".join(sorted(failed))
@@ -423,16 +336,16 @@ def parse_filename_design_and_model(filename: str) -> Tuple[str, Optional[int]]:
 
 def load_filters_json_for_mode(filter_mode: str, filters_path: Optional[str]) -> Optional[Dict[str, Any]]:
     if filter_mode == "default":
-        candidate = os.path.join(os.getcwd(), "default_filters.json")
-        if not os.path.isfile(candidate):
-            raise FileNotFoundError("default_filters.json not found in current working directory")
-        with open(candidate, "r") as fh:
+        resolved = resolve_filter_json_path("default_filters", cwd=os.getcwd(), repo_root=REPO_ROOT)
+        if resolved is None:
+            raise FileNotFoundError("default_filters.json not found in current working directory or settings_filters/")
+        with open(resolved, "r") as fh:
             return json.load(fh)
     if filter_mode == "relaxed":
-        candidate = os.path.join(os.getcwd(), "relaxed_filters.json")
-        if not os.path.isfile(candidate):
-            raise FileNotFoundError("relaxed_filters.json not found in current working directory")
-        with open(candidate, "r") as fh:
+        resolved = resolve_filter_json_path("relaxed_filters", cwd=os.getcwd(), repo_root=REPO_ROOT)
+        if resolved is None:
+            raise FileNotFoundError("relaxed_filters.json not found in current working directory or settings_filters/")
+        with open(resolved, "r") as fh:
             return json.load(fh)
     if filter_mode == "custom":
         if not filters_path:

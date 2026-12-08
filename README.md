@@ -1,16 +1,28 @@
 # FreeBindCraft
 
 <p align="center">
-  <img src="free-bindcraft.png" alt="FreeBindCraft" width="260" />
+  <img src="free-bindcraft.png" alt="FreeBindCraft" width="220" />
 </p>
 
-FreeBindCraft is a fork of Martin Pacesa’s BindCraft v1.52 for designing protein binders with or without PyRosetta. It runs on Linux with NVIDIA GPUs and natively on Apple Silicon. It adds ipSAE ranking, multi-GPU runs on CUDA, and an optional AF2 runtime cache for repeat design calls (up to 7.5× faster). [Original BindCraft](https://github.com/martinpacesa/BindCraft) · [Cache benchmark](performance_data/trajectory_cache.md#design-at-one-repeated-length)
+FreeBindCraft runs Martin Pacesa’s BindCraft v1.5.2 protein binder design workflow on
+Linux NVIDIA GPUs and Apple Silicon. It adds two PyRosetta-free scoring engines (`tmol`
+and OpenMM), ipSAE ranking, and multi-worker execution. Hardware-specific CUDA and
+Apple Silicon optimizations deliver up to 4× faster trajectories and cut peak memory
+usage by up to 47%, enabling faster campaigns and larger targets.
+[Upstream BindCraft](https://github.com/martinpacesa/BindCraft)
 
-<a name="installation"></a>
+FreeBindCraft is source-available and free for academic research, internal commercial
+use (including biotech and pharmaceutical drug discovery on your own hardware or private
+cloud), and non-hosted contracted design work — with no Rosetta license needed and no
+Ariax Bio claims or royalties on the sequences, structures, or therapeutics you design.
+Offering third-party hosted, API, or commercial platform execution requires a commercial
+license ([license summary](#citations-and-license) · [full license](LICENSE)).
 
 ## Quick start
 
-Try one design attempt against the bundled ubiquitin structure. On Linux x86_64, you need Conda and an NVIDIA driver at least as recent as 575.57.08. On an Apple Silicon Mac, install the Apple Command Line Tools first. For a container install, see the [Docker guide](installation/docker.md).
+Use x86_64 Linux with Conda and NVIDIA driver ≥ 575.57.08, or an arm64 Mac with
+macOS 26.6.2+ and Apple Command Line Tools (`xcode-select --install`).
+Allow about 5.5 GB for AlphaFold weights in `params/`, in addition to the environment and outputs.
 
 ```bash
 git clone https://github.com/cytokineking/FreeBindCraft
@@ -18,10 +30,11 @@ cd FreeBindCraft
 bash install_bindcraft.sh --no-pyrosetta
 ```
 
-### Linux with NVIDIA GPUs
+### Linux
 
 ```bash
 conda activate BindCraft
+python extras/check_linux_installation.py --no-pyrosetta
 python bindcraft.py --backend tmol --max-attempts 1 \
   --settings settings_target/ubiquitin_apple_small.json \
   --advanced settings_advanced/apple_silicon_ubiquitin_small.json
@@ -30,40 +43,85 @@ python bindcraft.py --backend tmol --max-attempts 1 \
 ### Apple Silicon
 
 ```bash
+JAX_PLATFORMS=metal .venv-metaljax/bin/python extras/check_apple_installation.py
 ./run_apple_silicon.sh --backend tmol --max-attempts 1 \
   --settings settings_target/ubiquitin_apple_small.json \
   --advanced settings_advanced/apple_silicon_ubiquitin_small.json
 ```
 
-Both commands use the same small example and write to `runs/ubiquitin-apple-example/output/`. Accepted structures appear in `Accepted/Ranked/` under that directory, with scores in `final_design_stats.csv`. A single attempt can finish with zero accepted designs.
+Both examples write to `runs/ubiquitin-apple-example/output/`. The Ubiquitin smoke
+preset sets `max_trajectories: 1`. A completed attempt can yield zero accepted designs.
 
-<a name="scoring--relaxation-engines-pyrosetta-tmol-openmm"></a>
-<a name="feature--metric-comparison-across-engines"></a>
+### Docker and SLURM
 
-## Choose a backend
+For NVIDIA Docker, build with `docker build -t freebindcraft:gpu .`, then run `python docker_cli.py`.
+On a cluster, submit `sbatch bindcraft.slurm --settings settings_target/ubiquitin_apple_small.json --advanced settings_advanced/apple_silicon_ubiquitin_small.json --backend tmol`.
+[Platform setup and volume mounts](docs/platforms.md)
 
-- **`--backend tmol`** runs PyRosetta-free FastRelax and calculates binder energies, interface energies, and hydrogen-bond counts.
-- **`--backend openmm`** uses OpenMM and FASPR for relaxation and reports interface geometry. Five energy and hydrogen-bond fields use fixed placeholders that still count in filtering. At runtime, `--no-pyrosetta` alone selects this backend.
-- **`--backend pyrosetta`** uses the original Rosetta relaxation and scoring workflow, including `PackStat`. Commercial use requires a separate PyRosetta license.
+## Scoring backends
 
-Installers use `--no-pyrosetta` to skip the optional package. The examples above then select `tmol` explicitly. For individual CSV fields and what happens if a backend fails, see the [scoring reference](technical_overview/FreeBindCraft_Technical_Overview.md#engine-comparison).
+Automatic selection follows **pyrosetta → tmol → openmm**.
+With `--no-pyrosetta`, it follows **tmol → openmm**.
 
-## Benchmark highlights
+| Engine | Relaxation and scoring | Filter implications |
+| --- | --- | --- |
+| `tmol` | PyTorch/tmol FastRelax, energy and H-bond scoring | Omits PackStat. Filters skip the missing value. |
+| `pyrosetta` | Rosetta FastRelax and InterfaceAnalyzer | Includes PackStat and Rosetta energy terms. |
+| `openmm` | OpenMM relaxation, FASPR packing and geometric scoring | Five fixed energy/H-bond placeholders can bypass the intended physical filters. Thresholds evaluate the constants. |
 
-In the pre-v1.0.9 benchmark, persistent `tmol` was fastest for repeated relaxation and scoring on the RTX PRO 6000 and M5 Max. In a separate full-workflow benchmark, the M5 Max was competitive on the small example, and the tested NVIDIA GPUs finished the larger one faster. [Benchmarks, hardware, and methods](performance_data/README.md)
+## Benchmarks
 
-## Guides
+Single-worker fixed-work trajectory time (140 design iterations, MPNN, AF2 validation, three relaxations
+and three scorings; NVIDIA CUDA: steady-state median of trajectories 2–4 with default persistent XLA disk cache
+and warm workers; Apple M5 Max: archived `MetalJAX 0.11.9+fbc4` median of three independent fresh processes):
 
-- Install and check your environment on [Linux with NVIDIA GPUs](installation/README.md), [Apple Silicon](apple_silicon/README.md), or [Docker](installation/docker.md).
-- <a name="exact-length-trajectory-cache"></a>Configure your target, rank by ipSAE, use multiple GPUs, or resume a run. [Running campaigns](docs/campaigns.md) · [Trajectory caching](docs/campaigns.md#exact-length-trajectory-cache)
-- Analyze rejected designs or rescore accepted structures. [Analysis and utility scripts](extras/README.md)
+![Workflow time by hardware and backend](performance_data/figures/timing-3mode-overview.png)
 
-## Credits and license
+For empty-cache first-trajectory times, numeric tables, and multi-worker GPU packing
+(`+26–84%` Ubiquitin throughput on 48 GB L40 with `--workers-per-gpu auto`; `+36–40%` on 128 GB M5 Max with `k=2`),
+see [benchmark methods and campaign data](performance_data/README.md).
 
-FreeBindCraft builds on BindCraft by Martin Pacesa and colleagues and includes Roland Dunbrack’s ipSAE scoring method. [One-shot design of functional protein binders with BindCraft (*Nature*, 2025)](https://www.nature.com/articles/s41586-025-09429-6)
+## Documentation
 
-The PyRosetta-free backends use [tmol](https://github.com/RosettaCommons/tmol) for FastRelax and interface scoring, [OpenMM](https://github.com/openmm/openmm) for molecular mechanics relaxation, [FreeSASA](https://github.com/mittinatten/freesasa) for solvent-accessible surface area, and [sc-rs](https://github.com/cytokineking/sc-rs) for shape complementarity.
+- [Run and resume a campaign](docs/running.md)
+- [Install, scale and troubleshoot](docs/platforms.md)
+- [Look up options, metrics and output files](docs/reference.md)
+- [Inspect benchmark methods and campaign data](performance_data/README.md)
 
-FreeBindCraft is source-available under the Elastic License 2.0. It permits internal commercial use and restricts hosted or managed services that give third parties access to a substantial set of its features. [License](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES.md)
+## Recent performance updates
 
-Contributions are welcome.
+December 2026 (`9af62280` → `v2.0.0`, measured on internal pre-release revision `f7caa8c8` for NVIDIA CUDA; archived `74462806`/`fbc3` → `fbc4` on Apple M5 Max):
+
+- **NVIDIA CUDA (`sm_80+`):** Enabled `cuEquivariance` Flash Triangle Attention, PG4 `TriangleMultiplication`,
+  fast `OuterProductMean`, VRAM-gated unchunked preparation, compile deduplication, and default persistent XLA
+  disk caching (`2.35–3.09×` faster steady-state Ubiquitin and `2.97–4.30×` faster CA2 with `−22%` to `−47%` peak VRAM on `tmol`).
+- **Apple Silicon:** Upgraded to `MetalJAX 0.11.9+fbc4` (`1.96–2.01×` faster Ubiquitin,
+  `2.30–2.39×` faster CA2, and `−31%` to `−34%` lower peak process footprint vs. archived `fbc3`).
+- **Multi-worker packing:** Added empirically calibrated `--workers-per-gpu auto` scheduling bounded by VRAM caps,
+  unchunking cliffs, and GPU saturation ([multi-worker scaling](performance_data/README.md#packing-workers-on-one-gpu)).
+
+![Performance gains from baseline to current](performance_data/figures/optimization-speedup-overview.png)
+
+[Paired measurements, fixed-chunking controls and CSV data](performance_data/README.md#optimization-attribution-and-memory-reduction).
+
+## Citations and license
+
+Cite Pacesa et al., *One-shot design of functional protein binders with BindCraft*
+(*Nature*, 2025), and Dunbrack for ipSAE ranking. [BindCraft paper](https://www.nature.com/articles/s41586-025-09429-6) · [ipSAE preprint](https://www.biorxiv.org/content/10.1101/2025.02.10.637595v1)
+
+FreeBindCraft is an independent fork maintained by Ariax Bio, LLC (not affiliated with
+or endorsed by the upstream BindCraft authors; "Free" refers to running without
+PyRosetta—no Rosetta license needed). Ariax Bio's contributions are source-available
+under the [Ariax Bio Source-Available License 1.0](LICENSE): free for academic research
+and teaching, internal commercial R&D and production, and internally operated
+contracted design/CRO work. Ariax Bio claims no rights or royalties in designed
+proteins, sequences, structures, or therapeutics generated using FreeBindCraft.
+Except for institutional academic access permitted by Section 3(iii), providing third
+parties with hosted, API, agentic, or on-demand execution of covered functionality
+(whether free or paid), or embedding it into a commercial product, platform, or BYOC
+service offered to third parties, requires a commercial license (`licensing@ariax.bio`).
+This summary does not replace the full license text. Versions published prior to commit
+`c1fcd0e5` remain under MIT, and commits `c1fcd0e5` through `9af62280` (including
+`v1.0.8`–`v1.0.9`) remain under Elastic License 2.0.
+Upstream software, data, and model weights retain their own licenses.
+[License](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES.md)

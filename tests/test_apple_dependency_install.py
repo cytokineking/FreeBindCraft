@@ -82,6 +82,19 @@ class AppleDependencyInstallTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'must be frozen or stock'):
                 installer.select_wheel({}, Path('/unused'))
 
+    def test_percent_encoded_plus_in_wheel_url_is_unquoted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root/'source/metaljax-0.11.9+fbc4-py3-none-macosx_26_0_arm64.whl'
+            source.parent.mkdir()
+            source.write_bytes(b'wheel bytes with plus')
+            cache = root/'cache'
+            encoded_url = source.as_uri().replace('+', '%2B')
+            asset = {'url': encoded_url, 'sha256': hashlib.sha256(source.read_bytes()).hexdigest()}
+            wheel = installer.download_verified(asset, cache)
+            self.assertEqual(wheel.name, 'metaljax-0.11.9+fbc4-py3-none-macosx_26_0_arm64.whl')
+            self.assertNotIn('%252B', wheel.as_uri())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,3 +1,7 @@
+# Portions Copyright (c) 2024 Martin Pacesa (MIT License; see THIRD_PARTY_LICENSES.md).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+
 ####################################
 ###################### BindCraft Run
 ####################################
@@ -10,9 +14,12 @@ import json
 import logging
 import math
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
+_PROCESS_START_MONO_NS = time.monotonic_ns()
 import warnings
 try:
     import resource  # POSIX-only; used to raise RLIMIT_NOFILE (ulimit -n)
@@ -20,16 +27,15 @@ except Exception:
     resource = None
 
 _BINDCRAFT_ROOT = os.path.dirname(os.path.realpath(__file__))
+if _BINDCRAFT_ROOT not in sys.path:
+    sys.path.insert(0, _BINDCRAFT_ROOT)
+
+import bindcraft_stdlib as _bindcraft_stdlib
 
 
 def _load_stdlib_module(module_name, relative_path):
     """Load a pure-stdlib helper module without triggering functions/__init__.py."""
-    full_path = os.path.join(_BINDCRAFT_ROOT, relative_path)
-    spec = importlib.util.spec_from_file_location(module_name, full_path)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return _bindcraft_stdlib.load_stdlib_module(module_name, relative_path, repo_root=_BINDCRAFT_ROOT)
 
 
 _trajectory_scheduler_mod = _load_stdlib_module(
@@ -40,6 +46,9 @@ _campaign_state_mod = _load_stdlib_module(
 )
 _design_workers_mod = _load_stdlib_module(
     "_bindcraft_design_workers", os.path.join("functions", "design_workers.py")
+)
+_telemetry_mod = _load_stdlib_module(
+    "_bindcraft_telemetry_utils", os.path.join("functions", "telemetry_utils.py")
 )
 
 DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS = _trajectory_scheduler_mod.DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS
@@ -107,10 +116,10 @@ parser.add_argument('--filters', '-f', type=str, default='./settings_filters/def
 parser.add_argument('--advanced', '-a', type=str, default='./settings_advanced/default_4stage_multimer.json',
                     help='Path to the advanced.json file with additional design settings. If not provided, default will be used.')
 parser.add_argument('--no-pyrosetta', action='store_true',
-                    help='Use OpenMM relaxation and open-source scoring instead of PyRosetta')
+                    help='Exclude PyRosetta; prefer tmol when available, then OpenMM/FASPR')
 parser.add_argument('--backend', type=str, default=None,
                     choices=['pyrosetta', 'openmm', 'tmol'],
-                    help='Relaxation and scoring backend (pyrosetta, openmm, or tmol; default follows --no-pyrosetta / PyRosetta availability)')
+                    help='Relaxation and scoring backend (pyrosetta, openmm, or tmol; default: pyrosetta if installed, else tmol if installed, else openmm)')
 parser.add_argument('--max-attempts', type=int, default=None,
                     help='Stop after this many new trajectories, including rejected ones')
 parser.add_argument('--trajectory-cache', action=argparse.BooleanOptionalAction, default=None,
@@ -145,11 +154,17 @@ parser.add_argument('--workers-per-gpu', type=str, default=None,
 parser.add_argument('--max-workers-per-gpu', type=int, default=None,
                     help='Maximum concurrent design workers per GPU card when packing (default: 8; env: BINDCRAFT_MAX_WORKERS_PER_GPU)')
 parser.add_argument('--worker-launch-stagger', type=float, default=None,
-                    help='Seconds to stagger launches sharing a GPU card (default: 0; env: BINDCRAFT_WORKER_LAUNCH_STAGGER)')
+                    help='Seconds to stagger launches sharing a GPU card (default: 20 when sharing a GPU, 0 otherwise; env: BINDCRAFT_WORKER_LAUNCH_STAGGER)')
+parser.add_argument('--gpu-memory-cap', type=str, default=None,
+                    help='Total device memory occupancy cap per GPU: "auto" (0.85 CUDA, 0.75 Apple Silicon) or float in (0, 1] (env: BINDCRAFT_GPU_MEMORY_CAP)')
 parser.add_argument('--finalize-only', action='store_true',
                     help='Run single-owner ranking and update .campaign_state.json for an existing output directory without launching GPU design')
+parser.add_argument('--no-fast-kernels', action='store_true',
+                    help='Disable accelerated CUDA/Metal AF2 kernels and use stock ColabDesign ops')
 
 args = parser.parse_args()
+if args.backend == 'pyrosetta' and args.no_pyrosetta:
+    parser.error('--backend pyrosetta cannot be combined with --no-pyrosetta')
 if args.max_attempts is not None and args.max_attempts < 1:
     parser.error('--max-attempts must be positive')
 if args.attempts_per_length < 1:
@@ -174,10 +189,26 @@ if args.workers_per_gpu is not None:
             parser.error("--workers-per-gpu must be a positive integer or 'auto'")
         if _wpg_val < 1:
             parser.error("--workers-per-gpu must be a positive integer or 'auto'")
+if args.gpu_memory_cap is not None:
+    if str(args.gpu_memory_cap).strip().lower() != 'auto':
+        try:
+            _gmc_val = float(args.gpu_memory_cap)
+        except ValueError:
+            parser.error("--gpu-memory-cap must be 'auto' or a finite number in (0, 1]")
+        if (
+            _gmc_val != _gmc_val
+            or _gmc_val in (float('inf'), float('-inf'))
+            or _gmc_val <= 0.0
+            or _gmc_val > 1.0
+        ):
+            parser.error("--gpu-memory-cap must be 'auto' or a finite number in (0, 1]")
 if args.seed is not None:
     _requested_seed = args.seed
 else:
     _requested_seed = None
+if args.no_fast_kernels:
+    os.environ['FREEBINDCRAFT_CUDA_FAST_KERNELS'] = '0'
+    os.environ['FREEBINDCRAFT_METAL_FAST_KERNELS'] = '0'
 
 def _isatty_stdin():
     try:
@@ -215,38 +246,47 @@ def _probe_pyrosetta_available():
         return False
 
 
-def _probe_tmol_available():
-    """Lightweight probe for tmol interpreter availability without importing PyTorch/JAX."""
-    candidates = []
+def _resolve_tmol_python_cli():
+    """Match functions/tmol_utils.py:resolve_tmol_python() using stdlib only."""
     env_py = os.environ.get("TMOL_PYTHON", "").strip()
-    if env_py:
-        candidates.append(env_py)
-    for rel in (
-        os.path.join(".tmol-venv", "bin", "python"),
-        os.path.join("tmol-venv", "bin", "python"),
-        os.path.join(".venv-tmol", "bin", "python"),
-    ):
-        cand = os.path.join(_BINDCRAFT_ROOT, rel)
-        if os.path.isfile(cand):
-            candidates.append(cand)
-    candidates.append(sys.executable)
-    seen = set()
-    for py_exe in candidates:
-        if not py_exe or py_exe in seen or not os.path.isfile(py_exe):
-            continue
-        seen.add(py_exe)
-        try:
-            proc = subprocess.run(
-                [py_exe, "-c", "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('tmol') and importlib.util.find_spec('torch')) else 1)"],
-                capture_output=True,
-                timeout=10.0,
-                check=False,
+    if env_py and os.path.isfile(env_py) and os.access(env_py, os.X_OK):
+        return env_py
+    prefix = os.environ.get("CONDA_PREFIX", "").strip()
+    if prefix:
+        cand = os.path.join(prefix, "tmol-venv", "bin", "python")
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return sys.executable
+
+
+def _probe_tmol_available():
+    """Lightweight stdlib probe matching functions/tmol_utils.py:is_tmol_available()."""
+    py_exe = _resolve_tmol_python_cli()
+    try:
+        # Compare abspath (not realpath): venv symlinks share realpath with their
+        # base interpreter while loading distinct site-packages via pyvenv.cfg.
+        if os.path.abspath(py_exe) == os.path.abspath(sys.executable):
+            return (
+                importlib.util.find_spec("tmol") is not None
+                and importlib.util.find_spec("torch") is not None
             )
-            if proc.returncode == 0:
-                return True
-        except Exception:
-            continue
-    return False
+        proc = subprocess.run(
+            [py_exe, "-c", "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('tmol') and importlib.util.find_spec('torch')) else 1)"],
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_cli_backend(requested_backend, no_pyrosetta, *, pyrosetta_avail, tmol_avail):
+    if requested_backend in ("tmol", "openmm"):
+        return requested_backend
+    if pyrosetta_avail and not no_pyrosetta:
+        return "pyrosetta"
+    return "tmol" if tmol_avail else "openmm"
 
 
 def _prompt_interactive_and_prepare_args(args):
@@ -395,14 +435,25 @@ def _prompt_interactive_and_prepare_args(args):
         plots_on = _yes_no("Enable saving plots?", default_yes=True)
         animations_on = _yes_no("Enable saving animations?", default_yes=True)
         print("\nScoring/relaxation backend:")
-        print("1. pyrosetta (Rosetta FastRelax & InterfaceAnalyzer)")
+        if not args.no_pyrosetta:
+            print("1. pyrosetta (Rosetta FastRelax & InterfaceAnalyzer)")
         print("2. openmm (OpenMM + FASPR + Biopython/FreeSASA/sc-rs)")
         print("3. tmol (PyTorch/tmol FastRelax & scoring + OpenMM/Biopython/sc-rs fallbacks)")
-        backend_default = '1' if _probe_pyrosetta_available() else ('3' if _probe_tmol_available() else '2')
+        if args.backend:
+            default_engine = args.backend
+        else:
+            _pyro_avail = False if args.no_pyrosetta else _probe_pyrosetta_available()
+            _tmol_avail_wiz = False if _pyro_avail else _probe_tmol_available()
+            default_engine = _resolve_cli_backend(
+                None, args.no_pyrosetta,
+                pyrosetta_avail=_pyro_avail, tmol_avail=_tmol_avail_wiz,
+            )
+        backend_default = {"pyrosetta": "1", "openmm": "2", "tmol": "3"}[default_engine]
         backend_choice = _input_with_default(f"Choose backend (press Enter for {backend_default}):", backend_default).strip().lower()
-        backend_map = {'1': 'pyrosetta', 'pyrosetta': 'pyrosetta',
-                       '2': 'openmm', 'openmm': 'openmm',
+        backend_map = {'2': 'openmm', 'openmm': 'openmm',
                        '3': 'tmol', 'tmol': 'tmol'}
+        if not args.no_pyrosetta:
+            backend_map.update({'1': 'pyrosetta', 'pyrosetta': 'pyrosetta'})
         selected_backend = backend_map.get(backend_choice, backend_map[backend_default])
         run_with_pyrosetta = (selected_backend == 'pyrosetta')
 
@@ -494,8 +545,18 @@ def _resolve_input_paths(cli_args):
     if not cli_args.settings:
         print("Error: --settings is required.")
         sys.exit(1)
+    default_filters_rel = './settings_filters/default_filters.json'
+    default_advanced_rel = './settings_advanced/default_4stage_multimer.json'
     filters_p = cli_args.filters or os.path.join(_BINDCRAFT_ROOT, 'settings_filters', 'default_filters.json')
+    if filters_p == default_filters_rel and not os.path.isfile(filters_p):
+        repo_filters = os.path.join(_BINDCRAFT_ROOT, 'settings_filters', 'default_filters.json')
+        if os.path.isfile(repo_filters):
+            filters_p = repo_filters
     advanced_p = cli_args.advanced or os.path.join(_BINDCRAFT_ROOT, 'settings_advanced', 'default_4stage_multimer.json')
+    if advanced_p == default_advanced_rel and not os.path.isfile(advanced_p):
+        repo_advanced = os.path.join(_BINDCRAFT_ROOT, 'settings_advanced', 'default_4stage_multimer.json')
+        if os.path.isfile(repo_advanced):
+            advanced_p = repo_advanced
     return cli_args.settings, filters_p, advanced_p
 
 
@@ -505,12 +566,10 @@ with open(settings_path, 'r') as _f:
     target_settings = json.load(_f)
 with open(advanced_path, 'r') as _f:
     advanced_settings = json.load(_f)
-with open(filters_path, 'r') as _f:
-    filters = json.load(_f)
-
-if getattr(args, "backend", None) == "pyrosetta" and args.no_pyrosetta:
-    print("Error: --backend pyrosetta cannot be combined with --no-pyrosetta.")
-    sys.exit(1)
+filters = None
+if not args.finalize_only:
+    with open(filters_path, 'r') as _f:
+        filters = json.load(_f)
 
 cache_enabled = args.trajectory_cache
 if cache_enabled is None:
@@ -557,10 +616,10 @@ def _prepare_owner_outputs():
     paths = _campaign_state_mod.generate_directories(_out_root)
     _campaign_state_mod.locked_migrate_csv_columns(trajectory_csv, trajectory_labels)
     _campaign_state_mod.locked_migrate_csv_columns(mpnn_csv, design_labels)
-    _campaign_state_mod.locked_migrate_csv_columns(final_csv, final_labels)
     _campaign_state_mod.locked_ensure_csv(trajectory_csv, trajectory_labels)
     _campaign_state_mod.locked_ensure_csv(mpnn_csv, design_labels)
-    _campaign_state_mod.locked_ensure_csv(final_csv, final_labels)
+    if not os.path.lexists(final_csv):
+        _campaign_state_mod.locked_ensure_csv(final_csv, final_labels)
     fcols = _campaign_state_mod.locked_init_failure_csv(failure_csv, filters_path)
     _campaign_state_mod.locked_ensure_csv(rejected_mpnn_full_stats_csv, ['Design', 'Sequence'] + fcols)
     return paths
@@ -579,7 +638,6 @@ if args.finalize_only:
             design_paths = _campaign_state_mod.generate_directories(_out_root)
             _campaign_state_mod.locked_migrate_csv_columns(trajectory_csv, trajectory_labels)
             _campaign_state_mod.locked_migrate_csv_columns(mpnn_csv, design_labels)
-            _campaign_state_mod.locked_migrate_csv_columns(final_csv, final_labels)
             _fin_ledger = _campaign_state_mod.CampaignState(_out_root)
             _rc, _ = _fin_ledger.finalize_campaign(
                 design_paths=design_paths,
@@ -633,6 +691,8 @@ def _build_worker_command(cli_args, s_path, f_path, a_path):
         cmd.append("--no-plots")
     if cli_args.no_animations:
         cmd.append("--no-animations")
+    if getattr(cli_args, "no_fast_kernels", False):
+        cmd.append("--no-fast-kernels")
     return cmd
 
 
@@ -644,6 +704,10 @@ invocation_id = None
 worker_id = None
 worker_count = 1
 is_coordinator_worker = False
+multi_gpu_config = None
+_single_worker_gpu = None
+_planned_single_worker = None
+_single_worker_mem_info = None
 
 if _design_workers_mod.running_as_design_worker():
     _campaign_ledger = _campaign_state_mod.CampaignState(_out_root, create_dir=False)
@@ -702,21 +766,63 @@ else:
         )
         sys.exit(_rc)
 
-    _backend_hint = args.backend or ("openmm" if args.no_pyrosetta else "pyrosetta")
+    # Reconcile provisional final_design_stats.csv from Accepted/ + mpnn_design_stats.csv
+    # before launching workers so live monitors see all previously accepted designs cleanly
+    # (blank Rank until finalization) without stale/mixed ranks or torn preview rows.
+    try:
+        _campaign_state_mod.locked_reconcile_provisional_final_csv(
+            design_paths=design_paths,
+            mpnn_csv=mpnn_csv,
+            final_labels=final_labels,
+            final_csv=final_csv,
+            design_labels=design_labels,
+            rank_by=rank_by_column,
+        )
+    except (_campaign_state_mod.InventoryValidationError, OSError) as _final_csv_err:
+        _campaign_ledger.mark_failed(
+            stop_reason="inventory_invalid", workers_failed=0,
+            design_paths=design_paths, expected_invocation_id=invocation_id,
+        )
+        print(f"Error: {_final_csv_err}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.backend in ("tmol", "openmm"):
+        _backend_hint = args.backend
+    else:
+        _pyro_avail_hint = False if args.no_pyrosetta else _probe_pyrosetta_available()
+        _tmol_avail_hint = False if _pyro_avail_hint else _probe_tmol_available()
+        _backend_hint = _resolve_cli_backend(
+            args.backend, args.no_pyrosetta,
+            pyrosetta_avail=_pyro_avail_hint, tmol_avail=_tmol_avail_hint,
+        )
     _target_res = _design_workers_mod.estimate_target_residue_count(
         target_settings.get("starting_pdb"), target_settings.get("chains")
     )
-    _max_binder_len = int(max(target_settings.get("lengths") or [0]))
+    _lengths_cfg = target_settings.get("lengths") or [0]
+    _min_binder_len = int(min(_lengths_cfg))
+    _max_binder_len = int(max(_lengths_cfg))
     _total_res = (_target_res + _max_binder_len) if _target_res else None
+    _min_total_res = (_target_res + _min_binder_len) if _target_res else None
+    _cache_slots_raw = (os.environ.get("FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS") or "1").strip()
+    _cache_slots = int(_cache_slots_raw) if (_cache_slots_raw.isdigit() and int(_cache_slots_raw) >= 1) else 1
     _trajectory_budget = _campaign_ledger.remaining_trajectory_budget()
+    _single_worker_gpu = None
+    _planned_single_worker = None
 
     if multi_gpu_config["auto_multi_gpu"]:
         try:
             _worker_plan, _unbounded_count = _design_workers_mod.plan_design_workers(
                 multi_gpu_config,
                 residue_count=_total_res,
+                min_residue_count=_min_total_res,
+                target_residue_count=_target_res or None,
+                binder_length_min=_min_binder_len or None,
+                binder_length_max=_max_binder_len or None,
                 trajectory_budget=_trajectory_budget,
                 backend=_backend_hint,
+                fast_kernels_enabled=not getattr(args, "no_fast_kernels", False),
+                trajectory_cache=bool(cache_enabled),
+                cache_slots=_cache_slots,
                 return_unbounded_count=True,
             )
         except ValueError as _gpu_err:
@@ -726,6 +832,9 @@ else:
             )
             print(f"Error: {_gpu_err}", file=sys.stderr)
             sys.exit(2)
+
+        for _plan_line in _design_workers_mod.format_plan_summary(_worker_plan):
+            print(_plan_line, flush=True)
 
         if len(_worker_plan) >= 2:
             _campaign_ledger.set_workers_planned(len(_worker_plan), expected_invocation_id=invocation_id)
@@ -741,11 +850,14 @@ else:
                 flush=True,
             )
             _worker_cmd = _build_worker_command(args, settings_path, filters_path, advanced_path)
+            _launch_stagger = _design_workers_mod.effective_launch_stagger_seconds(
+                args, advanced_settings, multi_gpu_config, _worker_plan
+            )
             _exit_code = _design_workers_mod.launch_design_workers(
                 _worker_plan,
                 worker_command=_worker_cmd,
                 log_directory=os.path.join(_out_root, "workers"),
-                launch_stagger_seconds=multi_gpu_config["worker_launch_stagger"],
+                launch_stagger_seconds=_launch_stagger,
                 campaign_state=_campaign_ledger,
                 design_paths=design_paths,
                 finalize_campaign_fn=lambda check_cancelled=None: _campaign_ledger.finalize_campaign(
@@ -767,8 +879,11 @@ else:
             )
             sys.exit(_exit_code)
         elif len(_worker_plan) == 1:
-            # Pin exact planned card before JAX import (parent never called cuInit).
-            os.environ["CUDA_VISIBLE_DEVICES"] = str(_worker_plan[0]["gpu"])
+            _planned_single_worker = _worker_plan[0]
+            _single_worker_gpu = str(_planned_single_worker["gpu"])
+            # Pin exact planned CUDA card before JAX import (parent never called cuInit).
+            if not _design_workers_mod._is_metal_gpu_id(_single_worker_gpu):
+                os.environ["CUDA_VISIBLE_DEVICES"] = _single_worker_gpu
     elif multi_gpu_config.get("gpu_ids") is not None:
         try:
             _selected = _design_workers_mod.selected_design_gpus(multi_gpu_config["gpu_ids"])
@@ -780,7 +895,13 @@ else:
             print(f"Error: {_gpu_err}", file=sys.stderr)
             sys.exit(2)
         if _selected:
-            os.environ["CUDA_VISIBLE_DEVICES"] = str(_selected[0])
+            _single_worker_gpu = str(_selected[0])
+            if not _design_workers_mod._is_metal_gpu_id(_single_worker_gpu):
+                os.environ["CUDA_VISIBLE_DEVICES"] = _single_worker_gpu
+    if _single_worker_gpu is None:
+        _vis_gpus = _design_workers_mod.visible_design_gpus()
+        if _vis_gpus:
+            _single_worker_gpu = str(_vis_gpus[0])
 
 # Configure standard logging based on --verbose
 logging.basicConfig(
@@ -798,13 +919,26 @@ if args.verbose:
     logging.getLogger("functions").setLevel(logging.DEBUG)
     logging.getLogger("bindcraft").setLevel(logging.DEBUG)
 
-# Leave CUDA VRAM headroom for the persistent tmol worker (~0.9 GiB) alongside JAX.
-if (
-    getattr(args, "backend", None) == "tmol"
-    and os.environ.get("JAX_PLATFORMS", "").strip().lower() != "metal"
-    and not _design_workers_mod.has_explicit_xla_memory_env()
-):
-    os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.70"
+# Apply unified --gpu-memory-cap (default 0.85 CUDA, 0.75 Apple Silicon) before importing JAX.
+if not is_coordinator_worker:
+    _explicit_cap_req = _design_workers_mod._has_explicit_setting(
+        args, advanced_settings, "gpu_memory_cap", "BINDCRAFT_GPU_MEMORY_CAP"
+    )
+    try:
+        _single_worker_mem_info = _design_workers_mod.apply_single_worker_memory_env(
+            multi_gpu_config,
+            backend=_backend_hint,
+            gpu_id=_single_worker_gpu,
+            planned_worker=_planned_single_worker,
+            explicit_cap_requested=_explicit_cap_req,
+        )
+    except ValueError as _mem_err:
+        _campaign_ledger.mark_failed(
+            stop_reason="error", workers_failed=0,
+            design_paths=design_paths, expected_invocation_id=invocation_id,
+        )
+        print(f"Error: {_mem_err}", file=sys.stderr)
+        sys.exit(2)
 
 # Now import GPU/scientific runtime dependencies (only in worker or single-process mode)
 from functions import *
@@ -818,7 +952,8 @@ if _requested_seed is not None:
         np.random.seed(_requested_seed)
 
 # Check if JAX-capable GPU is available, otherwise exit (after interactive/container handling)
-check_jax_gpu()
+_active_fast_kernels = check_jax_gpu()
+_AFTER_JAX_INIT_MONO_NS = time.monotonic_ns()
 
 settings_file = os.path.basename(settings_path).split('.')[0]
 filters_file = os.path.basename(filters_path).split('.')[0]
@@ -847,56 +982,173 @@ rejected_stats_columns = ['Design', 'Sequence'] + filter_column_names_for_reject
 ####################################
 ### initialise scoring and relaxation backend
 use_pyrosetta = False
-scoring_backend = "openmm"
 requested_backend = getattr(args, "backend", None)
 
+def _runtime_tmol_available():
+    return 'is_tmol_available' in globals() and callable(is_tmol_available) and bool(is_tmol_available())
+
+
+_tmol_avail = False
 if requested_backend == "tmol":
-    if not is_tmol_available():
+    _tmol_avail = _runtime_tmol_available()
+    if not _tmol_avail:
+        _tmol_py = resolve_tmol_python() if callable(globals().get("resolve_tmol_python")) else None
+        _where = f" in {_tmol_py}" if _tmol_py else ""
         print(
-            "Error: --backend tmol requested, but tmol/PyTorch are not available in "
-            f"{resolve_tmol_python()}. Re-run install_apple_silicon.sh or install_linux.sh "
-            "without --no-tmol (or set TMOL_PYTHON)."
+            f"Error: --backend tmol requested, but tmol/PyTorch are not available{_where}. "
+            "Re-run install_apple_silicon.sh or install_linux.sh without --no-tmol "
+            "(or set TMOL_PYTHON)."
         )
         sys.exit(1)
-    scoring_backend = "tmol"
-    print(
-        "Running with tmol relaxation/scoring backend "
-        "(PyRosetta-free; falling back to OpenMM/Biopython/FreeSASA/sc-rs where needed)."
-    )
-elif requested_backend == "openmm":
-    scoring_backend = "openmm"
-    print("Running in PyRosetta-free mode (OpenMM/Biopython backend).")
-elif args.no_pyrosetta:
-    # Quiet when user explicitly disables PyRosetta
-    scoring_backend = "openmm"
-    print("Running in PyRosetta-free mode as requested by --no-pyrosetta flag.")
-else:
-    _strict_backend = os.environ.get("BINDCRAFT_STRICT_BACKEND", "").strip().lower() in ("1", "true", "yes", "on")
-    _pr_mod = load_pyrosetta() if ('load_pyrosetta' in globals() and callable(load_pyrosetta)) else globals().get('pr')
-    if _pr_mod is not None:
-        pr = _pr_mod
+elif requested_backend != "openmm":
+    if requested_backend in (None, "pyrosetta") and not args.no_pyrosetta:
+        _strict_backend = os.environ.get("BINDCRAFT_STRICT_BACKEND", "").strip().lower() in ("1", "true", "yes", "on")
         try:
-            pr.init(f'-ignore_unrecognized_res -ignore_zero_occupancy -mute all -holes:dalphaball {advanced_settings["dalphaball_path"]} -corrections::beta_nov16 true -relax:default_repeats 1')
-            print("PyRosetta initialized successfully.")
-            use_pyrosetta = True
-            scoring_backend = "pyrosetta"
+            pr = load_pyrosetta() if callable(globals().get("load_pyrosetta")) else globals().get("pr")
+            if pr is None:
+                if _strict_backend:
+                    print("Error: PyRosetta backend requested but not installed (BINDCRAFT_STRICT_BACKEND=1).", file=sys.stderr)
+                    sys.exit(1)
+                print("PyRosetta unavailable.")
+            else:
+                pr.init(f'-ignore_unrecognized_res -ignore_zero_occupancy -mute all -holes:dalphaball {advanced_settings["dalphaball_path"]} -corrections::beta_nov16 true -relax:default_repeats 1')
+                use_pyrosetta = True
         except Exception as e:
             if _strict_backend:
                 print(f"Error: PyRosetta failed to initialize under BINDCRAFT_STRICT_BACKEND=1: {e}", file=sys.stderr)
                 sys.exit(1)
-            print(f"PyRosetta detected but failed to initialize: {e}")
-            print("Falling back to OpenMM and Biopython routines.")
-    else:
-        if _strict_backend:
-            print("Error: PyRosetta backend requested but not installed (BINDCRAFT_STRICT_BACKEND=1).", file=sys.stderr)
-            sys.exit(1)
-        if requested_backend == "pyrosetta":
-            print("PyRosetta requested but not installed. Falling back to OpenMM and Biopython routines.")
-        else:
-            print("PyRosetta not found. Using OpenMM and Biopython routines.")
+            print(f"PyRosetta failed to initialize: {e}")
+    if not use_pyrosetta:
+        _tmol_avail = _runtime_tmol_available()
+
+scoring_backend = _resolve_cli_backend(
+    requested_backend, args.no_pyrosetta, pyrosetta_avail=use_pyrosetta, tmol_avail=_tmol_avail,
+)
+print(f"Running with {scoring_backend} relaxation/scoring backend.")
 
 # Ensure binaries are executable with correct PyRosetta mode
 ensure_binaries_executable(use_pyrosetta=use_pyrosetta)
+_AFTER_BACKEND_INIT_MONO_NS = time.monotonic_ns()
+
+_telemetry = None
+_device_sampler = None
+if _telemetry_mod is not None and _telemetry_mod.telemetry_enabled():
+    try:
+        _cvd_first = ((os.environ.get("CUDA_VISIBLE_DEVICES") or "").split(",")[0].strip() or None)
+        _tel_device_id = (
+            os.environ.get("BINDCRAFT_WORKER_GPU_UUID")
+            or os.environ.get("BINDCRAFT_WORKER_GPU")
+            or _single_worker_gpu
+            or _cvd_first
+            or ("metal:0" if sys.platform == "darwin" else "0")
+        )
+        _is_metal_dev = bool(_design_workers_mod._is_metal_gpu_id(str(_tel_device_id)) or sys.platform == "darwin")
+        _tel_platform = "metal" if _is_metal_dev else "cuda"
+        _tel_memory_cap = None
+        _env_worker_cap = os.environ.get("BINDCRAFT_WORKER_MEMORY_CAP")
+        if _env_worker_cap:
+            try:
+                _tel_memory_cap = float(_env_worker_cap)
+            except ValueError:
+                _tel_memory_cap = None
+        if _tel_memory_cap is None and isinstance(_single_worker_mem_info, dict) and _single_worker_mem_info.get("cap") is not None:
+            _tel_memory_cap = float(_single_worker_mem_info["cap"])
+        if _tel_memory_cap is None:
+            _raw_cap_cfg = (multi_gpu_config or {}).get("gpu_memory_cap", "auto")
+            _tel_memory_cap = _design_workers_mod.resolve_effective_gpu_memory_cap(
+                _raw_cap_cfg, platform_name=_tel_platform
+            )
+        if isinstance(_active_fast_kernels, dict):
+            _activated_kernels = {
+                k: v for k, v in _active_fast_kernels.items() if k != "xla_cache" and v
+            }
+            _fast_kernels_active = bool(_activated_kernels)
+        else:
+            _activated_kernels = None
+            _fk_env = "FREEBINDCRAFT_METAL_FAST_KERNELS" if _is_metal_dev else "FREEBINDCRAFT_CUDA_FAST_KERNELS"
+            _fk_env_disabled = os.environ.get(_fk_env, "1").strip().lower() in ("0", "false", "f", "no", "n", "off")
+            _fast_kernels_active = (not getattr(args, "no_fast_kernels", False)) and (not _fk_env_disabled)
+
+        _telemetry = _telemetry_mod.TelemetryRecorder(
+            target_settings["design_path"],
+            invocation_id=invocation_id,
+            role="worker",
+            worker_id=0 if worker_id is None else int(worker_id),
+            device_id=str(_tel_device_id),
+        )
+        _telemetry.emit(
+            "manifest",
+            **_telemetry_mod.collect_host_manifest(
+                design_path=target_settings["design_path"],
+                worker_count=int(worker_count or 1),
+                scoring_backend=scoring_backend,
+                cache_enabled=bool(cache_enabled),
+                memory_cap=_tel_memory_cap,
+                fast_kernels_enabled=_fast_kernels_active,
+                extra={
+                    "settings_file": settings_file,
+                    "filters_file": filters_file,
+                    "advanced_file": advanced_file,
+                    "target_lengths": list(target_settings.get("lengths") or []),
+                    "number_of_final_designs": int(target_settings.get("number_of_final_designs", 0)),
+                    "co_tenants": int(os.environ.get("BINDCRAFT_GPU_CO_TENANTS") or 1),
+                    "is_coordinator_worker": bool(is_coordinator_worker),
+                    "worker_gpu_card": os.environ.get("BINDCRAFT_WORKER_GPU"),
+                    "active_fast_kernels": _activated_kernels,
+                },
+            ),
+        )
+        _telemetry.emit(
+            "worker_init",
+            flush=True,
+            t_import_jax_s=round((_AFTER_JAX_INIT_MONO_NS - _PROCESS_START_MONO_NS) / 1e9, 6),
+            t_backend_init_s=round((_AFTER_BACKEND_INIT_MONO_NS - _AFTER_JAX_INIT_MONO_NS) / 1e9, 6),
+            mem_init=_telemetry_mod.sample_worker_memory(),
+        )
+        if not is_coordinator_worker:
+            _single_uuids = None if _is_metal_dev else ([str(_tel_device_id)] if _tel_device_id else None)
+            _device_sampler = _telemetry_mod.DeviceTelemetrySampler(
+                target_settings["design_path"],
+                invocation_id=invocation_id,
+                platform_mode=_tel_platform,
+                gpu_uuids=_single_uuids,
+                interval_seconds=2.0 if _is_metal_dev else 1.0,
+            )
+            _device_sampler.start()
+
+        _tel_cleaned = {"done": False}
+
+        def _cleanup_telemetry():
+            if _tel_cleaned["done"]:
+                return
+            _tel_cleaned["done"] = True
+            if _device_sampler is not None:
+                try:
+                    _device_sampler.stop()
+                except Exception:
+                    pass
+            if _telemetry is not None:
+                try:
+                    _telemetry.close()
+                except Exception:
+                    pass
+
+        atexit.register(_cleanup_telemetry)
+        if (
+            not is_coordinator_worker
+            and threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        ):
+            def _handle_standalone_sigterm(signum, _frame):
+                # Do NOT acquire recorder locks or close telemetry inside the signal
+                # handler: raising SystemExit unwinds active locks and driver finally:
+                # blocks so the terminal trajectory event emits before atexit cleanup.
+                raise SystemExit(128 + int(signum))
+            signal.signal(signal.SIGTERM, _handle_standalone_sigterm)
+    except Exception as _tel_err:
+        warnings.warn(f"Telemetry initialization failed ({_tel_err}); disabling telemetry.", RuntimeWarning)
+        _telemetry = None
+        _device_sampler = None
 
 print(f"Running binder design for target {settings_file}")
 print(f"Design settings used: {advanced_file}")
@@ -909,6 +1161,8 @@ scoring_backend = globals().get("scoring_backend")
 _ledger = globals().get("_campaign_ledger")
 _cs_mod = globals().get("_campaign_state_mod")
 _dw_mod = globals().get("_design_workers_mod")
+_tel = globals().get("_telemetry")
+_tel_mod = globals().get("_telemetry_mod")
 _worker_id = globals().get("worker_id")
 _worker_count = int(globals().get("worker_count", 1) or 1)
 _state_worker_id = 0 if _worker_id is None else int(_worker_id)
@@ -965,6 +1219,62 @@ def _matched_accepted_count():
 def _copy_output_file(src, dst):
     return _cs_mod.atomic_copy_file(src, dst) if _cs_mod is not None else shutil.copy(src, dst)
 
+
+def _record_accepted_final_row(row_values, accepted_pdb_path=None):
+    if _cs_mod is not None:
+        if accepted_pdb_path is not None and not _cs_mod.is_valid_accepted_pdb_path(accepted_pdb_path):
+            print(
+                f"Warning: skipping provisional final_design_stats.csv update because accepted PDB is invalid or empty: {accepted_pdb_path}",
+                flush=True,
+            )
+            return
+        _design_id = row_values[1] if len(row_values) > 1 else "design"
+        _dp = globals().get("design_paths")
+        _expected_min = len(_cs_mod.valid_accepted_pdb_map(_dp)) if _dp else None
+        try:
+            _cs_mod.locked_append_provisional_final_row(
+                final_csv,
+                row_values,
+                final_labels or None,
+                expected_min_rows=_expected_min,
+            )
+        except _cs_mod.InventoryValidationError as _corrupt_err:
+            # Never overwrite a symlink; if provisional final_design_stats.csv is corrupted,
+            # truncated, or missing prior accepted rows, reconstitute it live from authoritative
+            # Accepted/ + mpnn_design_stats.csv.
+            _mcsv = globals().get("mpnn_csv")
+            _dlabels = globals().get("design_labels")
+            if (not os.path.islink(final_csv) and _dp and _mcsv and _dlabels and final_labels):
+                try:
+                    _rebuilt = _cs_mod.locked_reconcile_provisional_final_csv(
+                        design_paths=_dp,
+                        mpnn_csv=_mcsv,
+                        final_labels=final_labels,
+                        final_csv=final_csv,
+                        design_labels=_dlabels,
+                        rank_by=globals().get("rank_by_column"),
+                        preserve_existing_valid=True,
+                    )
+                    print(
+                        f"Warning: rebuilt corrupted provisional final_design_stats.csv ({_rebuilt} design(s)) "
+                        f"from Accepted/ and mpnn_design_stats.csv after: {_corrupt_err}",
+                        flush=True,
+                    )
+                    return
+                except (OSError, _cs_mod.InventoryValidationError) as _rebuild_err:
+                    _corrupt_err = _rebuild_err
+            print(
+                f"Warning: failed to update provisional final_design_stats.csv for {_design_id}: {_corrupt_err}",
+                flush=True,
+            )
+        except (OSError, ValueError) as _final_err:
+            print(
+                f"Warning: failed to update provisional final_design_stats.csv for {_design_id}: {_final_err}",
+                flush=True,
+            )
+    else:
+        insert_data(final_csv, row_values, final_labels or None)
+
 def _log_rejected_mpnn(mpnn_name, sequence, failed_cols):
     if _cs_mod is not None:
         row = {'Design': mpnn_name, 'Sequence': sequence, **{col: 1 for col in failed_cols}}
@@ -983,6 +1293,8 @@ def _log_rejected_mpnn(mpnn_name, sequence, failed_cols):
 ### start design loop
 try:
     while True:
+        _attempt_start_mono_ns = time.monotonic_ns()
+        _attempt_start_utc_ns = time.time_ns()
         if schedule_checkpoint is not None and schedule_checkpoint.inflight is not None:
             if not schedule_checkpoint.finish_attempt(accepted_output_names()):
                 schedule_checkpoint = length_scheduler = None
@@ -1041,6 +1353,18 @@ try:
                 break
 
         attempt_completed = False
+        _traj_tel = (
+            _tel_mod.TrajectoryTelemetry(
+                attempt_index=attempted_trajectories + 1,
+                claim_id=active_claim_id,
+                start_mono_ns=_attempt_start_mono_ns,
+                start_utc_ns=_attempt_start_utc_ns,
+            )
+            if (_tel is not None and _tel.enabled and _tel_mod is not None)
+            else None
+        )
+        _traj_tel_started = False
+        _traj_skip_reason = None
         try:
             trajectory_start_time = time.time()
             seed = int(np.random.randint(0, high=999999, size=1, dtype=int)[0])
@@ -1049,6 +1373,7 @@ try:
                 accepted_names = accepted_output_names()
                 remaining_designs = int(target_settings["number_of_final_designs"]) - _matched_accepted_count()
                 if remaining_designs <= 0:
+                    _traj_skip_reason = "goal_already_reached"
                     continue
                 if _ledger is not None:
                     remaining_attempts = None if args.max_attempts is None else max(1, _remaining_inv + 1)
@@ -1115,16 +1440,28 @@ try:
                     if not schedule_checkpoint.begin_attempt(design_name, accepted_output_names()):
                         warnings.warn('Accepted files changed before the attempt; starting fresh trajectory scheduling history.', RuntimeWarning)
                         schedule_checkpoint = length_scheduler = None
+                        _traj_skip_reason = "checkpoint_conflict"
                         continue
                 attempted_trajectories += 1
                 print("Starting trajectory: "+design_name)
                 if validation_runtime is not None and validation_runtime.length not in (None, length):
                     validation_runtime.invalidate()
 
+                if _traj_tel is not None:
+                    _traj_tel_started = True
+                    _traj_tel.design_name = design_name
+                    _traj_tel.L_binder = int(length)
+                    _traj_tel.seed = int(seed)
+                    _traj_tel.design_algorithm = str(advanced_settings.get("design_algorithm", ""))
+                    _traj_tel.mark_stage("claim_sched_s", next_stage="af2_design_total_s")
+
                 ### Begin binder hallucination
+                _bh_kwargs = {"runtime": trajectory_runtime}
+                if _traj_tel is not None:
+                    _bh_kwargs["telemetry"] = _traj_tel
                 trajectory = binder_hallucination(design_name, target_settings["starting_pdb"], target_settings["chains"],
                                                     target_settings["target_hotspot_residues"], length, seed, helicity_value,
-                                                    design_models, advanced_settings, design_paths, failure_csv, runtime=trajectory_runtime)
+                                                    design_models, advanced_settings, design_paths, failure_csv, **_bh_kwargs)
                 trajectory_metrics = copy_dict(trajectory._tmp["best"]["aux"]["log"]) # contains plddt, ptm, i_ptm, pae, i_pae, ipSAE
                 if trajectory_metrics.get("ipSAE") is None and trajectory.aux.get("log", {}).get("ipSAE") is not None:
                     trajectory_metrics["ipSAE"] = trajectory.aux["log"]["ipSAE"]
@@ -1146,11 +1483,19 @@ try:
                 if trajectory_runtime is not None:
                     trajectory_runtime.release_outputs()
                 del trajectory
+                if _traj_tel is not None:
+                    _traj_tel.mark_stage(
+                        "af2_design_total_s",
+                        next_stage=("traj_relax_s" if not terminated else "traj_cleanup_s"),
+                    )
+                    _traj_tel.memory["after_design"] = _tel_mod.sample_worker_memory()
 
                 if not terminated:
                     # Relax binder to calculate statistics
                     trajectory_relaxed = os.path.join(design_paths["Trajectory/Relaxed"], design_name + ".pdb")
                     pr_relax(trajectory_pdb, trajectory_relaxed, use_pyrosetta=use_pyrosetta, backend=scoring_backend)
+                    if _traj_tel is not None:
+                        _traj_tel.mark_stage("traj_relax_s", next_stage="traj_score_s")
 
                     # define binder chain, placeholder in case multi-chain parsing in ColabDesign gets changed
                     binder_chain = "B"
@@ -1183,10 +1528,21 @@ try:
                                         trajectory_alpha_interface, trajectory_beta_interface, trajectory_loops_interface, trajectory_alpha, trajectory_beta, trajectory_loops, trajectory_interface_AA, trajectory_target_rmsd, 
                                         trajectory_time_text, traj_seq_notes, settings_file, filters_file, advanced_file]
                     insert_data(trajectory_csv, trajectory_data, globals().get("trajectory_labels"))
+                    if _traj_tel is not None:
+                        _traj_tel.mark_stage(
+                            "traj_score_s",
+                            next_stage=(
+                                "mpnn_gen_s"
+                                if (trajectory_interface_residues and advanced_settings["enable_mpnn"])
+                                else "traj_cleanup_s"
+                            ),
+                        )
 
                     # Skip MPNN optimization if no interface residues (no hotspot contact)
                     if not trajectory_interface_residues:
                         print(f"No interface residues found for {design_name}, skipping MPNN optimization")
+                        if _traj_tel is not None:
+                            _traj_tel.exit_gate = "NO_INTERFACE"
                         attempt_completed = True
                         continue
                     
@@ -1230,6 +1586,15 @@ try:
                                     pass
                             mpnn_sequences = [item for item in candidate_mpnn if item['seq'] not in existing_mpnn_sequences]
           
+                        if _traj_tel is not None:
+                            _traj_tel.counts["n_mpnn_raw"] = len(mpnn_trajectories.get("seq", []))
+                            _traj_tel.counts["n_mpnn_eligible"] = len(candidate_mpnn)
+                            _traj_tel.counts["n_mpnn_unseen"] = len(mpnn_sequences)
+                            _traj_tel.mark_stage(
+                                "mpnn_gen_s",
+                                next_stage=("val_prep_complex_s" if mpnn_sequences else "traj_cleanup_s"),
+                            )
+
                         # check whether any sequences are left after amino acid rejection and duplication check, and if yes proceed with prediction
                         if mpnn_sequences:
                             # add optimisation for increasing recycles if trajectory is beta sheeted
@@ -1238,6 +1603,7 @@ try:
                                 prediction_settings = dict(advanced_settings, num_recycles_validation=advanced_settings["optimise_beta_recycles_valid"])
 
                             ### Compile prediction models once per length for faster prediction of MPNN sequences
+                            _prev_val_complex_sig = getattr(validation_runtime, "complex_signature", None) if validation_runtime is not None else None
                             if validation_runtime is not None:
                                 gc.collect()
                                 complex_prediction_model = validation_runtime.get_complex_model(
@@ -1263,6 +1629,13 @@ try:
                                 else:
                                     complex_prediction_model.prep_inputs(pdb_filename=target_settings["starting_pdb"], chain=target_settings["chains"], binder_len=length, rm_target_seq=advanced_settings["rm_template_seq_predict"],
                                                                         rm_target_sc=advanced_settings["rm_template_sc_predict"])
+
+                            if _traj_tel is not None:
+                                _traj_tel.val_complex_cache_hit = bool(
+                                    validation_runtime is not None
+                                    and not getattr(validation_runtime, "last_complex_fresh", True)
+                                )
+                                _traj_tel.mark_stage("val_prep_complex_s", next_stage="mpnn_loop_total_s")
 
                             # Instantiate binder monomer prediction model lazily only when an MPNN sequence passes complex AF2 filters
                             binder_prediction_model = None
@@ -1306,12 +1679,16 @@ try:
                                                     pass
                                     
                                     ### Predict mpnn redesigned binder complex using masked templates
+                                    if _traj_tel is not None:
+                                        _traj_tel.counts["n_mpnn_attempted"] += 1
+                                    _pbc_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
+                                    if _traj_tel is not None:
+                                        _pbc_kwargs["telemetry"] = _traj_tel
                                     mpnn_complex_statistics, pass_af2_filters, early_filter_details = predict_binder_complex(complex_prediction_model,
                                                                                                     mpnn_sequence['seq'], mpnn_design_name,
                                                                                                     target_settings["starting_pdb"], target_settings["chains"],
                                                                                                     length, trajectory_pdb, prediction_models, prediction_settings,
-                                                                                                    filters, design_paths, failure_csv, use_pyrosetta=use_pyrosetta,
-                                                                                                    backend=scoring_backend)
+                                                                                                    filters, design_paths, failure_csv, **_pbc_kwargs)
 
                                     if not pass_af2_filters:
                                         print(f"Base AF2 filters not passed for {mpnn_design_name}, skipping full interface scoring.")
@@ -1320,10 +1697,13 @@ try:
                                             parts = key.split('_')
                                             failed_base.add('_'.join(parts[1:]) if (len(parts) > 1 and parts[0].isdigit()) else key)
                                         _log_rejected_mpnn(mpnn_design_name, mpnn_sequence['seq'], failed_base)
+                                        if _traj_tel is not None:
+                                            _traj_tel.counts["n_mpnn_rejected"] += 1
                                         mpnn_n += 1
                                         continue
 
                                     # calculate statistics for each model individually
+                                    _t_score_mono = time.monotonic() if _traj_tel is not None else 0.0
                                     mpnn_interface_residues_by_model = {}
                                     for model_num in prediction_models:
                                         mpnn_design_pdb = os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb")
@@ -1384,9 +1764,13 @@ try:
 
                                     # calculate complex averages
                                     mpnn_complex_averages = calculate_averages(mpnn_complex_statistics, handle_aa=True)
+                                    if _traj_tel is not None:
+                                        _traj_tel.add_sub("mpnn_score_s", time.monotonic() - _t_score_mono)
                                     
                                     ### Predict binder alone in single sequence mode (lazy model instantiation)
                                     if binder_prediction_model is None:
+                                        _t_mono_prep = time.monotonic() if _traj_tel is not None else 0.0
+                                        _prev_val_mono_sig = getattr(validation_runtime, "binder_signature", None) if validation_runtime is not None else None
                                         if validation_runtime is not None:
                                             binder_prediction_model = validation_runtime.get_binder_model(
                                                 length,
@@ -1398,11 +1782,21 @@ try:
                                                                                         use_initial_atom_pos=False, num_recycles=prediction_settings["num_recycles_validation"],
                                                                                         data_dir=advanced_settings["af_params_dir"], use_multimer=multimer_validation)
                                             binder_prediction_model.prep_inputs(length=length)
+                                        if _traj_tel is not None:
+                                            _traj_tel.add_sub("val_prep_monomer_s", time.monotonic() - _t_mono_prep)
+                                            _traj_tel.val_monomer_cache_hit = bool(
+                                                validation_runtime is not None
+                                                and not getattr(validation_runtime, "last_binder_fresh", True)
+                                            )
+                                    _pba_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
+                                    if _traj_tel is not None:
+                                        _pba_kwargs["telemetry"] = _traj_tel
                                     binder_statistics = predict_binder_alone(binder_prediction_model, mpnn_sequence['seq'], mpnn_design_name, length,
                                                                             trajectory_pdb, binder_chain, prediction_models, prediction_settings, design_paths,
-                                                                            use_pyrosetta=use_pyrosetta, backend=scoring_backend)
+                                                                            **_pba_kwargs)
 
                                     # extract RMSDs of binder to the original trajectory
+                                    _t_mono_rmsd = time.monotonic() if _traj_tel is not None else 0.0
                                     for model_num in prediction_models:
                                         mpnn_binder_pdb = os.path.join(design_paths["MPNN/Binder"], f"{mpnn_design_name}_model{model_num+1}.pdb")
                                         rmsd_binder = None
@@ -1421,6 +1815,9 @@ try:
 
                                     # calculate binder averages
                                     binder_averages = calculate_averages(binder_statistics)
+                                    if _traj_tel is not None:
+                                        _traj_tel.add_sub("monomer_align_rmsd_s", time.monotonic() - _t_mono_rmsd)
+                                    _t_csv_io = time.monotonic() if _traj_tel is not None else 0.0
 
                                     # analyze sequence to make sure there are no cysteins and it contains residues that absorb UV for detection
                                     seq_notes = validate_design_sequence(mpnn_sequence['seq'], mpnn_complex_averages.get('Relaxed_Clashes', None), advanced_settings)
@@ -1457,6 +1854,8 @@ try:
                                             RuntimeWarning,
                                         )
                                         print(f"Warning: No model produced a finite pLDDT for {mpnn_design_name}; skipping candidate.")
+                                        if _traj_tel is not None:
+                                            _traj_tel.counts["n_mpnn_nonfinite_skipped"] += 1
                                         mpnn_n += 1
                                         continue
                                     best_model_number = max(plddt_by_model, key=plddt_by_model.get)
@@ -1490,9 +1889,19 @@ try:
                                         print(mpnn_design_name+" passed all filters")
                                         accepted_mpnn += 1
                                         accepted_designs += 1
+                                        if _traj_tel is not None:
+                                            _traj_tel.counts["n_mpnn_accepted"] += 1
                                         
-                                        # Copy accepted PDB atomically; single-owner finalizer builds final_design_stats.csv.
-                                        _copy_output_file(best_model_pdb, design_paths["Accepted"])
+                                        # Copy accepted PDB atomically, then record provisional row in
+                                        # final_design_stats.csv (blank Rank) so live job monitors see
+                                        # accepted designs immediately; single-owner finalizer ranks 1..N.
+                                        _accepted_pdb_path = _copy_output_file(best_model_pdb, design_paths["Accepted"])
+                                        final_data = [''] + mpnn_data
+                                        _final_rec_fn = globals().get("_record_accepted_final_row")
+                                        if _final_rec_fn is not None:
+                                            _final_rec_fn(final_data, accepted_pdb_path=_accepted_pdb_path)
+                                        else:
+                                            insert_data(final_csv, final_data, final_labels or None)
 
                                         # copy animation from accepted trajectory
                                         if advanced_settings["save_design_animations"]:
@@ -1534,7 +1943,11 @@ try:
 
                                         _log_rejected_mpnn(mpnn_design_name, mpnn_sequence['seq'], incremented_columns)
                                         _copy_output_file(best_model_pdb, design_paths["Rejected"])
+                                        if _traj_tel is not None:
+                                            _traj_tel.counts["n_mpnn_rejected"] += 1
 
+                                    if _traj_tel is not None:
+                                        _traj_tel.add_sub("mpnn_csv_filter_io_s", time.monotonic() - _t_csv_io)
                                     mpnn_n += 1
                                     gc.collect()
 
@@ -1556,6 +1969,9 @@ try:
                                 del complex_prediction_model
                                 if binder_prediction_model is not None:
                                     del binder_prediction_model
+                            if _traj_tel is not None:
+                                _traj_tel.mark_stage("mpnn_loop_total_s", next_stage="traj_cleanup_s")
+                                _traj_tel.memory["after_validation"] = _tel_mod.sample_worker_memory()
                             if accepted_mpnn >= 1:
                                 print("Found "+str(accepted_mpnn)+" MPNN designs passing filters")
                                 print("")
@@ -1566,6 +1982,8 @@ try:
                         else:
                             print('Duplicate MPNN designs sampled with different trajectory, skipping current trajectory optimisation')
                             print("")
+                            if _traj_tel is not None:
+                                _traj_tel.exit_gate = "DUP_MPNN"
 
                         # save space by removing unrelaxed design trajectory PDB
                         if advanced_settings["remove_unrelaxed_trajectory"]:
@@ -1595,18 +2013,60 @@ try:
                     clear_dssp_cache()
                     print(f"Cleared DSSP cache after {trajectory_n} trajectories")
                 gc.collect()
+            else:
+                _traj_skip_reason = "trajectory_exists"
         finally:
-            if _ledger is not None and active_claim_id is not None:
-                _ledger.finish_trajectory(
-                    active_claim_id,
-                    _state_worker_id,
-                    completed=attempt_completed,
-                    design_paths=design_paths,
-                    expected_invocation_id=_invocation_id,
+            _cleanup_start_ns = time.monotonic_ns()
+            if _traj_tel is not None and _traj_tel_started and not attempt_completed:
+                _traj_tel.mark_stage(
+                    _traj_tel._active_stage or "traj_cleanup_s",
+                    end_mono_ns=_cleanup_start_ns,
+                    next_stage="traj_cleanup_s",
                 )
+            try:
+                if _ledger is not None and active_claim_id is not None:
+                    _ledger.finish_trajectory(
+                        active_claim_id,
+                        _state_worker_id,
+                        completed=attempt_completed,
+                        design_paths=design_paths,
+                        expected_invocation_id=_invocation_id,
+                    )
+            finally:
+                if _traj_tel is not None:
+                    try:
+                        if _traj_tel_started:
+                            _traj_tel.status = "completed" if attempt_completed else "error"
+                            if not attempt_completed:
+                                _traj_tel.exit_gate = "ERROR"
+                            _tel.emit(
+                                "trajectory",
+                                flush=True,
+                                **_traj_tel.to_record(trailing_stage="traj_cleanup_s"),
+                            )
+                        else:
+                            _end_ns = time.monotonic_ns()
+                            _tel.emit(
+                                "claim_skipped",
+                                flush=True,
+                                attempt_index=_traj_tel.attempt_index,
+                                claim_id=_traj_tel.claim_id,
+                                reason=_traj_skip_reason or ("error" if not attempt_completed else "skipped"),
+                                start_mono_ns=_traj_tel.start_mono_ns,
+                                end_mono_ns=_end_ns,
+                                start_utc_ns=_traj_tel.start_utc_ns,
+                                end_utc_ns=time.time_ns(),
+                                dur_total_s=round(max(0.0, (_end_ns - _traj_tel.start_mono_ns) / 1e9), 6),
+                            )
+                    except Exception:
+                        pass
 except BaseException as _loop_exc:
     if _ledger is not None and not _coordinator_worker:
-        _fail_reason = "interrupted" if isinstance(_loop_exc, KeyboardInterrupt) else "error"
+        _fail_reason = (
+            "interrupted"
+            if (isinstance(_loop_exc, KeyboardInterrupt) or (isinstance(_loop_exc, SystemExit) and _loop_exc.code == 143))
+            else "error"
+        )
         try:
             _ledger.mark_failed(
                 stop_reason=_fail_reason,
@@ -1649,4 +2109,27 @@ if _ledger is not None and not _coordinator_worker:
 ### Script finished
 elapsed_time = time.time() - script_start_time
 elapsed_text = f"{'%d hours, %d minutes, %d seconds' % (int(elapsed_time // 3600), int((elapsed_time % 3600) // 60), int(elapsed_time % 60))}"
+if _telemetry is not None:
+    try:
+        _telemetry.emit(
+            "worker_exit",
+            flush=True,
+            attempted_trajectories=int(attempted_trajectories),
+            accepted_designs=int(accepted_designs),
+            stop_reason=_driver_stop_reason,
+            elapsed_s=round(float(elapsed_time), 6),
+            mem_final=_telemetry_mod.sample_worker_memory() if _telemetry_mod is not None else None,
+        )
+    except Exception:
+        pass
+if _device_sampler is not None:
+    try:
+        _device_sampler.stop()
+    except Exception:
+        pass
+if _telemetry is not None:
+    try:
+        _telemetry.close()
+    except Exception:
+        pass
 print("Finished run. Script execution for "+str(attempted_trajectories)+" attempted trajectories took: "+elapsed_text)

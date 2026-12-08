@@ -22,7 +22,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from functions.pyrosetta_utils import score_interface, PYROSETTA_AVAILABLE, pr
+from functions.pyrosetta_utils import score_interface, PYROSETTA_AVAILABLE, load_pyrosetta
 from functions.biopython_utils import calculate_clash_score
 from functions import pr_alternative_utils as alt
 
@@ -45,7 +45,8 @@ def ensure_binaries_executable():
 
 
 def try_init_pyrosetta(dalphaball_path: str, verbose: bool = True) -> bool:
-    if not PYROSETTA_AVAILABLE or pr is None:
+    loaded_pr = load_pyrosetta() if PYROSETTA_AVAILABLE else None
+    if loaded_pr is None:
         if verbose:
             print("PyRosetta not available in this environment; skipping Rosetta metrics.", flush=True)
         return False
@@ -53,7 +54,7 @@ def try_init_pyrosetta(dalphaball_path: str, verbose: bool = True) -> bool:
     try:
         if verbose:
             print(f"Attempting to initialize PyRosetta with DAlphaBall at: {dalphaball_path}", flush=True)
-        pr.init(init_flags)
+        loaded_pr.init(init_flags)
         if verbose:
             print("PyRosetta initialized successfully.", flush=True)
         return True

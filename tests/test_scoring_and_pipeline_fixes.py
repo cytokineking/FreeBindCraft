@@ -724,7 +724,7 @@ class TestBindcraftDriverWinningModelAndResume(unittest.TestCase):
         if pre_seed is not None:
             pre_seed(paths)
         traj_labels, design_labels, final_labels = campaign_state.generate_dataframe_labels()
-        rec = {"traj": [], "mpnn": [], "accepted": [], "rejected": [], "calc_ss_args": []}
+        rec = {"traj": [], "mpnn": [], "final": [], "accepted": [], "rejected": [], "calc_ss_args": []}
 
         log_vals = dict(
             traj_log
@@ -765,6 +765,8 @@ class TestBindcraftDriverWinningModelAndResume(unittest.TestCase):
                 rec["traj"].append(dict(zip(traj_labels, data_row)))
             elif csv_path.endswith("mpnn.csv"):
                 rec["mpnn"].append(dict(zip(design_labels, data_row)))
+            elif csv_path.endswith("final.csv"):
+                rec["final"].append(dict(zip(final_labels, data_row)))
 
         advanced = dict(
             design_algorithm="4stage", enable_mpnn=True, num_seqs=1,
@@ -860,6 +862,10 @@ class TestBindcraftDriverWinningModelAndResume(unittest.TestCase):
         self.assertEqual(rec["accepted"], ["UBQ_l65_s1_mpnn1_model5.pdb"])
         self.assertEqual(len(rec["mpnn"]), 1)
         self.assertEqual(rec["mpnn"][0]["InterfaceResidues"], "B5,B15")
+        self.assertEqual(len(rec["final"]), 1)
+        self.assertEqual(rec["final"][0]["Rank"], "")
+        self.assertEqual(rec["final"][0]["Design"], "UBQ_l65_s1_mpnn1")
+        self.assertEqual(rec["final"][0]["InterfaceResidues"], "B5,B15")
         self.assertEqual(rec["calc_ss_args"][0], ("UBQ_l65_s1.pdb", "B1,B2"))
         self.assertIn(("UBQ_l65_s1_mpnn1_model5.pdb", "B5,B15"), rec["calc_ss_args"])
 

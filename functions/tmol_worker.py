@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+
 """Standalone PyTorch/tmol worker for relaxation and interface scoring.
 
 This module intentionally avoids importing ``functions.*`` so it can execute cleanly
@@ -1201,6 +1205,29 @@ def _write_json(path, payload):
         json.dump(payload, handle, indent=2)
 
 
+def _configure_runtime_limits():
+    """Apply optional CPU thread and Apple MPS allocator limits from environment."""
+    omp_raw = (os.environ.get("OMP_NUM_THREADS") or "").strip()
+    if omp_raw.isdigit() and int(omp_raw) >= 1:
+        try:
+            torch.set_num_threads(int(omp_raw))
+        except Exception:
+            pass
+    mps_frac_raw = (os.environ.get("BINDCRAFT_TMOL_MPS_MEMORY_FRACTION") or "").strip()
+    if (
+        mps_frac_raw
+        and hasattr(torch, "mps")
+        and hasattr(torch.mps, "set_per_process_memory_fraction")
+        and torch.backends.mps.is_available()
+    ):
+        try:
+            frac = float(mps_frac_raw)
+            if math.isfinite(frac) and 0.0 < frac <= 1.0:
+                torch.mps.set_per_process_memory_fraction(frac)
+        except Exception:
+            pass
+
+
 def _release_device_cache():
     """Collect unreachable tensors and empty CUDA/MPS allocator caches between jobs."""
     gc.collect()
@@ -1356,6 +1383,7 @@ def main(argv=None):
     subparsers.add_parser("serve")
 
     args = parser.parse_args(argv)
+    _configure_runtime_limits()
     if args.command == "serve":
         return serve_loop()
     if args.command == "relax":

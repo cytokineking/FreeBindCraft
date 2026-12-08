@@ -27,10 +27,10 @@ if [ "$current_soft" -lt "$RECOMMENDED_LIMIT" ]; then
     echo "To fix the 'Too many open files' error, you can:"
     echo ""
     echo "1. TEMPORARY FIX (current session only):"
-    echo "   ulimit -n $RECOMMENDED_LIMIT"
+    echo "   ulimit -Sn $RECOMMENDED_LIMIT"
     echo ""
     echo "2. PERMANENT FIX (add to ~/.bashrc or ~/.zshrc):"
-    echo "   echo 'ulimit -n $RECOMMENDED_LIMIT' >> ~/.bashrc"
+    echo "   echo 'ulimit -Sn $RECOMMENDED_LIMIT' >> ~/.bashrc"
     echo "   source ~/.bashrc"
     echo ""
     echo "3. SYSTEM-WIDE FIX (requires root, add to /etc/security/limits.conf):"
@@ -38,12 +38,27 @@ if [ "$current_soft" -lt "$RECOMMENDED_LIMIT" ]; then
     echo "   * hard nofile $RECOMMENDED_LIMIT"
     echo ""
     
-    read -p "Would you like to set the temporary limit now? (y/n): " -n 1 -r
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        ulimit -n $RECOMMENDED_LIMIT
-        echo "File descriptor limit temporarily set to $(ulimit -n)"
-        echo "You can now run BindCraft in this terminal session."
+    is_sourced=0
+    if [[ -n "${BASH_VERSION:-}" ]]; then
+        [[ "${BASH_SOURCE[0]}" != "$0" ]] && is_sourced=1
+    elif [[ -n "${ZSH_VERSION:-}" ]]; then
+        [[ "${ZSH_EVAL_CONTEXT:-}" == *:file* ]] && is_sourced=1
+    fi
+
+    if [[ "$is_sourced" -eq 1 ]]; then
+        printf "Would you like to raise the soft limit in this shell now? (y/n): "
+        read -r REPLY
+        if [[ "$REPLY" =~ ^[Yy]$ ]]; then
+            if ulimit -Sn "$RECOMMENDED_LIMIT"; then
+                echo "File descriptor soft limit set to $(ulimit -Sn) (hard limit: $(ulimit -Hn)) for this shell session."
+            else
+                echo "ERROR: Could not raise soft limit to $RECOMMENDED_LIMIT (hard limit: $(ulimit -Hn))." >&2
+                return 1
+            fi
+        fi
+    else
+        echo "Because this script is running in a subshell, it cannot modify your calling shell's limit."
+        echo "Run 'ulimit -Sn $RECOMMENDED_LIMIT' (or 'source extras/check_ulimit.sh') in your terminal."
     fi
 else
     echo ""
@@ -51,5 +66,4 @@ else
 fi
 
 echo ""
-echo "For more information about this issue, see:"
-echo "https://github.com/your-repo/BindCraft/issues/file-descriptor-leak"
+echo "Note: bindcraft.py automatically attempts to raise the soft open-file limit to $RECOMMENDED_LIMIT at startup."

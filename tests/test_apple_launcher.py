@@ -21,7 +21,7 @@ class AppleLauncherTests(unittest.TestCase):
             python = root/'.venv-metaljax/bin/python'
             python.parent.mkdir(parents=True)
             # Observe the environment at every Python entry, then execute real
-            # Python without site packages. The probe still uses find_spec;
+            # Python without site packages;
             # no installed PyRosetta/GPU/model assets are needed for this test.
             recorder = root/'record entry.py'
             recorder.write_text(
@@ -38,9 +38,11 @@ class AppleLauncherTests(unittest.TestCase):
                 'import json,os,sys\n'
                 'with open("result.json","w") as f:\n'
                 ' json.dump({"argv":sys.argv[1:],"attention":os.getenv("METALJAX_EVO_ATTN"),'
+                '"flash":os.getenv("FREEBINDCRAFT_METAL_FLASH_ATTN"),'
+                '"fast":os.getenv("FREEBINDCRAFT_METAL_FAST_KERNELS"),'
                 '"slice":os.getenv("METALJAX_SLICE_BEFORE_CONVERT")},f)\n')
             env = {k:v for k,v in os.environ.items() if not k.startswith(
-                ('METALJAX_', 'MLX_', 'JAX_', 'OPENMM_', 'PYTHON'))}
+                ('METALJAX_', 'MLX_', 'JAX_', 'OPENMM_', 'PYTHON', 'FREEBINDCRAFT_'))}
             if inherited is not None:
                 env['METALJAX_EVO_ATTN'] = inherited
             completed = subprocess.run(['/bin/bash', str(root/'run_apple_silicon.sh'), *args],
@@ -67,19 +69,30 @@ class AppleLauncherTests(unittest.TestCase):
             with self.subTest(args=args, inherited=inherited, pyrosetta=pyrosetta):
                 result, entries, _ = self.launch(args, inherited, pyrosetta)
                 wanted = [a for a in args if a != '--no-attention-epilogues']
-                if not pyrosetta:
-                    wanted.insert(0, '--no-pyrosetta')
                 self.assertEqual(result['argv'], wanted)
                 self.assertEqual(result['attention'], expected)
                 self.assertIsNone(result['slice'])
-                # Includes the PyRosetta probe, before bindcraft.py can import a backend.
-                self.assertTrue(entries)
+                self.assertEqual(len(entries), 1)
                 self.assertTrue(all(e['attention'] == expected for e in entries))
 
     def test_help_exposes_launcher_option_and_preserves_help(self):
         result, _, output = self.launch(['--help'], pyrosetta=True)
         self.assertIn('--no-attention-epilogues', output)
+        self.assertIn('--no-fast-kernels', output)
         self.assertEqual(result['argv'], ['--help'])
+
+    def test_flash_attn_fast_kernel_and_explicit_backend_flags(self):
+        result, _, _ = self.launch(['--no-attention-epilogues'], pyrosetta=True)
+        self.assertEqual(result['attention'], '0')
+        self.assertEqual(result['flash'], '0')
+
+        result, _, _ = self.launch(['--no-fast-kernels', '--seed', '7'], pyrosetta=True)
+        self.assertEqual(result['fast'], '0')
+        self.assertEqual(result['argv'], ['--seed', '7'])
+
+        # Explicit --backend pyrosetta without PyRosetta installed must NOT inject --no-pyrosetta.
+        result, _, _ = self.launch(['--backend', 'pyrosetta'], pyrosetta=False)
+        self.assertEqual(result['argv'], ['--backend', 'pyrosetta'])
 
 
 if __name__ == '__main__':

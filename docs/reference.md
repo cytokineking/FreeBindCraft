@@ -1,0 +1,147 @@
+# Options, metrics and files
+
+## Campaign CLI
+
+| `python bindcraft.py` option | Default | Setting or effect |
+| --- | --- | --- |
+| `--help`, `-h` | — | Print usage. |
+| `--settings FILE`, `-s` | Wizard on a TTY | Target JSON. Required for batch execution. |
+| `--advanced FILE`, `-a` | `settings_advanced/default_4stage_multimer.json` | Design schedule and runtime settings. |
+| `--filters FILE`, `-f` | `settings_filters/default_filters.json` | Thresholds for acceptance. |
+| `--interactive` | Off | Prompt for campaign settings. |
+| `--backend ENGINE` | pyrosetta → tmol → openmm | Explicit tmol requires tmol. Unavailable PyRosetta falls back unless strict. |
+| `--no-pyrosetta` | Off | Exclude PyRosetta. Conflicts with explicit pyrosetta. |
+| `--max-attempts N` | Unbounded per invocation | Positive number of new trajectories, subject to campaign limits. |
+| `--trajectory-cache`, `--no-trajectory-cache` | Advanced `trajectory_cache`, default false | Reuse exact-length compiled runtime. |
+| `--attempts-per-length N` | 5 | Attempt limit per cached length visit. |
+| `--accepted-per-length N` | 1 | Accepted-design target per visit. |
+| `--seed N` | Unset | Seed trajectory sampling. |
+| `--verbose` | Off | Detailed timing and progress. |
+| `--debug-pdbs` | Off | Save OpenMM intermediate structures. |
+| `--no-plots` | Preset | Override `save_design_trajectory_plots` to false. |
+| `--no-animations` | Preset | Override `save_design_animations` to false. |
+| `--rank-by METRIC` | `i_pTM` | Alternative `ipSAE`. Uses the corresponding average column. |
+| `--finalize-only` | Off | Rank existing accepted designs on CPU. |
+| `--no-fast-kernels` | Off | Select stock CUDA/Metal operations. |
+
+## Worker options
+
+| CLI (highest priority) | Environment | Advanced JSON key | Default |
+| --- | --- | --- | --- |
+| `--auto-multi-gpu`, `--no-auto-multi-gpu` | `BINDCRAFT_AUTO_MULTI_GPU` | `auto_multi_gpu` | true |
+| `--gpu-ids LIST` | `BINDCRAFT_GPU_IDS` | `gpu_ids` | All visible, indices or UUIDs |
+| `--design-workers N` | `BINDCRAFT_DESIGN_WORKERS` | `design_workers` | No explicit total cap |
+| `--workers-per-gpu N/auto` | `BINDCRAFT_WORKERS_PER_GPU` | `workers_per_gpu` | 1 |
+| `--max-workers-per-gpu N` | `BINDCRAFT_MAX_WORKERS_PER_GPU` | `max_workers_per_gpu` | 8 |
+| `--worker-launch-stagger SEC` | `BINDCRAFT_WORKER_LAUNCH_STAGGER` | `worker_launch_stagger` | 20 s for shared cards, otherwise 0 |
+| `--gpu-memory-cap F/auto` | `BINDCRAFT_GPU_MEMORY_CAP` | `gpu_memory_cap` | auto (CUDA 0.85, Metal 0.75) |
+
+## Launchers, installers and image build
+
+| Entry point | Flag | Default or action |
+| --- | --- | --- |
+| Apple launcher | `--no-attention-epilogues` | Disable attention epilogues and flash attention. |
+| Apple launcher | `--no-fast-kernels` | Disable non-bit-exact fast kernels. |
+| Apple launcher | `-h`, `--help` | Print launcher and campaign options. Other campaign arguments are forwarded. |
+| Linux and Apple installers | `--with-pyrosetta`, `--no-pyrosetta`, `-n` | Included by the top-level installer and direct Linux installer. Direct Apple installer omits it by default. |
+| Linux and Apple installers | `--no-tmol` | Skip tmol, included by default. |
+| Linux installer | `--with-tmol` | Enable tmol explicitly. |
+| Linux installer | `--pkg_manager NAME`, `-p` | conda (or mamba). |
+| Linux installer | `--env-name NAME` | BindCraft. |
+| Linux installer | `--skip-gpu-check` | Skip hardware check for image builds. |
+| Linux installer | `--cuda VERSION`, `-c` | Legacy compatibility flag. CUDA packages are pinned. |
+| Linux installer | `--fix-channels`, `-f` | Legacy compatibility flag. Uses conda-forge. |
+| Installers | `--help`, `-h` | Show options. |
+| Docker build | `--build-arg WITH_PYROSETTA=true` | false |
+| Docker build | `--build-arg WITH_TMOL=false` | true |
+
+## Runtime environment
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `BINDCRAFT_TELEMETRY` | On | Per-process sidecar events. |
+| `BINDCRAFT_STRICT_BACKEND` | Off | Treat missing PyRosetta or backend fallback as an error. |
+| `BINDCRAFT_TMOL_NO_FALLBACK` | Off | Fail on tmol errors requiring a fallback. |
+| `BINDCRAFT_TMOL_PERSISTENT` | 1 | Reuse a tmol worker process. |
+| `BINDCRAFT_TMOL_TIMEOUT_SECONDS` | No timeout | Positive finite worker request timeout. |
+| `BINDCRAFT_TMOL_DEVICE` | Automatic | Worker device policy (auto, cuda or cpu). |
+| `BINDCRAFT_TMOL_MPS_MEMORY_FRACTION` | Unset | Override PyTorch MPS memory fraction. |
+| `TMOL_PYTHON` | Conda worker if present, else running Python | Interpreter override. |
+| `OPENMM_PLATFORM_ORDER` | Activated Linux/Docker: CUDA. Apple launcher: OpenCL | Ordered platforms. Unconfigured GPU path tries Metal/OpenCL/CUDA on Darwin and OpenCL/CUDA elsewhere. |
+| `FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS` | 1 | Number of cached length runtimes. |
+
+## CUDA environment
+
+| Variable | Effective default | Control |
+| --- | --- | --- |
+| `FREEBINDCRAFT_CUDA_FAST_KERNELS` | On when supported | Master fast-kernel switch. |
+| `FREEBINDCRAFT_CUDA_FLASH_ATTN` | Automatic | cuEquivariance, then cuDNN. Overrides include cueq, cudnn and 0. |
+| `FREEBINDCRAFT_CUDA_FLASH_QKVG` | On | Fused attention projections. |
+| `FREEBINDCRAFT_CUDA_TRI_MUL` | On | Triangle multiplication. |
+| `FREEBINDCRAFT_CUDA_FAST_OPM` | On | Shallow-MSA outer product mean. |
+| `FREEBINDCRAFT_CUDA_UNCHUNKED_PREP` | On when eligible | VRAM-gated unchunked preparation. |
+| `FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN` | Tier-dependent: 384/512/768/1024 | Override maximum unchunked length. |
+| `FREEBINDCRAFT_CUDA_COMPILATION_CACHE` | On | Persistent XLA cache. |
+| `FREEBINDCRAFT_CUDA_SELFTEST_CACHE` | On when caches enabled | Reuse self-test results. |
+| `JAX_COMPILATION_CACHE_DIR` | ABI-specific directory below `$XDG_CACHE_HOME/freebindcraft/jax_xla_cache` | Override location. XDG default is `~/.cache`. |
+| `JAX_ENABLE_COMPILATION_CACHE` | Enabled | false disables persistent compilation caching. |
+
+## Apple environment
+
+| Variable | Default | Control |
+| --- | --- | --- |
+| `FREEBINDCRAFT_METAL_FAST_KERNELS` | 1 | Master non-bit-exact acceleration switch. |
+| `FREEBINDCRAFT_METAL_FLASH_ATTN`, `FREEBINDCRAFT_METAL_FLASH_QKVG` | 1 each | Capability-gated flash attention and fused projections. |
+| `FREEBINDCRAFT_METAL_HAIKU_LN` | 1 | Haiku layer normalization. |
+| `FREEBINDCRAFT_METAL_TRI_MUL`, `FREEBINDCRAFT_METAL_TRI_MUL_PG4` | 1 each | Triangle multiplication and portable PG4 path. |
+| `FREEBINDCRAFT_METAL_TRANSITION`, `FREEBINDCRAFT_METAL_FAST_OPM` | 1 each | Transition and outer product mean. |
+| `FREEBINDCRAFT_METAL_THREEFRY` | 1 | Bit-exact random number kernel. |
+| `FREEBINDCRAFT_METAL_CHUNKING` | Off | Enable chunking on large complexes. |
+| `FREEBINDCRAFT_METALJAX`, `FREEBINDCRAFT_METALJAX_WHEEL` | frozen, no override | Wheel selection and optional local wheel path. |
+| `FREEBINDCRAFT_SKIP_MACOS_VERSION_CHECK` | 0 | Installer version-check override. |
+| `FREEBINDCRAFT_INSTALL_PYROSETTA` | Installer selection | Internal dependency-check input. |
+
+## Process context
+
+| Variable | Default or origin |
+| --- | --- |
+| `BINDCRAFT_COORDINATOR_PID`, `BINDCRAFT_INVOCATION_ID` | Unset for unmanaged processes. Coordinator supplies ownership and invocation ID. |
+| `BINDCRAFT_WORKER_ID`, `BINDCRAFT_WORKER_COUNT` | No managed ID, count fallback 1. |
+| `BINDCRAFT_WORKER_GPU`, `BINDCRAFT_WORKER_GPU_UUID` | Unset until assigned. |
+| `BINDCRAFT_GPU_CO_TENANTS`, `BINDCRAFT_WORKER_MEMORY_CAP` | Assigned from the worker plan. Standalone co-tenant count defaults to 1. |
+| `BINDCRAFT_STARTING_PDB`, `BINDCRAFT_TARGET_CHAINS` | Target's absolute starting PDB path and selected chains (fallback A). |
+| `BINDCRAFT_DEBUG_PDBS` | 0, set to 1 by the CLI debug flag. |
+| `FREEBINDCRAFT_BENCH_BYPASS_DESIGN_GATES` | Off. Benchmark fixture control. |
+
+## Backend metrics
+
+| Engine | Missing fields (None, skipped) | Fixed fields (evaluated by filters) | Binder surface hydrophobicity |
+| --- | --- | --- | --- |
+| pyrosetta | None omitted by contract | None | Fraction of surface-layer residues that are hydrophobic |
+| tmol | PackStat (and buried unsats on scoring error fallback) | None on successful scoring; on error without `BINDCRAFT_TMOL_NO_FALLBACK=1`, falls back to the 5 OpenMM placeholders | Exposed SASA of ACFGILMPVWY / total isolated binder SASA |
+| openmm | PackStat, n_InterfaceUnsatHbonds, InterfaceUnsatHbondsPercentage | Binder_Energy_Score = −1, dG = −10, dG/dSASA = 0, n_InterfaceHbonds = 5, InterfaceHbondsPercentage = 60 | Same area-weighted definition as tmol |
+
+## Files under design_path
+
+| Relative path | Content |
+| --- | --- |
+| `trajectory_stats.csv` | 45 columns, one row per scored trajectory |
+| `mpnn_design_stats.csv` | 237 columns, includes average and per-model ipSAE |
+| `final_design_stats.csv` | 238 columns, including `Rank` (provisional blank `Rank` rows written atomically as designs pass; rewritten sorted `1..N` on finalization) |
+| `rejected_mpnn_full_stats.csv` | Design, Sequence and failure-filter columns |
+| `failure_csv.csv` | Counts by failed criterion |
+| `.campaign_state.json`, `.mpnn_sequences.json` | Campaign ledger and in-flight sequence claims |
+| `.campaign_state.lock`, `.campaign_owner.lock`, `.finalize.lock`, `.mpnn_sequences.lock` | State, owner, ranking and sequence synchronization |
+| `.trajectory-schedule.json`, `.trajectory-schedule.worker<ID>.json` | Cached-length schedule checkpoints |
+| `telemetry/<invocation_id>/*.jsonl` | Per-process coordinator, worker and device telemetry |
+
+## Utilities
+
+| Command | Main arguments |
+| --- | --- |
+| `python extras/analyze_bindcraft_rejections.py` | `--input-dir DIR --filter-mode MODE [--filters-path FILE] [--recursive] [--output-dir DIR]` |
+| `python extras/rescore_accepted_with_rosetta.py` | `--design-path DIR [--filter-mode MODE] [--filters-path FILE] [--fast-relax] [-w N] [--output CSV]` |
+| `python extras/compare_interface_metrics_all.py` | `--pdb-dir DIR [--binder-chain B] [--recursive] [--no-pyrosetta] [-w N] [--output CSV]` |
+| `python extras/compare_pyrosetta_bypass_scores.py` | `--pdb-dir DIR [--binder-chain B] [--recursive] [--no-pyrosetta] [-w N] [--output CSV]` |
+| `python extras/check_linux_installation.py` | `[--no-pyrosetta] [--no-tmol] [--skip-gpu-check]` |
+| `JAX_PLATFORMS=metal .venv-metaljax/bin/python extras/check_apple_installation.py` | No arguments |

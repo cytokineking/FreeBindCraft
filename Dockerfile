@@ -1,9 +1,21 @@
 # The pinned pip profile supplies CUDA libraries and cuDNN.
+# NOTE: Built images download AlphaFold2 parameters (CC-BY-4.0) and NVIDIA proprietary
+# CUDA / cuEquivariance wheels. Redistribute an image containing PyRosetta only if your
+# applicable PyRosetta agreement expressly permits that distribution.
+# See /app/LICENSE and /app/THIRD_PARTY_LICENSES.md.
+FROM nvidia/cuda:12.9.1-base-ubuntu22.04 AS repo-src
+ARG WITH_PYROSETTA=false
+COPY . /src
+RUN if [ "${WITH_PYROSETTA}" != "true" ]; then rm -f /src/functions/DAlphaBall.gcc; fi
+
 FROM nvidia/cuda:12.9.1-base-ubuntu22.04
 
+LABEL org.opencontainers.image.vendor="Ariax Bio, LLC"
 LABEL org.opencontainers.image.source="https://github.com/cytokineking/FreeBindCraft"
-LABEL org.opencontainers.image.description="FreeBindCraft GPU (no PyRosetta)"
-LABEL org.opencontainers.image.licenses="Elastic-2.0"
+LABEL org.opencontainers.image.description="FreeBindCraft GPU runtime"
+LABEL bio.ariax.freebindcraft.license="LicenseRef-AriaxBio-SAL-1.0" \
+      bio.ariax.freebindcraft.license-file="/app/LICENSE" \
+      bio.ariax.freebindcraft.third-party-notices="/app/THIRD_PARTY_LICENSES.md"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Etc/UTC
@@ -40,13 +52,14 @@ RUN conda config --set channel_priority strict && \
     conda update -n base -c conda-forge conda && \
     conda clean -afy
 
-# Create workdir and copy project
+# Create workdir and copy project (without DAlphaBall.gcc in default PyRosetta-free layers)
 WORKDIR /app
-COPY . /app
+COPY --from=repo-src /src /app
 
 # Ensure helper binaries are executable (also handled by installer)
 RUN chmod +x /app/functions/dssp || true && \
-    chmod +x /app/functions/sc || true
+    chmod +x /app/functions/sc || true && \
+    chmod +x /app/functions/FASPR || true
 
 # Build environment and download AF2 weights without PyRosetta
 # The installer supplies the pinned pip CUDA 12 profile; builds need no GPU.

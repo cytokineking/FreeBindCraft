@@ -1,3 +1,7 @@
+# Portions Copyright (c) 2024 Martin Pacesa (MIT License; see THIRD_PARTY_LICENSES.md).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+
 ####################################
 ################ PyRosetta functions
 ####################################

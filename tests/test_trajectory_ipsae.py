@@ -17,10 +17,14 @@ def _extract_binder_hallucination_ipsae_code() -> types.CodeType:
         for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "binder_hallucination"
     )
-    # Trailing statements right before `return af_model`:
-    #   best_log = ...
-    #   if af_model.aux["log"]["terminate"] == "": ...
-    stmts = fn.body[-3:-1]
+    # Locate `best_log = ...` and its immediately following `if` statement (anchored by name,
+    # immune to trailing telemetry lines before `return af_model`).
+    best_log_idx = next(
+        i for i, node in enumerate(fn.body)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "best_log" for t in node.targets)
+    )
+    stmts = fn.body[best_log_idx:best_log_idx + 2]
     mod = ast.Module(body=stmts, type_ignores=[])
     ast.fix_missing_locations(mod)
     return compile(mod, str(ROOT / "functions" / "colabdesign_utils.py"), "exec")
