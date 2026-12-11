@@ -11,10 +11,12 @@ on Linux CUDA) without pulling in JAX, OpenMM, or ColabDesign.
 """
 
 import argparse
+import contextlib
 import gc
 import json
 import math
 import os
+import platform
 import sys
 import time
 import traceback
@@ -46,6 +48,20 @@ warnings.filterwarnings(
 # Canonical beta_nov2016 fa_ljrep weight (from tmol/database/score_functions/beta2016.sfxn).
 _DEFAULT_BETA2016_FA_LJREP = 0.55
 
+# Maximum number of poses scored together in one PoseStack chunk to keep peak helper
+# memory well inside the 1.5 GiB tmol reserve (METAL_TMOL_HELPER_GB = 1.5).
+DEFAULT_SCORE_BATCH_CHUNK_SIZE = 8
+
+# Default relax PoseStack chunk sizes (<= 2 on < 40 GiB / unknown CUDA so 5-model pTM
+# validation never breaches the 1.5 GiB tmol VRAM reserve; 4 on >= 40 GiB CUDA or Apple Silicon).
+DEFAULT_RELAX_BATCH_CHUNK_SIZE_SMALL_CUDA = 2
+DEFAULT_RELAX_BATCH_CHUNK_SIZE_LARGE = 4
+CUDA_LARGE_VRAM_THRESHOLD_GIB = 40.0
+
+# Per-array transient scratch budget for vectorized SASA matrices so combined peak
+# scratch stays strictly <= 32 MiB even on large or dense interfaces.
+_SASA_SCRATCH_BUDGET_BYTES = 16 * 1024 * 1024
+
 
 def _fibonacci_sphere(n_points):
     """Return ``[n_points, 3]`` unit vectors evenly distributed on the unit sphere."""
@@ -57,8 +73,67 @@ def _fibonacci_sphere(n_points):
     return np.stack([radius * np.cos(theta), y, radius * np.sin(theta)], axis=1)
 
 
+def _build_sphere_patches(sphere_pts, n_patches=128):
+    """Partition unit sphere points into compact Voronoi caps for exact bounding-cone culling.
+
+    For every point ``s`` in patch ``b`` with centroid ``mu_b`` and max chord radius ``r_b``,
+    Cauchy-Schwarz guarantees ``|s . u - mu_b . u| <= r_b * ||u||`` for any vector ``u``.
+    """
+    seeds = _fibonacci_sphere(n_patches)
+    assign = np.argmax(sphere_pts @ seeds.T, axis=1)
+    patch_pts = []
+    patch_pts_T = []
+    centers = []
+    radii = []
+    sizes = []
+    for p in range(n_patches):
+        idx = np.flatnonzero(assign == p)
+        if idx.size == 0:
+            continue
+        pts_p = np.ascontiguousarray(sphere_pts[idx], dtype=np.float64)
+        mu = np.mean(pts_p, axis=0)
+        rad = float(np.max(np.linalg.norm(pts_p - mu, axis=1)))
+        patch_pts.append(pts_p)
+        patch_pts_T.append(np.ascontiguousarray(pts_p.T, dtype=np.float64))
+        centers.append(mu)
+        radii.append(rad)
+        sizes.append(int(idx.size))
+    centers_arr = np.ascontiguousarray(np.asarray(centers, dtype=np.float64))
+    radii_arr = np.ascontiguousarray(np.asarray(radii, dtype=np.float64))
+    sizes_arr = np.ascontiguousarray(np.asarray(sizes, dtype=np.int64))
+    return {
+        "n_pts": int(sphere_pts.shape[0]),
+        "centers_T": np.ascontiguousarray(centers_arr.T, dtype=np.float64),
+        "centers_T_f32": np.ascontiguousarray(centers_arr.T, dtype=np.float32),
+        "radii": radii_arr,
+        "radii_f32": np.ascontiguousarray(radii_arr, dtype=np.float32),
+        "sizes": sizes_arr,
+        "patch_pts": patch_pts,
+        "patch_pts_T": patch_pts_T,
+    }
+
+
 _SASA_SPHERE_COARSE = _fibonacci_sphere(200)
+_SASA_SPHERE_COARSE_T = np.ascontiguousarray(_SASA_SPHERE_COARSE.T, dtype=np.float64)
 _SASA_SPHERE_FINE = _fibonacci_sphere(8192)
+_SASA_SPHERE_FINE_PATCHES = _build_sphere_patches(_SASA_SPHERE_FINE, n_patches=128)
+
+
+@contextlib.contextmanager
+def _mps_offload_override(mps_offload):
+    """Temporarily override ``TMOL_MPS_OFFLOAD`` for one worker request when explicitly set."""
+    if mps_offload is None:
+        yield
+        return
+    prev = os.environ.get("TMOL_MPS_OFFLOAD")
+    os.environ["TMOL_MPS_OFFLOAD"] = "1" if bool(mps_offload) else "0"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("TMOL_MPS_OFFLOAD", None)
+        else:
+            os.environ["TMOL_MPS_OFFLOAD"] = prev
 
 
 def _get_clean_beta2016_score_function(torch_device):
@@ -114,11 +189,11 @@ def _resolve_chain_masks(pose_stack, binder_chain="B", target_chain="A"):
     with separated-complex translation, which shifts only ``binder_chain``.
     """
     mask_b = get_chain_mask(pose_stack, binder_chain)
-    if not bool(mask_b.any()):
+    if not bool(mask_b.any(dim=1).all()):
         raise ValueError(f"Binder chain {binder_chain!r} not found in pose stack")
 
     mask_a = (pose_stack.block_type_ind >= 0) & (~mask_b)
-    if not bool(mask_a.any()):
+    if not bool(mask_a.any(dim=1).all()):
         raise ValueError(
             f"Target chain {target_chain!r} (or non-binder residues) not found in pose stack"
         )
@@ -212,11 +287,11 @@ def _is_valid_hbond_geometry(
     return True
 
 
-def _resolve_block_type(pose_stack, active_block_types, block_type_ind_np, block_idx):
+def _resolve_block_type(pose_stack, active_block_types, block_type_ind_np, block_idx, pose_idx=0):
     """Resolve a block's BlockType without triggering per-block CUDA->CPU scalar syncs."""
     if active_block_types is not None and block_type_ind_np is not None:
         return active_block_types[int(block_type_ind_np[block_idx])]
-    return pose_stack.block_type(0, block_idx)
+    return pose_stack.block_type(pose_idx, block_idx)
 
 
 def _get_block_type_hbond_topology(block_type, topo_cache=None):
@@ -240,13 +315,16 @@ def _extract_polar_residue_geometry(
     block_type_ind_np=None,
     block_coord_offset_np=None,
     topo_cache=None,
+    pose_idx=0,
 ):
     """Return ``(donor_heavy_H_pairs, acceptor_info, residue_coords)`` for one block."""
-    bt = _resolve_block_type(pose_stack, active_block_types, block_type_ind_np, block_idx)
+    bt = _resolve_block_type(
+        pose_stack, active_block_types, block_type_ind_np, block_idx, pose_idx=pose_idx
+    )
     offset = (
         int(block_coord_offset_np[block_idx])
         if block_coord_offset_np is not None
-        else int(pose_stack.block_coord_offset[0, block_idx])
+        else int(pose_stack.block_coord_offset[pose_idx, block_idx])
     )
     res_coords = coords_np[offset : offset + bt.n_atoms]
     raw_donors, raw_acceptors = _get_block_type_hbond_topology(bt, topo_cache)
@@ -277,6 +355,7 @@ def _count_atomic_hbonds_in_pair(
     block_type_ind_np=None,
     block_coord_offset_np=None,
     topo_cache=None,
+    pose_idx=0,
 ):
     """Count valid cross-residue donor-H...acceptor H-bonds between two blocks."""
     dh_a, acc_a, coords_a = _extract_polar_residue_geometry(
@@ -287,6 +366,7 @@ def _count_atomic_hbonds_in_pair(
         block_type_ind_np=block_type_ind_np,
         block_coord_offset_np=block_coord_offset_np,
         topo_cache=topo_cache,
+        pose_idx=pose_idx,
     )
     dh_b, acc_b, coords_b = _extract_polar_residue_geometry(
         pose_stack,
@@ -296,6 +376,7 @@ def _count_atomic_hbonds_in_pair(
         block_type_ind_np=block_type_ind_np,
         block_coord_offset_np=block_coord_offset_np,
         topo_cache=topo_cache,
+        pose_idx=pose_idx,
     )
 
     count = 0
@@ -322,37 +403,43 @@ def _count_atomic_hbonds_in_pair(
     return int(count)
 
 
-def _count_interface_hbonds(pose_stack, sfxn, pair_terms, mask_a, mask_b, cutoff=-0.1):
+def _count_interface_hbonds(
+    pose_stack, sfxn, pair_terms, mask_a, mask_b, cutoff=-0.1, pose_idx=0
+):
     """Count interface H-bonds gated by tmol block-pair hbond energy."""
     hb_idx = sfxn.all_score_types().index(tmol.ScoreType.hbond)
-    hb_matrix = pair_terms[hb_idx, 0]
-    a_indices = torch.where(mask_a[0])[0].tolist()
-    b_indices = torch.where(mask_b[0])[0].tolist()
+    hb_matrix = pair_terms[hb_idx, pose_idx]
+    a_indices = torch.where(mask_a[pose_idx])[0].tolist()
+    b_indices = torch.where(mask_b[pose_idx])[0].tolist()
     if not a_indices or not b_indices:
         return 0
 
     hb_sym_np = (hb_matrix + hb_matrix.T).detach().cpu().numpy()
-    coords_np = pose_stack.coords[0].detach().cpu().numpy()
-    block_type_ind_np = pose_stack.block_type_ind[0].detach().cpu().numpy()
-    block_coord_offset_np = pose_stack.block_coord_offset[0].detach().cpu().numpy()
+    sub_hb = hb_sym_np[np.ix_(a_indices, b_indices)]
+    hit_ai, hit_bi = np.nonzero(sub_hb < cutoff)
+    if hit_ai.size == 0:
+        return 0
+
+    coords_np = pose_stack.coords[pose_idx].detach().cpu().numpy()
+    block_type_ind_np = pose_stack.block_type_ind[pose_idx].detach().cpu().numpy()
+    block_coord_offset_np = pose_stack.block_coord_offset[pose_idx].detach().cpu().numpy()
     pbt = getattr(pose_stack, "packed_block_types", None)
     active_block_types = pbt.active_block_types if pbt is not None else None
     topo_cache = {}
 
     total_hbonds = 0
-    for ai in a_indices:
-        for bi in b_indices:
-            if float(hb_sym_np[ai, bi]) < cutoff:
-                total_hbonds += _count_atomic_hbonds_in_pair(
-                    pose_stack,
-                    coords_np,
-                    ai,
-                    bi,
-                    active_block_types=active_block_types,
-                    block_type_ind_np=block_type_ind_np,
-                    block_coord_offset_np=block_coord_offset_np,
-                    topo_cache=topo_cache,
-                )
+    for r_i, c_i in zip(hit_ai.tolist(), hit_bi.tolist()):
+        total_hbonds += _count_atomic_hbonds_in_pair(
+            pose_stack,
+            coords_np,
+            a_indices[r_i],
+            b_indices[c_i],
+            active_block_types=active_block_types,
+            block_type_ind_np=block_type_ind_np,
+            block_coord_offset_np=block_coord_offset_np,
+            topo_cache=topo_cache,
+            pose_idx=pose_idx,
+        )
     return int(total_hbonds)
 
 
@@ -425,17 +512,321 @@ def _compute_residue_local_frame(block_type, res_coords):
     return np.eye(3, dtype=np.float64)
 
 
+def _eval_sphere_batch_direct(
+    c_qc,
+    c_rq,
+    c_fr,
+    c_full,
+    occ_coords,
+    pair_o,
+    u_all,
+    t_all,
+    nr2_e,
+    starts,
+    ends,
+    nonempty_q,
+    sphere_pts,
+    sphere_T,
+    max_scratch_bytes=_SASA_SCRATCH_BUDGET_BYTES,
+):
+    """Canonical vectorized direct half-space sphere evaluator bounded by neighbor-pair count.
+
+    Uses the exact rigid-frame identity for orthonormal ``frame`` and unit vectors ``s``:
+        ``||(qc + rq * (s @ frame.T)) - nc||^2 >= nr^2``
+        ``<=> s . ((nc - qc) @ frame) <= (rq^2 + ||nc - qc||^2 - nr^2) / (2 * rq)``
+    Adaptively sub-chunks by neighbor-pair count so transient ``[E_sub, n_pts]`` arrays stay
+    within ``max_scratch_bytes`` (<= 32 MiB combined peak scratch). Boundary points within
+    ``1e-10`` are disambiguated via exact ``np.sum(dv * dv, axis=-1)`` for bit-exact parity.
+    """
+    n_nonempty = int(nonempty_q.size)
+    n_pts = int(sphere_pts.shape[0])
+    if n_nonempty == 0 or n_pts == 0:
+        return np.zeros(n_nonempty, dtype=np.float64)
+
+    max_pairs = max(1, int(max_scratch_bytes // max(n_pts * 8, 1)))
+    q_occl = np.zeros((n_nonempty, n_pts), dtype=bool)
+
+    pos = 0
+    while pos < n_nonempty:
+        first_qi = int(nonempty_q[pos])
+        first_s0, first_s1 = int(starts[first_qi]), int(ends[first_qi])
+        first_cnt = first_s1 - first_s0
+        if first_cnt > max_pairs:
+            # Single dense query exceeds budget: sub-chunk its neighbor edges directly.
+            for e0 in range(first_s0, first_s1, max_pairs):
+                e1 = min(e0 + max_pairs, first_s1)
+                margin = (u_all[e0:e1] @ sphere_T) - t_all[e0:e1, None]
+                sub_occl = np.any(margin > 0.0, axis=0)
+                border_mask = np.abs(margin) <= 1e-10
+                if bool(np.any(border_mask)):
+                    b_pts = np.flatnonzero(np.any(border_mask, axis=0))
+                    pts_b = c_qc[first_qi] + c_rq[first_qi] * (
+                        sphere_pts[b_pts] @ c_fr[first_qi].T
+                    )
+                    dv = pts_b[:, None, :] - occ_coords[pair_o[e0:e1]][None, :, :]
+                    d2 = np.sum(dv * dv, axis=-1)
+                    sub_occl[b_pts] = ~np.all(d2 >= nr2_e[e0:e1][None, :], axis=1)
+                q_occl[pos] |= sub_occl
+                if bool(np.all(q_occl[pos])):
+                    break
+            pos += 1
+            continue
+
+        batch_end = pos + 1
+        total_edges = first_cnt
+        while batch_end < n_nonempty:
+            nxt_qi = int(nonempty_q[batch_end])
+            nxt_cnt = int(ends[nxt_qi] - starts[nxt_qi])
+            if total_edges + nxt_cnt > max_pairs:
+                break
+            total_edges += nxt_cnt
+            batch_end += 1
+
+        sub_q = nonempty_q[pos:batch_end]
+        e_start = int(starts[int(sub_q[0])])
+        e_end = int(ends[int(sub_q[-1])])
+        rel_starts = starts[sub_q] - e_start
+
+        c_margin = (u_all[e_start:e_end] @ sphere_T) - t_all[e_start:e_end, None]
+        c_occl = c_margin > 0.0
+        sub_q_occl = np.logical_or.reduceat(c_occl, rel_starts, axis=0)
+        border_edges = np.abs(c_margin) <= 1e-10
+        if bool(np.any(border_edges)):
+            q_border = np.logical_or.reduceat(border_edges, rel_starts, axis=0)
+            for local_row, qi_loc in enumerate(sub_q):
+                if bool(np.any(q_border[local_row])):
+                    b_pts = np.flatnonzero(q_border[local_row])
+                    s0, s1 = int(starts[qi_loc]), int(ends[qi_loc])
+                    pts_b = c_qc[qi_loc] + c_rq[qi_loc] * (
+                        sphere_pts[b_pts] @ c_fr[qi_loc].T
+                    )
+                    dv = pts_b[:, None, :] - occ_coords[pair_o[s0:s1]][None, :, :]
+                    d2 = np.sum(dv * dv, axis=-1)
+                    sub_q_occl[local_row, b_pts] = ~np.all(
+                        d2 >= nr2_e[s0:s1][None, :], axis=1
+                    )
+        q_occl[pos:batch_end] = sub_q_occl
+        pos = batch_end
+
+    exposed_c = n_pts - np.count_nonzero(q_occl, axis=1)
+    return (exposed_c.astype(np.float64) / float(n_pts)) * c_full[nonempty_q]
+
+
+def _eval_fine_sphere_patches_batch(
+    c_qc,
+    c_rq,
+    c_fr,
+    c_full,
+    occ_coords,
+    f_o,
+    f_u,
+    f_t,
+    f_dist2,
+    f_nr2,
+    f_starts,
+    f_ends,
+    need_fine,
+    patches=_SASA_SPHERE_FINE_PATCHES,
+    max_scratch_bytes=_SASA_SCRATCH_BUDGET_BYTES,
+):
+    """Canonical 128-patch bounding-cone fine-sphere SASA evaluator bounded by pair count.
+
+    Uses conservative float32 cone culling (``1e-4`` safety band) followed by exact float64
+    half-space tests and exact ``np.sum(dv * dv, axis=-1)`` boundary disambiguation.
+    """
+    n_need = int(need_fine.size)
+    if n_need == 0:
+        return np.zeros(0, dtype=np.float64)
+
+    patch_sizes = patches["sizes"]
+    patch_pts = patches["patch_pts"]
+    patch_pts_T = patches["patch_pts_T"]
+    centers_T_f32 = patches["centers_T_f32"]
+    radii_f32 = patches["radii_f32"]
+    n_patches = int(patch_sizes.size)
+    n_fine_pts = float(patches["n_pts"])
+
+    # Cone scratch per edge: p_dots (4*P), p_rad (4*P), 2 bool masks (2*P) -> ~12*P bytes.
+    max_cone_edges = max(1, int(max_scratch_bytes // max(n_patches * 12, 1)))
+    fine_areas = np.zeros(n_need, dtype=np.float64)
+
+    def _score_patch_nbrs(qi_loc, u_q, t_q, o_q, nr2_q, nbr_idx, p):
+        if nbr_idx.size == 0:
+            return int(patch_sizes[p])
+        pts_p = patch_pts[p]
+        pts_T = patch_pts_T[p]
+        n_p = int(pts_p.shape[0])
+        max_patch_nbrs = max(1, int(max_scratch_bytes // max(n_p * 8, 1)))
+        exposed = np.ones(n_p, dtype=bool)
+        for n0 in range(0, int(nbr_idx.size), max_patch_nbrs):
+            sub_nbr = nbr_idx[n0 : n0 + max_patch_nbrs]
+            margin = (u_q[sub_nbr] @ pts_T) - t_q[sub_nbr, None]
+            sub_occl = np.any(margin > 0.0, axis=0)
+            border_mask = np.abs(margin) <= 1e-10
+            if bool(np.any(border_mask)):
+                b_pts = np.flatnonzero(np.any(border_mask, axis=0))
+                pts_b = c_qc[qi_loc] + c_rq[qi_loc] * (
+                    pts_p[b_pts] @ c_fr[qi_loc].T
+                )
+                dv = pts_b[:, None, :] - occ_coords[o_q[sub_nbr]][None, :, :]
+                d2 = np.sum(dv * dv, axis=-1)
+                sub_occl[b_pts] = ~np.all(d2 >= nr2_q[sub_nbr][None, :], axis=1)
+            exposed &= ~sub_occl
+            if not bool(np.any(exposed)):
+                return 0
+        return int(np.count_nonzero(exposed))
+
+    pos = 0
+    while pos < n_need:
+        s0_first, s1_first = int(f_starts[pos]), int(f_ends[pos])
+        first_cnt = s1_first - s0_first
+        if first_cnt > max_cone_edges:
+            qi_loc = int(need_fine[pos])
+            q_full_occl = np.zeros(n_patches, dtype=bool)
+            patch_touch_lists = [[] for _ in range(n_patches)]
+            for e0 in range(s0_first, s1_first, max_cone_edges):
+                e1 = min(e0 + max_cone_edges, s1_first)
+                u_f32 = f_u[e0:e1].astype(np.float32)
+                unorm_f32 = np.sqrt(f_dist2[e0:e1]).astype(np.float32)
+                t_f32 = f_t[e0:e1].astype(np.float32)[:, None]
+                p_dots = u_f32 @ centers_T_f32
+                p_rad = unorm_f32[:, None] * radii_f32[None, :]
+                q_full_occl |= np.any((p_dots - p_rad) > (t_f32 + 1e-4), axis=0)
+                if bool(np.all(q_full_occl)):
+                    break
+                mt_slice = (p_dots + p_rad) >= (t_f32 - 1e-4)
+                for p in np.flatnonzero(~q_full_occl):
+                    hits = np.flatnonzero(mt_slice[:, p])
+                    if hits.size > 0:
+                        patch_touch_lists[p].append(hits + (e0 - s0_first))
+            if not bool(np.all(q_full_occl)):
+                u_q = f_u[s0_first:s1_first]
+                t_q = f_t[s0_first:s1_first]
+                o_q = f_o[s0_first:s1_first]
+                nr2_q = f_nr2[s0_first:s1_first]
+                alive_total = 0
+                for p in np.flatnonzero(~q_full_occl):
+                    nbr_idx = (
+                        np.concatenate(patch_touch_lists[p])
+                        if patch_touch_lists[p]
+                        else np.empty(0, dtype=np.intp)
+                    )
+                    alive_total += _score_patch_nbrs(qi_loc, u_q, t_q, o_q, nr2_q, nbr_idx, p)
+                fine_areas[pos] = (float(alive_total) / n_fine_pts) * c_full[qi_loc]
+            pos += 1
+            continue
+
+        batch_end = pos + 1
+        total_edges = first_cnt
+        while batch_end < n_need:
+            nxt_cnt = int(f_ends[batch_end] - f_starts[batch_end])
+            if total_edges + nxt_cnt > max_cone_edges:
+                break
+            total_edges += nxt_cnt
+            batch_end += 1
+
+        e_start = s0_first
+        e_end = int(f_ends[batch_end - 1])
+        rel_starts = f_starts[pos:batch_end] - e_start
+
+        f_u_f32 = f_u[e_start:e_end].astype(np.float32)
+        f_unorm_f32 = np.sqrt(f_dist2[e_start:e_end]).astype(np.float32)
+        f_t_f32 = f_t[e_start:e_end].astype(np.float32)[:, None]
+        p_dots = f_u_f32 @ centers_T_f32
+        p_rad = f_unorm_f32[:, None] * radii_f32[None, :]
+        edge_full_occl = (p_dots - p_rad) > (f_t_f32 + 1e-4)
+        q_full_occl = np.logical_or.reduceat(edge_full_occl, rel_starts, axis=0)
+        edge_may_touch = (p_dots + p_rad) >= (f_t_f32 - 1e-4)
+
+        for local_fi in np.flatnonzero(~np.all(q_full_occl, axis=1)):
+            fi = pos + int(local_fi)
+            qi_loc = int(need_fine[fi])
+            s0, s1 = int(f_starts[fi]), int(f_ends[fi])
+            rs0, rs1 = s0 - e_start, s1 - e_start
+            u_q = f_u[s0:s1]
+            t_q = f_t[s0:s1]
+            o_q = f_o[s0:s1]
+            nr2_q = f_nr2[s0:s1]
+            mt_q = edge_may_touch[rs0:rs1]
+            alive_total = 0
+            for p in np.flatnonzero(~q_full_occl[local_fi]):
+                nbr_idx = np.flatnonzero(mt_q[:, p])
+                alive_total += _score_patch_nbrs(qi_loc, u_q, t_q, o_q, nr2_q, nbr_idx, p)
+            fine_areas[fi] = (float(alive_total) / n_fine_pts) * c_full[qi_loc]
+
+        pos = batch_end
+
+    return fine_areas
+
+
 def _sphere_area(qc, rq, frame, sphere_pts, nc, nr2, neighbor_order, full_area):
-    """Evaluate exposed Fibonacci-sphere surface area with closest-neighbor early pruning."""
-    pts = qc + rq * (sphere_pts @ frame.T)
-    alive_idx = np.arange(sphere_pts.shape[0])
-    for j in neighbor_order:
-        if alive_idx.size == 0:
-            return 0.0
-        dv = pts[alive_idx] - nc[j]
-        keep = np.sum(dv * dv, axis=-1) >= nr2[j]
-        alive_idx = alive_idx[keep]
-    return (float(alive_idx.size) / float(sphere_pts.shape[0])) * full_area
+    """Thin single-atom wrapper over the canonical vectorized SASA evaluators."""
+    n_pts = int(sphere_pts.shape[0])
+    if n_pts == 0:
+        return 0.0
+    if neighbor_order is None or len(neighbor_order) == 0:
+        return float(full_area)
+
+    nc_ord = np.ascontiguousarray(nc[neighbor_order], dtype=np.float64)
+    nr2_ord = np.ascontiguousarray(nr2[neighbor_order], dtype=np.float64)
+    qc_arr = np.asarray(qc, dtype=np.float64).reshape(1, 3)
+    rq_val = float(rq)
+    rq_arr = np.asarray([rq_val], dtype=np.float64)
+    fr_arr = np.asarray(frame, dtype=np.float64).reshape(1, 3, 3)
+    full_arr = np.asarray([float(full_area)], dtype=np.float64)
+
+    d_vec = nc_ord - qc_arr[0]
+    dist2 = np.sum(d_vec * d_vec, axis=-1)
+    u = d_vec @ fr_arr[0]
+    t = (rq_val * rq_val + dist2 - nr2_ord) / (2.0 * rq_val)
+    n_nbr = int(nc_ord.shape[0])
+    pair_o = np.arange(n_nbr, dtype=np.intp)
+    starts = np.array([0], dtype=np.intp)
+    ends = np.array([n_nbr], dtype=np.intp)
+    q_zero = np.array([0], dtype=np.intp)
+
+    if sphere_pts is _SASA_SPHERE_FINE:
+        return float(
+            _eval_fine_sphere_patches_batch(
+                qc_arr,
+                rq_arr,
+                fr_arr,
+                full_arr,
+                nc_ord,
+                pair_o,
+                u,
+                t,
+                dist2,
+                nr2_ord,
+                starts,
+                ends,
+                q_zero,
+            )[0]
+        )
+
+    sphere_T = (
+        _SASA_SPHERE_COARSE_T
+        if sphere_pts is _SASA_SPHERE_COARSE
+        else np.ascontiguousarray(sphere_pts.T, dtype=np.float64)
+    )
+    return float(
+        _eval_sphere_batch_direct(
+            qc_arr,
+            rq_arr,
+            fr_arr,
+            full_arr,
+            nc_ord,
+            pair_o,
+            u,
+            t,
+            nr2_ord,
+            starts,
+            ends,
+            q_zero,
+            sphere_pts,
+            sphere_T,
+        )[0]
+    )
 
 
 def _compute_atomic_sasa(
@@ -445,14 +836,16 @@ def _compute_atomic_sasa(
     probe_radius=1.1,
     occluder_mask=None,
     frames=None,
+    max_scratch_bytes=_SASA_SCRATCH_BUDGET_BYTES,
 ):
-    """Compute rigid-rotation-invariant Shrake-Rupley SASA via two-stage Fibonacci spheres.
+    """Compute rigid-rotation-invariant Shrake-Rupley SASA via vectorized two-stage spheres.
 
     Each query atom's sphere is oriented in its residue's local ``(N, CA, C)`` frame so
     SASA values are strictly invariant to global rigid rotations and translations. Uses a
-    200-point coarse sphere to classify clearly exposed atoms and refines borderline or
-    buried atoms (``< 2.0`` A^2 coarse area) on an 8192-point sphere (~0.010 A^2/point
-    resolution) matching Rosetta's 0.01 A^2 bound and 0.20 A^2 apo burial thresholds.
+    batched 200-point coarse sphere to classify clearly exposed atoms and refines borderline
+    or buried atoms (``< 2.0`` A^2 coarse area) on a 128-patch bounding-cone-culled 8192-point
+    sphere (~0.010 A^2/point resolution) with exact float64 boundary disambiguation, matching
+    the reference Shrake-Rupley calculation bit-for-bit.
     """
     n_query = len(query_indices)
     if n_query == 0:
@@ -462,60 +855,232 @@ def _compute_atomic_sasa(
     occ_coords = coords[occ_mask]
     occ_radii_p = radii[occ_mask] + probe_radius
 
-    q_coords = coords[query_indices]
-    q_r0 = radii[query_indices]
+    q_idx = np.asarray(query_indices, dtype=np.intp)
+    q_coords = coords[q_idx]
+    q_r0 = radii[q_idx]
     q_radii_p = q_r0 + probe_radius
     out = np.zeros(n_query, dtype=np.float64)
 
+    valid_q = np.flatnonzero(q_r0 > 0.0)
+    if valid_q.size == 0:
+        return out
+
+    full_areas = 4.0 * np.pi * (q_radii_p[valid_q] ** 2)
     if len(occ_coords) == 0:
-        valid = q_r0 > 0.0
-        out[valid] = 4.0 * np.pi * (q_radii_p[valid] ** 2)
+        out[valid_q] = full_areas
         return out
 
     # Bounding-box pre-filter keeps work proportional to the interface rather than full complex size.
-    max_reach = float(np.max(q_radii_p) + np.max(occ_radii_p)) + 0.1
-    bb_min = np.min(q_coords, axis=0) - max_reach
-    bb_max = np.max(q_coords, axis=0) + max_reach
+    sub_qc = q_coords[valid_q]
+    sub_rq = q_radii_p[valid_q]
+    max_reach = float(np.max(sub_rq) + np.max(occ_radii_p)) + 0.1
+    bb_min = np.min(sub_qc, axis=0) - max_reach
+    bb_max = np.max(sub_qc, axis=0) + max_reach
     in_box = np.all((occ_coords >= bb_min) & (occ_coords <= bb_max), axis=1)
     occ_coords = occ_coords[in_box]
     occ_radii_p = occ_radii_p[in_box]
 
     if len(occ_coords) == 0:
-        valid = q_r0 > 0.0
-        out[valid] = 4.0 * np.pi * (q_radii_p[valid] ** 2)
+        out[valid_q] = full_areas
         return out
 
-    identity_frame = np.eye(3, dtype=np.float64)
-    for idx, qi in enumerate(query_indices):
-        if q_r0[idx] <= 0.0:
+    if frames is None:
+        sub_fr = np.broadcast_to(np.eye(3, dtype=np.float64), (valid_q.size, 3, 3))
+    elif isinstance(frames, np.ndarray):
+        sub_fr = frames[q_idx[valid_q]]
+    else:
+        sub_fr = np.asarray([frames[int(q_idx[i])] for i in valid_q], dtype=np.float64)
+
+    occ_r2 = occ_radii_p * occ_radii_p
+    o_norm2 = np.sum(occ_coords * occ_coords, axis=-1)
+    q_norm2 = np.sum(sub_qc * sub_qc, axis=-1)
+
+    n_valid = valid_q.size
+    scratch_budget = max(1024, int(max_scratch_bytes))
+    # Cap query chunk so [c_n, len(occ_coords)] distance/reach matrices stay within budget.
+    q_chunk = max(
+        1,
+        min(256, int((scratch_budget // 2) // max(len(occ_coords) * 8, 1))),
+    )
+    for qs in range(0, n_valid, q_chunk):
+        qe = min(qs + q_chunk, n_valid)
+        c_qc = sub_qc[qs:qe]
+        c_rq = sub_rq[qs:qe]
+        c_fr = sub_fr[qs:qe]
+        c_full = full_areas[qs:qe]
+        c_n = qe - qs
+
+        approx_d2 = q_norm2[qs:qe, None] + o_norm2[None, :] - 2.0 * (c_qc @ occ_coords.T)
+        reach = c_rq[:, None] + occ_radii_p[None, :]
+        cand_q, cand_o = np.nonzero(approx_d2 < (reach * reach + 1e-4))
+        if cand_q.size == 0:
+            out[valid_q[qs:qe]] = c_full
             continue
-        rq = float(q_radii_p[idx])
-        qc = q_coords[idx]
-        d_vec = occ_coords - qc
+
+        d_vec = occ_coords[cand_o] - c_qc[cand_q]
         dist2 = np.sum(d_vec * d_vec, axis=-1)
-        reach = rq + occ_radii_p
-        nbrs = (dist2 > 1e-10) & (dist2 < (reach * reach))
-        full_area = 4.0 * np.pi * rq * rq
-        if not np.any(nbrs):
-            out[idx] = full_area
+        r_sum = c_rq[cand_q] + occ_radii_p[cand_o]
+        ok = (dist2 > 1e-10) & (dist2 < (r_sum * r_sum))
+        if not bool(np.any(ok)):
+            out[valid_q[qs:qe]] = c_full
             continue
 
-        nc = occ_coords[nbrs]
-        nr2 = occ_radii_p[nbrs] ** 2
-        neighbor_order = np.argsort(dist2[nbrs])
-        frame = frames[qi] if frames is not None else identity_frame
+        pair_q = cand_q[ok]
+        pair_o = cand_o[ok]
+        d_vec = d_vec[ok]
+        dist2 = dist2[ok]
+        u_all = np.einsum("ei,eij->ej", d_vec, c_fr[pair_q])
+        rq_e = c_rq[pair_q]
+        nr2_e = occ_r2[pair_o]
+        t_all = (rq_e * rq_e + dist2 - nr2_e) / (2.0 * rq_e)
 
-        area_c = _sphere_area(
-            qc, rq, frame, _SASA_SPHERE_COARSE, nc, nr2, neighbor_order, full_area
+        counts = np.bincount(pair_q, minlength=c_n)
+        ends = np.cumsum(counts)
+        starts = ends - counts
+
+        # Stage 1: batched coarse 200-point sphere bounded by neighbor-pair scratch ceiling.
+        area_c = np.empty(c_n, dtype=np.float64)
+        empty_q = np.flatnonzero(counts == 0)
+        if empty_q.size > 0:
+            area_c[empty_q] = c_full[empty_q]
+        nonempty_q = np.flatnonzero(counts > 0)
+        area_c[nonempty_q] = _eval_sphere_batch_direct(
+            c_qc,
+            c_rq,
+            c_fr,
+            c_full,
+            occ_coords,
+            pair_o,
+            u_all,
+            t_all,
+            nr2_e,
+            starts,
+            ends,
+            nonempty_q,
+            _SASA_SPHERE_COARSE,
+            _SASA_SPHERE_COARSE_T,
+            max_scratch_bytes=scratch_budget,
         )
-        if area_c >= 2.0:
-            out[idx] = area_c
+        out[valid_q[qs:qe]] = area_c
+
+        # Stage 2: batched 128-patch bounding-cone culling for borderline/buried (< 2.0 A^2).
+        need_fine = np.flatnonzero((area_c < 2.0) & (counts > 0))
+        if need_fine.size == 0:
             continue
 
-        out[idx] = _sphere_area(
-            qc, rq, frame, _SASA_SPHERE_FINE, nc, nr2, neighbor_order, full_area
-        )
+        f_counts = counts[need_fine]
+        f_ends = np.cumsum(f_counts)
+        f_starts = f_ends - f_counts
+        if need_fine.size == c_n and int(f_ends[-1]) == pair_q.size:
+            f_u, f_t, f_dist2, f_o, f_nr2 = u_all, t_all, dist2, pair_o, nr2_e
+        else:
+            f_idx = np.concatenate([np.arange(starts[q], ends[q]) for q in need_fine])
+            f_u = u_all[f_idx]
+            f_t = t_all[f_idx]
+            f_dist2 = dist2[f_idx]
+            f_o = pair_o[f_idx]
+            f_nr2 = nr2_e[f_idx]
 
+        fine_areas = _eval_fine_sphere_patches_batch(
+            c_qc,
+            c_rq,
+            c_fr,
+            c_full,
+            occ_coords,
+            f_o,
+            f_u,
+            f_t,
+            f_dist2,
+            f_nr2,
+            f_starts,
+            f_ends,
+            need_fine,
+            max_scratch_bytes=scratch_budget,
+        )
+        out[valid_q[qs + need_fine]] = fine_areas
+
+    return out
+
+
+def _vectorized_valid_hbond_mask(
+    d_coords,
+    h_coords,
+    a_coords,
+    base_centers,
+    has_base,
+    *,
+    d_ha_max=2.65,
+    d_da_max=3.60,
+    cos_dha_max=-0.45,
+    cos_bah_max=-0.05,
+):
+    """Vectorized float64 equivalent of ``_is_valid_hbond_geometry`` for candidate pairs."""
+    n = d_coords.shape[0]
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    vec_ha = a_coords - h_coords
+    dist_ha = np.linalg.norm(vec_ha, axis=-1)
+    dist_da = np.linalg.norm(d_coords - a_coords, axis=-1)
+    vec_hd = d_coords - h_coords
+    norm_hd = np.linalg.norm(vec_hd, axis=-1)
+
+    ok = (dist_ha < d_ha_max) & (dist_ha >= 1e-6) & (dist_da < d_da_max) & (norm_hd >= 1e-6)
+    idx_ok = np.flatnonzero(ok)
+    if idx_ok.size == 0:
+        return ok
+
+    cos_dha = np.einsum("ij,ij->i", vec_hd[idx_ok], vec_ha[idx_ok]) / (
+        norm_hd[idx_ok] * dist_ha[idx_ok]
+    )
+    pass_dha = cos_dha <= cos_dha_max
+    ok[idx_ok[~pass_dha]] = False
+    idx_ok = idx_ok[pass_dha]
+    if idx_ok.size == 0:
+        return ok
+
+    sub_has_base = has_base[idx_ok]
+    idx_base = idx_ok[sub_has_base]
+    if idx_base.size > 0:
+        vec_ab = base_centers[idx_base] - a_coords[idx_base]
+        norm_ab = np.linalg.norm(vec_ab, axis=-1)
+        valid_ab = norm_ab > 1e-6
+        if bool(np.any(valid_ab)):
+            idx_chk = idx_base[valid_ab]
+            cos_bah = np.einsum("ij,ij->i", vec_ab[valid_ab], -vec_ha[idx_chk]) / (
+                norm_ab[valid_ab] * dist_ha[idx_chk]
+            )
+            ok[idx_chk[cos_bah > cos_bah_max]] = False
+
+    return ok
+
+
+def _min_dist2_below_threshold(query_coords, partner_coords, r2_thresh):
+    """Return boolean mask ``[Q]`` where ``min_j ||q_i - p_j||^2 < r2_thresh``."""
+    n_q = query_coords.shape[0]
+    if n_q == 0 or partner_coords.shape[0] == 0:
+        return np.zeros(n_q, dtype=bool)
+    r = math.sqrt(float(r2_thresh)) + 0.1
+    bb_min = np.min(query_coords, axis=0) - r
+    bb_max = np.max(query_coords, axis=0) + r
+    in_box = np.all((partner_coords >= bb_min) & (partner_coords <= bb_max), axis=1)
+    p_box = partner_coords[in_box]
+    if p_box.shape[0] == 0:
+        return np.zeros(n_q, dtype=bool)
+
+    q_norm2 = np.einsum("ij,ij->i", query_coords, query_coords)
+    p_norm2 = np.einsum("ij,ij->i", p_box, p_box)
+    out = np.zeros(n_q, dtype=bool)
+    chunk = 256
+    for qs in range(0, n_q, chunk):
+        qe = min(qs + chunk, n_q)
+        approx_d2 = q_norm2[qs:qe, None] + p_norm2[None, :] - 2.0 * (query_coords[qs:qe] @ p_box.T)
+        min_approx = np.min(approx_d2, axis=1)
+        definite_in = min_approx < (r2_thresh - 1e-4)
+        out[qs:qe] = definite_in
+        border = (~definite_in) & (min_approx < (r2_thresh + 1e-4))
+        for rel_i in np.flatnonzero(border):
+            dv = p_box - query_coords[qs + int(rel_i)]
+            out[qs + int(rel_i)] = float(np.min(np.sum(dv * dv, axis=-1))) < r2_thresh
     return out
 
 
@@ -528,6 +1093,7 @@ def _count_buried_unsat_hbonds(
     burial_cutoff_bound=0.01,
     burial_cutoff_apo=0.20,
     interface_radius=10.0,
+    pose_idx=0,
 ):
     """Count ddG-style newly buried unsatisfied polar heavy atoms at the interface.
 
@@ -549,30 +1115,38 @@ def _count_buried_unsat_hbonds(
        (``sasa_apo >= 0.20`` A^2, where apo is ``mask_a`` for target and ``mask_b``
        for binder).
     """
-    coords_np = pose_stack.coords[0].detach().cpu().numpy()
-    block_type_ind = pose_stack.block_type_ind[0].detach().cpu().numpy()
-    block_coord_offset = pose_stack.block_coord_offset[0].detach().cpu().numpy()
-    mask_a_np = mask_a[0].detach().cpu().numpy()
-    mask_b_np = mask_b[0].detach().cpu().numpy()
+    coords_np = np.asarray(pose_stack.coords[pose_idx].detach().cpu().numpy(), dtype=np.float64)
+    block_type_ind = pose_stack.block_type_ind[pose_idx].detach().cpu().numpy()
+    block_coord_offset = pose_stack.block_coord_offset[pose_idx].detach().cpu().numpy()
+    mask_a_np = mask_a[pose_idx].detach().cpu().numpy()
+    mask_b_np = mask_b[pose_idx].detach().cpu().numpy()
     n_blocks = int(block_type_ind.shape[0])
 
     pbt = getattr(pose_stack, "packed_block_types", None)
     active_block_types = pbt.active_block_types if pbt is not None else None
     topo_cache = {}
+    bt_radii_cache = {}
 
     lj_radii_by_type = {
         param.name: float(param.lj_radius)
         for param in sfxn._param_db.scoring.ljlk.atom_type_parameters
     }
+    finite_all = np.all(np.isfinite(coords_np), axis=1)
 
-    all_coords = []
-    all_is_target = []
-    all_is_binder = []
-    all_radii = []
-    all_frames = []
+    coord_chunks = []
+    radii_chunks = []
+    target_chunks = []
+    binder_chunks = []
+    frame_list = []
+    frame_counts = []
     polar_heavy = []  # (flat_heavy_idx, is_binder, [flat_polar_h_indices])
-    all_don_pairs = []  # (flat_d, flat_h, blk)
-    all_accs = []  # (flat_a, [flat_base_indices], blk)
+    all_don_d = []
+    all_don_h = []
+    all_don_blk = []
+    all_acc_a = []
+    all_acc_bases = []
+    all_acc_blk = []
+    flat_cursor = 0
 
     for blk in range(n_blocks):
         bt_id = int(block_type_ind[blk])
@@ -582,105 +1156,187 @@ def _count_buried_unsat_hbonds(
         is_b = bool(mask_b_np[blk])
         if not (is_a or is_b):
             continue
-        bt = _resolve_block_type(pose_stack, active_block_types, block_type_ind, blk)
+        bt = _resolve_block_type(
+            pose_stack, active_block_types, block_type_ind, blk, pose_idx=pose_idx
+        )
         offset = int(block_coord_offset[blk])
-        res_coords = coords_np[offset : offset + bt.n_atoms]
+        n_at = int(bt.n_atoms)
+        res_coords = coords_np[offset : offset + n_at]
+        res_finite = finite_all[offset : offset + n_at]
+
+        bt_key = id(bt)
+        bt_radii = bt_radii_cache.get(bt_key)
+        if bt_radii is None:
+            bt_radii = np.asarray(
+                [lj_radii_by_type.get(atom.atom_type, 1.70) for atom in bt.atoms],
+                dtype=np.float64,
+            )
+            bt_radii_cache[bt_key] = bt_radii
+
         res_frame = _compute_residue_local_frame(bt, res_coords)
-
-        loc_to_flat = {}
-        for loc, atom in enumerate(bt.atoms):
-            xyz = res_coords[loc]
-            if not np.all(np.isfinite(xyz)):
-                continue
-            fi = len(all_coords)
-            loc_to_flat[loc] = fi
-            all_coords.append(xyz)
-            all_is_target.append(is_a)
-            all_is_binder.append(is_b)
-            all_radii.append(lj_radii_by_type.get(atom.atom_type, 1.70))
-            all_frames.append(res_frame)
-
         don_pairs, acc_info = _get_block_type_hbond_topology(bt, topo_cache)
 
-        don_to_hs = {}
-        for d_idx, h_idx in don_pairs:
-            fd = loc_to_flat.get(d_idx)
-            fh = loc_to_flat.get(h_idx)
-            if fd is not None and fh is not None:
-                all_don_pairs.append((fd, fh, blk))
+        if bool(np.all(res_finite)):
+            base = flat_cursor
+            coord_chunks.append(res_coords)
+            radii_chunks.append(bt_radii)
+            target_chunks.append(np.full(n_at, is_a, dtype=bool))
+            binder_chunks.append(np.full(n_at, is_b, dtype=bool))
+            frame_list.append(res_frame)
+            frame_counts.append(n_at)
+            flat_cursor += n_at
+
+            don_to_hs = {}
+            for d_idx, h_idx in don_pairs:
+                fd = base + d_idx
+                fh = base + h_idx
+                all_don_d.append(fd)
+                all_don_h.append(fh)
+                all_don_blk.append(blk)
                 don_to_hs.setdefault(fd, []).append(fh)
-        acc_set = set()
-        for a_idx, base_inds in acc_info:
-            fa = loc_to_flat.get(a_idx)
-            if fa is not None:
-                fbases = [
-                    loc_to_flat[b_idx]
-                    for b_idx in base_inds
-                    if b_idx in loc_to_flat
-                ]
-                all_accs.append((fa, fbases, blk))
+            acc_set = set()
+            for a_idx, base_inds in acc_info:
+                fa = base + a_idx
+                all_acc_a.append(fa)
+                all_acc_bases.append([base + b_idx for b_idx in base_inds])
+                all_acc_blk.append(blk)
                 acc_set.add(fa)
+        else:
+            valid_loc = np.flatnonzero(res_finite)
+            if valid_loc.size == 0:
+                continue
+            n_v = int(valid_loc.size)
+            loc_to_flat = {int(loc): flat_cursor + idx for idx, loc in enumerate(valid_loc)}
+            coord_chunks.append(res_coords[valid_loc])
+            radii_chunks.append(bt_radii[valid_loc])
+            target_chunks.append(np.full(n_v, is_a, dtype=bool))
+            binder_chunks.append(np.full(n_v, is_b, dtype=bool))
+            frame_list.append(res_frame)
+            frame_counts.append(n_v)
+            flat_cursor += n_v
+
+            don_to_hs = {}
+            for d_idx, h_idx in don_pairs:
+                fd = loc_to_flat.get(d_idx)
+                fh = loc_to_flat.get(h_idx)
+                if fd is not None and fh is not None:
+                    all_don_d.append(fd)
+                    all_don_h.append(fh)
+                    all_don_blk.append(blk)
+                    don_to_hs.setdefault(fd, []).append(fh)
+            acc_set = set()
+            for a_idx, base_inds in acc_info:
+                fa = loc_to_flat.get(a_idx)
+                if fa is not None:
+                    fbases = [loc_to_flat[b_idx] for b_idx in base_inds if b_idx in loc_to_flat]
+                    all_acc_a.append(fa)
+                    all_acc_bases.append(fbases)
+                    all_acc_blk.append(blk)
+                    acc_set.add(fa)
+
         for fhvy in sorted(set(don_to_hs.keys()) | acc_set):
             polar_heavy.append((fhvy, is_b, don_to_hs.get(fhvy, [])))
 
-    if not all_coords or not polar_heavy:
+    if flat_cursor == 0 or not polar_heavy:
         return 0
 
-    all_coords_np = np.asarray(all_coords, dtype=np.float64)
-    target_atom_mask = np.asarray(all_is_target, dtype=bool)
-    binder_atom_mask = np.asarray(all_is_binder, dtype=bool)
-    all_radii_np = np.asarray(all_radii, dtype=np.float64)
+    all_coords_np = np.concatenate(coord_chunks, axis=0)
+    target_atom_mask = np.concatenate(target_chunks, axis=0)
+    binder_atom_mask = np.concatenate(binder_chunks, axis=0)
+    all_radii_np = np.concatenate(radii_chunks, axis=0)
 
     if not bool(np.any(target_atom_mask)) or not bool(np.any(binder_atom_mask)):
         return 0
 
     # 1. Identify all satisfied polar heavy atoms in the bound complex (intra- or inter-chain).
     satisfied_heavy = set()
-    if all_don_pairs and all_accs:
-        don_h_coords = all_coords_np[[fh for _, fh, _ in all_don_pairs]]
-        acc_coords = all_coords_np[[fa for fa, _, _ in all_accs]]
-        # Process donor hydrogens in chunks to bound peak memory on very large complexes.
+    if all_don_d and all_acc_a:
+        don_d_arr = np.asarray(all_don_d, dtype=np.intp)
+        don_h_arr = np.asarray(all_don_h, dtype=np.intp)
+        don_blk_arr = np.asarray(all_don_blk, dtype=np.int64)
+        acc_a_arr = np.asarray(all_acc_a, dtype=np.intp)
+        acc_blk_arr = np.asarray(all_acc_blk, dtype=np.int64)
+
+        don_h_coords = all_coords_np[don_h_arr]
+        acc_coords = all_coords_np[acc_a_arr]
+        acc_base_centers = np.zeros((len(all_acc_a), 3), dtype=np.float64)
+        acc_has_base = np.zeros(len(all_acc_a), dtype=bool)
+        for j, fbases in enumerate(all_acc_bases):
+            if fbases:
+                acc_has_base[j] = True
+                if len(fbases) == 1:
+                    acc_base_centers[j] = all_coords_np[fbases[0]]
+                else:
+                    acc_base_centers[j] = np.mean(all_coords_np[fbases], axis=0)
+
+        h_norm2 = np.einsum("ij,ij->i", don_h_coords, don_h_coords)
+        a_norm2 = np.einsum("ij,ij->i", acc_coords, acc_coords)
+        r2_ha = 2.65 * 2.65
         chunk_size = 512
-        for start in range(0, len(all_don_pairs), chunk_size):
-            end = min(start + chunk_size, len(all_don_pairs))
-            diff = don_h_coords[start:end, None, :] - acc_coords[None, :, :]
-            dist2 = np.sum(diff * diff, axis=-1)
-            ii, jj = np.where(dist2 < (2.65 * 2.65))
-            for rel_i, j in zip(ii, jj):
-                fd, fh, blk_d = all_don_pairs[start + int(rel_i)]
-                fa, fbases, blk_a = all_accs[int(j)]
-                # Rosetta beta_nov16 defaults to exclude_intra_res_protein=true in HBondSet;
-                # empirical 101-complex calibration confirms excluding blk_d == blk_a matches
-                # PyRosetta better (MAE 0.257 vs 0.267, r 0.911 vs 0.907).
-                if blk_d == blk_a:
-                    continue
-                base_coords = all_coords_np[fbases] if fbases else None
-                if _is_valid_hbond_geometry(
-                    all_coords_np[fd],
-                    all_coords_np[fh],
-                    all_coords_np[fa],
-                    base_coords=base_coords,
-                    d_ha_max=2.65,
-                    d_da_max=3.60,
-                    cos_dha_max=-0.45,
-                    cos_bah_max=-0.05,
-                ):
-                    satisfied_heavy.add(fd)
-                    satisfied_heavy.add(fa)
+        for start in range(0, len(all_don_d), chunk_size):
+            end = min(start + chunk_size, len(all_don_d))
+            approx_d2 = (
+                h_norm2[start:end, None]
+                + a_norm2[None, :]
+                - 2.0 * (don_h_coords[start:end] @ acc_coords.T)
+            )
+            rel_i, j = np.nonzero(approx_d2 < (r2_ha + 1e-4))
+            if rel_i.size == 0:
+                continue
+            i_abs = rel_i + start
+            # Rosetta beta_nov16 defaults to exclude_intra_res_protein=true in HBondSet.
+            inter_res = don_blk_arr[i_abs] != acc_blk_arr[j]
+            if not bool(np.any(inter_res)):
+                continue
+            i_abs = i_abs[inter_res]
+            j = j[inter_res]
+            fd_cand = don_d_arr[i_abs]
+            fh_cand = don_h_arr[i_abs]
+            fa_cand = acc_a_arr[j]
+            valid_hb = _vectorized_valid_hbond_mask(
+                all_coords_np[fd_cand],
+                all_coords_np[fh_cand],
+                all_coords_np[fa_cand],
+                acc_base_centers[j],
+                acc_has_base[j],
+                d_ha_max=2.65,
+                d_da_max=3.60,
+                cos_dha_max=-0.45,
+                cos_bah_max=-0.05,
+            )
+            if bool(np.any(valid_hb)):
+                satisfied_heavy.update(fd_cand[valid_hb].tolist())
+                satisfied_heavy.update(fa_cand[valid_hb].tolist())
 
     # 2. Restrict burial checks to unsatisfied polar heavy atoms near the partner chain.
     target_coords = all_coords_np[target_atom_mask]
     binder_coords = all_coords_np[binder_atom_mask]
     iface_r2 = float(interface_radius) ** 2
 
+    unsat_target_items = []
+    unsat_binder_items = []
+    for item in polar_heavy:
+        if item[0] in satisfied_heavy:
+            continue
+        if item[1]:
+            unsat_binder_items.append(item)
+        else:
+            unsat_target_items.append(item)
+
     unsat_candidates = []
     bound_query_set = set()
-    for fhvy, is_binder, fhs in polar_heavy:
-        if fhvy in satisfied_heavy:
+    for items, partner_coords in (
+        (unsat_target_items, binder_coords),
+        (unsat_binder_items, target_coords),
+    ):
+        if not items:
             continue
-        partner_coords = target_coords if is_binder else binder_coords
-        d_vec = partner_coords - all_coords_np[fhvy]
-        if float(np.min(np.sum(d_vec * d_vec, axis=-1))) < iface_r2:
+        q_idx_arr = np.asarray([it[0] for it in items], dtype=np.intp)
+        near_mask = _min_dist2_below_threshold(
+            all_coords_np[q_idx_arr], partner_coords, iface_r2
+        )
+        for k in np.flatnonzero(near_mask):
+            fhvy, is_binder, fhs = items[int(k)]
             unsat_candidates.append((fhvy, is_binder, fhs))
             bound_query_set.add(fhvy)
             for fh in fhs:
@@ -688,6 +1344,12 @@ def _count_buried_unsat_hbonds(
 
     if not unsat_candidates:
         return 0
+
+    all_frames_arr = np.repeat(
+        np.asarray(frame_list, dtype=np.float64),
+        np.asarray(frame_counts, dtype=np.intp),
+        axis=0,
+    )
 
     # 3. Compute bound SASA for unsatisfied interface polar atoms (heavy + attached polar H).
     bound_query = sorted(bound_query_set)
@@ -697,7 +1359,7 @@ def _count_buried_unsat_hbonds(
         all_radii_np,
         probe_radius=probe_radius,
         occluder_mask=None,
-        frames=all_frames,
+        frames=all_frames_arr,
     )
     sasa_bound_map = dict(zip(bound_query, sasa_bound_arr))
 
@@ -726,7 +1388,7 @@ def _count_buried_unsat_hbonds(
             all_radii_np,
             probe_radius=probe_radius,
             occluder_mask=target_atom_mask,
-            frames=all_frames,
+            frames=all_frames_arr,
         )
         for fi, val in zip(q_target, s_target):
             sasa_apo_map[fi] = float(val)
@@ -738,7 +1400,7 @@ def _count_buried_unsat_hbonds(
             all_radii_np,
             probe_radius=probe_radius,
             occluder_mask=binder_atom_mask,
-            frames=all_frames,
+            frames=all_frames_arr,
         )
         for fi, val in zip(q_binder, s_binder):
             sasa_apo_map[fi] = float(val)
@@ -752,14 +1414,14 @@ def _count_buried_unsat_hbonds(
     return int(unsat_count)
 
 
-def _find_interchain_covalent_links(pose_stack, mask_a, mask_b):
+def _find_interchain_covalent_links(pose_stack, mask_a, mask_b, pose_idx=0):
     """Return sorted list of ``(blk_a, blk_b)`` covalent connections crossing ``mask_a <-> mask_b``."""
     inter_conns = getattr(pose_stack, "inter_residue_connections", None)
     if inter_conns is None:
         return []
-    partners = inter_conns[0, :, :, 0].detach().cpu().numpy()
-    ma_np = mask_a[0].detach().cpu().numpy()
-    mb_np = mask_b[0].detach().cpu().numpy()
+    partners = inter_conns[pose_idx, :, :, 0].detach().cpu().numpy()
+    ma_np = mask_a[pose_idx].detach().cpu().numpy()
+    mb_np = mask_b[pose_idx].detach().cpu().numpy()
     n_blocks = int(partners.shape[0])
     links = set()
     for blk in range(n_blocks):
@@ -772,11 +1434,11 @@ def _find_interchain_covalent_links(pose_stack, mask_a, mask_b):
     return sorted(links)
 
 
-def _interface_residue_masks(pair_total, mask_a, mask_b, threshold=0.05):
+def _interface_residue_masks(pair_total, mask_a, mask_b, threshold=0.05, pose_idx=0):
     """Return ``(if_a, if_b)`` boolean masks over ``mask_a``/``mask_b`` residues with cross-energy > threshold."""
-    pair0 = pair_total[0]
-    a_mask = mask_a[0]
-    b_mask = mask_b[0]
+    pair0 = pair_total[pose_idx]
+    a_mask = mask_a[pose_idx]
+    b_mask = mask_b[pose_idx]
     cross_ab = pair0[a_mask][:, b_mask].abs() + pair0[b_mask][:, a_mask].abs().T
     return cross_ab.sum(dim=1) > threshold, cross_ab.sum(dim=0) > threshold
 
@@ -831,12 +1493,8 @@ def _compute_monomer_separated_dg(
                     ps_binder, sfxn, pack_mask=if_b.unsqueeze(0), seed=int(seed)
                 )
 
-        e_target = float(
-            sfxn.render_whole_pose_scoring_module(ps_target)(ps_target.coords).sum().item()
-        )
-        e_binder = float(
-            sfxn.render_whole_pose_scoring_module(ps_binder)(ps_binder.coords).sum().item()
-        )
+        e_target = float(_score_pose_stack_total_energies(ps_target, sfxn)[0].item())
+        e_binder = float(_score_pose_stack_total_energies(ps_binder, sfxn)[0].item())
         e_sep = float(e_target + e_binder)
         interface_dG = float(e_bound - e_sep)
         if not (
@@ -874,6 +1532,21 @@ def _repack_pose(pose_stack, sfxn, pack_mask=None, seed=0):
     return tmol.pack_rotamers(pose_stack, sfxn, task, verbose=False, seed=seed)
 
 
+def _score_pose_stack_total_energies(pose_stack, sfxn):
+    """Return ``[n_poses]`` weighted total energies for ``pose_stack``.
+
+    On CPU (including Apple Silicon with MPS offload), ``render_block_pair_scoring_module``
+    evaluates all standard beta2016 terms directly on host in ~3-15 ms instead of paying
+    ~40 ms of one-shot ``to_mps()`` transfer/setup overhead inside
+    ``render_whole_pose_scoring_module``. On CUDA, ``render_whole_pose_scoring_module``
+    already executes on GPU without transfer overhead.
+    """
+    if pose_stack.device.type == "cpu" and float(sfxn.get_weight(tmol.ScoreType.constraint)) == 0.0:
+        bpm = sfxn.render_block_pair_scoring_module(pose_stack)
+        return bpm(pose_stack.coords, sum_terms=True, apply_weights=True).sum(dim=(-2, -1))
+    return sfxn.render_whole_pose_scoring_module(pose_stack)(pose_stack.coords)
+
+
 def _compute_separated_dg(
     pose_stack,
     sfxn,
@@ -899,9 +1572,41 @@ def _compute_separated_dg(
         if bool(if_mask.any()):
             sep_pose = _repack_pose(sep_pose, sfxn, pack_mask=if_mask, seed=seed)
 
-    sep_scorer = sfxn.render_whole_pose_scoring_module(sep_pose)
-    e_sep = float(sep_scorer(sep_pose.coords).sum().item())
+    e_sep = float(_score_pose_stack_total_energies(sep_pose, sfxn).sum().item())
     return float(e_bound - e_sep), e_sep
+
+
+def _compute_separated_dg_batch(
+    pose_stack,
+    sfxn,
+    e_bound_list,
+    pair_total,
+    mask_a,
+    mask_b,
+    pack_separated=True,
+    seed=0,
+):
+    """Batched ``E_bound - E_separated`` across a multi-pose ``PoseStack``."""
+    n_poses = int(pose_stack.n_poses)
+    sep_pose = pose_stack.clone()
+    coord_mask_b = res_mask_to_coord_mask(sep_pose, mask_b)
+    shifted_coords = sep_pose.coords.clone()
+    shifted_coords[coord_mask_b, 0] += 500.0
+    sep_pose.coords = shifted_coords
+
+    if pack_separated:
+        if_mask = torch.zeros_like(mask_a)
+        for i in range(n_poses):
+            if_a, if_b = _interface_residue_masks(pair_total, mask_a, mask_b, pose_idx=i)
+            if_mask[i, mask_a[i]] = if_a
+            if_mask[i, mask_b[i]] = if_b
+        if bool(if_mask.any()):
+            sep_pose = _repack_pose(sep_pose, sfxn, pack_mask=if_mask, seed=seed)
+
+    e_sep_vec = _score_pose_stack_total_energies(sep_pose, sfxn)
+    e_sep_list = [float(v) for v in e_sep_vec.tolist()]
+    dg_list = [float(eb - es) for eb, es in zip(e_bound_list, e_sep_list)]
+    return dg_list, e_sep_list
 
 
 def _run_fast_relax_stack(
@@ -969,33 +1674,90 @@ def run_tmol_relax(
     constraint_weight=1.0,
     device=None,
     verbose=False,
+    mps_offload=None,
 ):
     """Relax ``input_pdb`` via tmol FastRelax (KinematicRelaxMinimizer) and save ``output_pdb``."""
-    t0 = time.perf_counter()
-    torch_device = select_tmol_device(device)
-    pose_stack = tmol.pose_stack_from_file(str(input_pdb), torch_device)
-    sfxn = _get_clean_beta2016_score_function(torch_device)
+    with _mps_offload_override(mps_offload):
+        t0 = time.perf_counter()
+        torch_device = select_tmol_device(device)
+        pose_stack = tmol.pose_stack_from_file(str(input_pdb), torch_device)
+        sfxn = _get_clean_beta2016_score_function(torch_device)
 
-    relaxed_pose, initial_energies, final_energies, _ = _run_fast_relax_stack(
-        pose_stack,
-        sfxn,
-        num_repeats=num_repeats,
-        constrain_coords=constrain_coords,
-        constraint_weight=constraint_weight,
-        verbose=verbose,
-    )
+        relaxed_pose, initial_energies, final_energies, _ = _run_fast_relax_stack(
+            pose_stack,
+            sfxn,
+            num_repeats=num_repeats,
+            constrain_coords=constrain_coords,
+            constraint_weight=constraint_weight,
+            verbose=verbose,
+        )
 
-    tmol.file_from_pose_stack(relaxed_pose, str(output_pdb), format="pdb")
-    elapsed = time.perf_counter() - t0
-    return {
-        "device": torch_device.type,
-        "mps_offload": torch_device.type == "cpu" and mps_offload_active(),
-        "minimizer_type": "kinematic",
-        "num_repeats": int(num_repeats),
-        "initial_energy": initial_energies[0],
-        "final_energy": final_energies[0],
-        "relax_seconds": elapsed,
-    }
+        tmol.file_from_pose_stack(relaxed_pose, str(output_pdb), format="pdb")
+        elapsed = time.perf_counter() - t0
+        return {
+            "device": torch_device.type,
+            "mps_offload": torch_device.type == "cpu" and mps_offload_active(),
+            "minimizer_type": "kinematic",
+            "num_repeats": int(num_repeats),
+            "initial_energy": initial_energies[0],
+            "final_energy": final_energies[0],
+            "relax_seconds": elapsed,
+        }
+
+
+def _query_cuda_device_vram_gib(torch_device):
+    """Return total CUDA VRAM in GiB for ``torch_device``, or None if unavailable."""
+    if torch_device is None or torch_device.type != "cuda":
+        return None
+    try:
+        props = torch.cuda.get_device_properties(torch_device)
+        total_bytes = getattr(props, "total_memory", 0)
+        if total_bytes and total_bytes > 0:
+            return float(total_bytes) / (1024.0 ** 3)
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_relax_batch_size(torch_device=None, max_batch_size=None):
+    """Resolve PoseStack chunk size for ``run_tmol_relax_batch``.
+
+    Precedence:
+    1. Explicit ``max_batch_size`` argument.
+    2. ``FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE`` environment variable.
+    3. Default ``4`` on Apple Silicon unified memory or CUDA GPUs with ``>= 40 GiB``
+       VRAM; ``2`` on CUDA GPUs with ``< 40 GiB`` VRAM or unknown VRAM/platform.
+    """
+    if max_batch_size is not None:
+        val = int(max_batch_size)
+        if val < 1:
+            raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size!r}")
+        return val
+
+    raw_env = os.environ.get("FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE", "").strip()
+    if raw_env:
+        try:
+            val = int(raw_env)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE={raw_env!r}; expected positive integer"
+            ) from exc
+        if val < 1:
+            raise ValueError(
+                f"FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE must be >= 1, got {raw_env!r}"
+            )
+        return val
+
+    if torch_device is not None and torch_device.type == "cuda":
+        vram_gib = _query_cuda_device_vram_gib(torch_device)
+        if vram_gib is not None and vram_gib >= CUDA_LARGE_VRAM_THRESHOLD_GIB:
+            return DEFAULT_RELAX_BATCH_CHUNK_SIZE_LARGE
+        return DEFAULT_RELAX_BATCH_CHUNK_SIZE_SMALL_CUDA
+
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        return DEFAULT_RELAX_BATCH_CHUNK_SIZE_LARGE
+
+    return DEFAULT_RELAX_BATCH_CHUNK_SIZE_SMALL_CUDA
 
 
 def run_tmol_relax_batch(
@@ -1006,15 +1768,21 @@ def run_tmol_relax_batch(
     constraint_weight=1.0,
     device=None,
     verbose=False,
+    mps_offload=None,
+    max_batch_size=None,
 ):
-    """Relax a batch of PDBs together in one vectorized tmol PoseStack."""
+    """Relax a batch of PDBs in bounded-size vectorized tmol PoseStack chunks."""
     if len(input_pdbs) != len(output_pdbs):
         raise ValueError(
             f"Mismatched batch lengths: {len(input_pdbs)} inputs vs {len(output_pdbs)} outputs"
         )
     if not input_pdbs:
         raise ValueError("input_pdbs must not be empty")
+    if max_batch_size is not None and int(max_batch_size) < 1:
+        raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size!r}")
     if len(input_pdbs) == 1:
+        # Validate env override even on single-pose batches for consistent error handling.
+        _resolve_relax_batch_size(None, max_batch_size=max_batch_size)
         res = run_tmol_relax(
             input_pdbs[0],
             output_pdbs[0],
@@ -1023,6 +1791,7 @@ def run_tmol_relax_batch(
             constraint_weight=constraint_weight,
             device=device,
             verbose=verbose,
+            mps_offload=mps_offload,
         )
         return {
             "device": res["device"],
@@ -1035,35 +1804,63 @@ def run_tmol_relax_batch(
             "relax_seconds": res["relax_seconds"],
         }
 
-    t0 = time.perf_counter()
-    torch_device = select_tmol_device(device)
-    single_poses = [tmol.pose_stack_from_file(str(p), torch_device) for p in input_pdbs]
-    batch_pose = PoseStackBuilder.from_poses(single_poses, torch_device)
-    sfxn = _get_clean_beta2016_score_function(torch_device)
+    with _mps_offload_override(mps_offload):
+        t0 = time.perf_counter()
+        torch_device = select_tmol_device(device)
+        chunk_limit = _resolve_relax_batch_size(torch_device, max_batch_size=max_batch_size)
+        sfxn = _get_clean_beta2016_score_function(torch_device)
+        mps_flag = torch_device.type == "cpu" and mps_offload_active()
+        initial_energies = []
+        final_energies = []
 
-    relaxed_batch, initial_energies, final_energies, _ = _run_fast_relax_stack(
-        batch_pose,
-        sfxn,
-        num_repeats=num_repeats,
-        constrain_coords=constrain_coords,
-        constraint_weight=constraint_weight,
-        verbose=verbose,
-    )
+        for chunk_start in range(0, len(input_pdbs), chunk_limit):
+            chunk_in = list(input_pdbs[chunk_start : chunk_start + chunk_limit])
+            chunk_out = list(output_pdbs[chunk_start : chunk_start + chunk_limit])
+            if len(chunk_in) == 1:
+                pose_stack = tmol.pose_stack_from_file(str(chunk_in[0]), torch_device)
+                relaxed_pose, init_e, final_e, _ = _run_fast_relax_stack(
+                    pose_stack,
+                    sfxn,
+                    num_repeats=num_repeats,
+                    constrain_coords=constrain_coords,
+                    constraint_weight=constraint_weight,
+                    verbose=verbose,
+                )
+                tmol.file_from_pose_stack(relaxed_pose, str(chunk_out[0]), format="pdb")
+                initial_energies.extend(init_e)
+                final_energies.extend(final_e)
+                del pose_stack, relaxed_pose
+            else:
+                single_poses = [tmol.pose_stack_from_file(str(p), torch_device) for p in chunk_in]
+                batch_pose = PoseStackBuilder.from_poses(single_poses, torch_device)
+                relaxed_batch, init_e, final_e, _ = _run_fast_relax_stack(
+                    batch_pose,
+                    sfxn,
+                    num_repeats=num_repeats,
+                    constrain_coords=constrain_coords,
+                    constraint_weight=constraint_weight,
+                    verbose=verbose,
+                )
+                for idx, out_pdb in enumerate(chunk_out):
+                    tmol.file_from_pose_stack(relaxed_batch.split(idx), str(out_pdb), format="pdb")
+                initial_energies.extend(init_e)
+                final_energies.extend(final_e)
+                del single_poses, batch_pose, relaxed_batch
 
-    for idx, out_pdb in enumerate(output_pdbs):
-        tmol.file_from_pose_stack(relaxed_batch.split(idx), str(out_pdb), format="pdb")
+            if chunk_start + chunk_limit < len(input_pdbs):
+                _release_device_cache()
 
-    elapsed = time.perf_counter() - t0
-    return {
-        "device": torch_device.type,
-        "mps_offload": torch_device.type == "cpu" and mps_offload_active(),
-        "minimizer_type": "kinematic",
-        "num_repeats": int(num_repeats),
-        "n_poses": len(input_pdbs),
-        "initial_energies": initial_energies,
-        "final_energies": final_energies,
-        "relax_seconds": elapsed,
-    }
+        elapsed = time.perf_counter() - t0
+        return {
+            "device": torch_device.type,
+            "mps_offload": mps_flag,
+            "minimizer_type": "kinematic",
+            "num_repeats": int(num_repeats),
+            "n_poses": len(input_pdbs),
+            "initial_energies": initial_energies,
+            "final_energies": final_energies,
+            "relax_seconds": elapsed,
+        }
 
 
 def run_tmol_score(
@@ -1074,100 +1871,315 @@ def run_tmol_score(
     hbond_energy_cutoff=-0.1,
     device=None,
     seed=0,
+    mps_offload=None,
 ):
     """Score binder energy, separated interface dG, interface H-bonds, and buried unsat H-bonds via tmol."""
-    t0 = time.perf_counter()
-    torch_device = select_tmol_device(device)
-    pose_stack = tmol.pose_stack_from_file(
-        str(pdb_file),
-        torch_device,
-        no_optH=True,
-        packer_seed=int(seed),
-    )
-    sfxn = _get_clean_beta2016_score_function(torch_device)
-
-    e_bound = float(
-        sfxn.render_whole_pose_scoring_module(pose_stack)(pose_stack.coords).sum().item()
-    )
-    if not math.isfinite(e_bound):
-        raise RuntimeError(f"Non-finite tmol complex score: {e_bound}")
-
-    bpm = sfxn.render_block_pair_scoring_module(pose_stack)
-    pair_terms = bpm(pose_stack.coords, sum_terms=False, apply_weights=True)
-    pair_total = pair_terms.sum(dim=0)
-
-    mask_a, mask_b = _resolve_chain_masks(
-        pose_stack, binder_chain=binder_chain, target_chain=target_chain
-    )
-    per_res = per_residue_block_pair_energies(pair_total)
-    binder_score = float(per_res[mask_b].sum().item())
-    if not math.isfinite(binder_score):
-        raise RuntimeError(f"Non-finite tmol binder_score: {binder_score}")
-
-    interchain_links = _find_interchain_covalent_links(pose_stack, mask_a, mask_b)
-    if interchain_links:
-        print(
-            f"[tmol-Score] WARN: Interchain covalent bond (e.g. disulfide) crosses "
-            f"binder-target interface ({interchain_links}); scoring unbound chains "
-            "separately instead of 500 A rigid translation.",
-            file=sys.stderr,
+    with _mps_offload_override(mps_offload):
+        t0 = time.perf_counter()
+        torch_device = select_tmol_device(device)
+        pose_stack = tmol.pose_stack_from_file(
+            str(pdb_file),
+            torch_device,
+            no_optH=True,
+            packer_seed=int(seed),
         )
-        interface_dG, e_sep = _compute_monomer_separated_dg(
-            pdb_file,
-            binder_chain,
-            sfxn,
-            e_bound,
-            pair_total,
-            mask_a,
-            mask_b,
-            pack_separated=bool(pack_separated),
-            seed=int(seed),
-            torch_device=torch_device,
+        sfxn = _get_clean_beta2016_score_function(torch_device)
+
+        bpm = sfxn.render_block_pair_scoring_module(pose_stack)
+        pair_terms = bpm(pose_stack.coords, sum_terms=False, apply_weights=True)
+        pair_total = pair_terms.sum(dim=0)
+        e_bound = float(pair_total.sum().item())
+        if not math.isfinite(e_bound):
+            raise RuntimeError(f"Non-finite tmol complex score: {e_bound}")
+
+        mask_a, mask_b = _resolve_chain_masks(
+            pose_stack, binder_chain=binder_chain, target_chain=target_chain
         )
-    else:
-        interface_dG, e_sep = _compute_separated_dg(
+        per_res = per_residue_block_pair_energies(pair_total)
+        binder_score = float(per_res[mask_b].sum().item())
+        if not math.isfinite(binder_score):
+            raise RuntimeError(f"Non-finite tmol binder_score: {binder_score}")
+
+        interchain_links = _find_interchain_covalent_links(pose_stack, mask_a, mask_b)
+        if interchain_links:
+            print(
+                f"[tmol-Score] WARN: Interchain covalent bond (e.g. disulfide) crosses "
+                f"binder-target interface ({interchain_links}); scoring unbound chains "
+                "separately instead of 500 A rigid translation.",
+                file=sys.stderr,
+            )
+            interface_dG, e_sep = _compute_monomer_separated_dg(
+                pdb_file,
+                binder_chain,
+                sfxn,
+                e_bound,
+                pair_total,
+                mask_a,
+                mask_b,
+                pack_separated=bool(pack_separated),
+                seed=int(seed),
+                torch_device=torch_device,
+            )
+        else:
+            interface_dG, e_sep = _compute_separated_dg(
+                pose_stack,
+                sfxn,
+                e_bound,
+                pair_total,
+                mask_a,
+                mask_b,
+                pack_separated=bool(pack_separated),
+                seed=int(seed),
+            )
+            if not math.isfinite(e_sep):
+                raise RuntimeError(f"Non-finite tmol separated_energy: {e_sep}")
+            if not math.isfinite(interface_dG):
+                raise RuntimeError(f"Non-finite tmol interface_dG: {interface_dG}")
+
+        interface_hbonds = _count_interface_hbonds(
             pose_stack,
             sfxn,
-            e_bound,
-            pair_total,
+            pair_terms,
             mask_a,
             mask_b,
-            pack_separated=bool(pack_separated),
-            seed=int(seed),
+            cutoff=float(hbond_energy_cutoff),
         )
-        if not math.isfinite(e_sep):
-            raise RuntimeError(f"Non-finite tmol separated_energy: {e_sep}")
-        if not math.isfinite(interface_dG):
-            raise RuntimeError(f"Non-finite tmol interface_dG: {interface_dG}")
+        interface_delta_unsat_hbonds = _count_buried_unsat_hbonds(
+            pose_stack,
+            sfxn,
+            mask_a,
+            mask_b,
+        )
 
-    interface_hbonds = _count_interface_hbonds(
-        pose_stack,
-        sfxn,
-        pair_terms,
-        mask_a,
-        mask_b,
-        cutoff=float(hbond_energy_cutoff),
-    )
-    interface_delta_unsat_hbonds = _count_buried_unsat_hbonds(
-        pose_stack,
-        sfxn,
-        mask_a,
-        mask_b,
-    )
+        elapsed = time.perf_counter() - t0
+        return {
+            "device": torch_device.type,
+            "mps_offload": torch_device.type == "cpu" and mps_offload_active(),
+            "bound_energy": e_bound,
+            "separated_energy": e_sep,
+            "binder_score": binder_score,
+            "interface_dG": interface_dG,
+            "interface_interface_hbonds": interface_hbonds,
+            "interface_delta_unsat_hbonds": int(interface_delta_unsat_hbonds),
+            "interchain_covalent_links": len(interchain_links),
+            "score_seconds": elapsed,
+        }
 
-    elapsed = time.perf_counter() - t0
-    return {
-        "device": torch_device.type,
-        "mps_offload": torch_device.type == "cpu" and mps_offload_active(),
-        "bound_energy": e_bound,
-        "separated_energy": e_sep,
-        "binder_score": binder_score,
-        "interface_dG": interface_dG,
-        "interface_interface_hbonds": interface_hbonds,
-        "interface_delta_unsat_hbonds": int(interface_delta_unsat_hbonds),
-        "interchain_covalent_links": len(interchain_links),
-        "score_seconds": elapsed,
-    }
+
+def run_tmol_score_batch(
+    pdb_files,
+    binder_chain="B",
+    target_chain="A",
+    pack_separated=True,
+    hbond_energy_cutoff=-0.1,
+    device=None,
+    seed=0,
+    max_batch_size=DEFAULT_SCORE_BATCH_CHUNK_SIZE,
+    mps_offload=None,
+):
+    """Score a batch of PDBs in bounded-size PoseStack chunks (default <=8 poses/chunk).
+
+    Vectorizes bound block-pair scoring, separated interface repacking, and separated
+    scoring across each chunk while preserving exact single-pose semantics (including
+    monomer-separated fallback for any pose containing an interchain covalent link).
+    """
+    if not pdb_files:
+        raise ValueError("pdb_files must not be empty")
+    chunk_limit = int(max_batch_size)
+    if chunk_limit < 1:
+        raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size!r}")
+
+    if len(pdb_files) == 1:
+        single = run_tmol_score(
+            pdb_files[0],
+            binder_chain=binder_chain,
+            target_chain=target_chain,
+            pack_separated=pack_separated,
+            hbond_energy_cutoff=hbond_energy_cutoff,
+            device=device,
+            seed=seed,
+            mps_offload=mps_offload,
+        )
+        return {
+            "device": single["device"],
+            "mps_offload": single["mps_offload"],
+            "n_poses": 1,
+            "results": [single],
+            "score_seconds": single["score_seconds"],
+        }
+
+    with _mps_offload_override(mps_offload):
+        t0 = time.perf_counter()
+        torch_device = select_tmol_device(device)
+        sfxn = _get_clean_beta2016_score_function(torch_device)
+        mps_flag = torch_device.type == "cpu" and mps_offload_active()
+        all_results = []
+
+        for chunk_start in range(0, len(pdb_files), chunk_limit):
+            chunk_pdbs = list(pdb_files[chunk_start : chunk_start + chunk_limit])
+            t_chunk = time.perf_counter()
+            if len(chunk_pdbs) == 1:
+                all_results.append(
+                    run_tmol_score(
+                        chunk_pdbs[0],
+                        binder_chain=binder_chain,
+                        target_chain=target_chain,
+                        pack_separated=pack_separated,
+                        hbond_energy_cutoff=hbond_energy_cutoff,
+                        device=device,
+                        seed=seed,
+                        mps_offload=None,
+                    )
+                )
+                continue
+
+            single_poses = [
+                tmol.pose_stack_from_file(
+                    str(p),
+                    torch_device,
+                    no_optH=True,
+                    packer_seed=int(seed),
+                )
+                for p in chunk_pdbs
+            ]
+            batch_pose = PoseStackBuilder.from_poses(single_poses, torch_device)
+            n_chunk = len(chunk_pdbs)
+
+            bpm = sfxn.render_block_pair_scoring_module(batch_pose)
+            pair_terms = bpm(batch_pose.coords, sum_terms=False, apply_weights=True)
+            pair_total = pair_terms.sum(dim=0)
+            e_bound_list = [float(v) for v in pair_total.sum(dim=(-2, -1)).tolist()]
+            for eb in e_bound_list:
+                if not math.isfinite(eb):
+                    raise RuntimeError(f"Non-finite tmol complex score: {eb}")
+
+            mask_a, mask_b = _resolve_chain_masks(
+                batch_pose, binder_chain=binder_chain, target_chain=target_chain
+            )
+            per_res = per_residue_block_pair_energies(pair_total)
+            binder_scores = [float(v) for v in (per_res * mask_b).sum(dim=-1).tolist()]
+            for bs in binder_scores:
+                if not math.isfinite(bs):
+                    raise RuntimeError(f"Non-finite tmol binder_score: {bs}")
+
+            links_per_pose = [
+                _find_interchain_covalent_links(batch_pose, mask_a, mask_b, pose_idx=i)
+                for i in range(n_chunk)
+            ]
+            normal_indices = [i for i, links in enumerate(links_per_pose) if not links]
+            covalent_indices = [i for i, links in enumerate(links_per_pose) if links]
+
+            dg_per_pose = [None] * n_chunk
+            esep_per_pose = [None] * n_chunk
+
+            if normal_indices:
+                if len(normal_indices) == n_chunk:
+                    norm_pose = batch_pose
+                    norm_eb = e_bound_list
+                    norm_pt = pair_total
+                    norm_ma = mask_a
+                    norm_mb = mask_b
+                else:
+                    norm_pose = PoseStackBuilder.from_poses(
+                        [single_poses[i] for i in normal_indices], torch_device
+                    )
+                    norm_eb = [e_bound_list[i] for i in normal_indices]
+                    norm_idx_t = torch.as_tensor(normal_indices, dtype=torch.long, device=torch_device)
+                    norm_width = int(norm_pose.max_n_blocks)
+                    norm_pt = pair_total.index_select(0, norm_idx_t)[:, :norm_width, :norm_width]
+                    norm_ma, norm_mb = _resolve_chain_masks(
+                        norm_pose, binder_chain=binder_chain, target_chain=target_chain
+                    )
+
+                norm_dgs, norm_eseps = _compute_separated_dg_batch(
+                    norm_pose,
+                    sfxn,
+                    norm_eb,
+                    norm_pt,
+                    norm_ma,
+                    norm_mb,
+                    pack_separated=bool(pack_separated),
+                    seed=int(seed),
+                )
+                for local_k, pose_i in enumerate(normal_indices):
+                    es = norm_eseps[local_k]
+                    dg = norm_dgs[local_k]
+                    if not math.isfinite(es):
+                        raise RuntimeError(f"Non-finite tmol separated_energy: {es}")
+                    if not math.isfinite(dg):
+                        raise RuntimeError(f"Non-finite tmol interface_dG: {dg}")
+                    dg_per_pose[pose_i] = dg
+                    esep_per_pose[pose_i] = es
+
+            for pose_i in covalent_indices:
+                print(
+                    f"[tmol-Score] WARN: Interchain covalent bond (e.g. disulfide) crosses "
+                    f"binder-target interface ({links_per_pose[pose_i]}); scoring unbound chains "
+                    "separately instead of 500 A rigid translation.",
+                    file=sys.stderr,
+                )
+                dg_i, esep_i = _compute_monomer_separated_dg(
+                    chunk_pdbs[pose_i],
+                    binder_chain,
+                    sfxn,
+                    e_bound_list[pose_i],
+                    pair_total[pose_i : pose_i + 1],
+                    mask_a[pose_i : pose_i + 1],
+                    mask_b[pose_i : pose_i + 1],
+                    pack_separated=bool(pack_separated),
+                    seed=int(seed),
+                    torch_device=torch_device,
+                )
+                dg_per_pose[pose_i] = dg_i
+                esep_per_pose[pose_i] = esep_i
+
+            chunk_shared_per_pose = (time.perf_counter() - t_chunk) / float(n_chunk)
+            for i in range(n_chunk):
+                t_pose_post = time.perf_counter()
+                hb_i = _count_interface_hbonds(
+                    batch_pose,
+                    sfxn,
+                    pair_terms,
+                    mask_a,
+                    mask_b,
+                    cutoff=float(hbond_energy_cutoff),
+                    pose_idx=i,
+                )
+                unsat_i = _count_buried_unsat_hbonds(
+                    batch_pose,
+                    sfxn,
+                    mask_a,
+                    mask_b,
+                    pose_idx=i,
+                )
+                pose_score_seconds = chunk_shared_per_pose + (time.perf_counter() - t_pose_post)
+                all_results.append(
+                    {
+                        "device": torch_device.type,
+                        "mps_offload": mps_flag,
+                        "bound_energy": e_bound_list[i],
+                        "separated_energy": esep_per_pose[i],
+                        "binder_score": binder_scores[i],
+                        "interface_dG": dg_per_pose[i],
+                        "interface_interface_hbonds": hb_i,
+                        "interface_delta_unsat_hbonds": int(unsat_i),
+                        "interchain_covalent_links": len(links_per_pose[i]),
+                        "score_seconds": pose_score_seconds,
+                    }
+                )
+
+            del batch_pose, single_poses, pair_terms, pair_total, bpm
+            if chunk_start + chunk_limit < len(pdb_files):
+                _release_device_cache()
+
+        elapsed = time.perf_counter() - t0
+        return {
+            "device": torch_device.type,
+            "mps_offload": mps_flag,
+            "n_poses": len(pdb_files),
+            "results": all_results,
+            "score_seconds": elapsed,
+        }
 
 
 def run_tmol_check(pdb_file=None, device=None):
@@ -1256,6 +2268,7 @@ def _handle_serve_request(req):
                 constraint_weight=req.get("constraint_weight", 1.0),
                 device=req.get("device"),
                 verbose=req.get("verbose", False),
+                mps_offload=req.get("mps_offload"),
             )
             return {"ok": True, "result": res}
         finally:
@@ -1270,6 +2283,8 @@ def _handle_serve_request(req):
                 constraint_weight=req.get("constraint_weight", 1.0),
                 device=req.get("device"),
                 verbose=req.get("verbose", False),
+                mps_offload=req.get("mps_offload"),
+                max_batch_size=req.get("max_batch_size"),
             )
             return {"ok": True, "result": res}
         finally:
@@ -1284,6 +2299,23 @@ def _handle_serve_request(req):
                 hbond_energy_cutoff=req.get("hbond_cutoff", -0.1),
                 device=req.get("device"),
                 seed=req.get("seed", 0),
+                mps_offload=req.get("mps_offload"),
+            )
+            return {"ok": True, "result": res}
+        finally:
+            _release_device_cache()
+    if cmd == "score_batch":
+        try:
+            res = run_tmol_score_batch(
+                pdb_files=req["inputs"],
+                binder_chain=req.get("binder_chain", "B"),
+                target_chain=req.get("target_chain", "A"),
+                pack_separated=req.get("pack_separated", True),
+                hbond_energy_cutoff=req.get("hbond_cutoff", -0.1),
+                device=req.get("device"),
+                seed=req.get("seed", 0),
+                max_batch_size=req.get("max_batch_size", DEFAULT_SCORE_BATCH_CHUNK_SIZE),
+                mps_offload=req.get("mps_offload"),
             )
             return {"ok": True, "result": res}
         finally:
@@ -1352,6 +2384,7 @@ def main(argv=None):
     p_relax.add_argument("--no-constrain-coords", action="store_true")
     p_relax.add_argument("--constraint-weight", type=float, default=1.0)
     p_relax.add_argument("--device", default=None)
+    p_relax.add_argument("--no-mps-offload", action="store_true")
     p_relax.add_argument("--verbose", action="store_true")
     p_relax.add_argument("--result-json", required=True)
 
@@ -1362,6 +2395,8 @@ def main(argv=None):
     p_relax_batch.add_argument("--no-constrain-coords", action="store_true")
     p_relax_batch.add_argument("--constraint-weight", type=float, default=1.0)
     p_relax_batch.add_argument("--device", default=None)
+    p_relax_batch.add_argument("--no-mps-offload", action="store_true")
+    p_relax_batch.add_argument("--max-batch-size", type=int, default=None)
     p_relax_batch.add_argument("--verbose", action="store_true")
     p_relax_batch.add_argument("--result-json", required=True)
 
@@ -1372,8 +2407,21 @@ def main(argv=None):
     p_score.add_argument("--no-pack-separated", action="store_true")
     p_score.add_argument("--hbond-cutoff", type=float, default=-0.1)
     p_score.add_argument("--device", default=None)
+    p_score.add_argument("--no-mps-offload", action="store_true")
     p_score.add_argument("--seed", type=int, default=0)
     p_score.add_argument("--result-json", required=True)
+
+    p_score_batch = subparsers.add_parser("score-batch")
+    p_score_batch.add_argument("--inputs", nargs="+", required=True)
+    p_score_batch.add_argument("--binder-chain", default="B")
+    p_score_batch.add_argument("--target-chain", default="A")
+    p_score_batch.add_argument("--no-pack-separated", action="store_true")
+    p_score_batch.add_argument("--hbond-cutoff", type=float, default=-0.1)
+    p_score_batch.add_argument("--device", default=None)
+    p_score_batch.add_argument("--no-mps-offload", action="store_true")
+    p_score_batch.add_argument("--seed", type=int, default=0)
+    p_score_batch.add_argument("--max-batch-size", type=int, default=DEFAULT_SCORE_BATCH_CHUNK_SIZE)
+    p_score_batch.add_argument("--result-json", required=True)
 
     p_check = subparsers.add_parser("check")
     p_check.add_argument("--pdb", default=None)
@@ -1395,6 +2443,7 @@ def main(argv=None):
             constraint_weight=args.constraint_weight,
             device=args.device,
             verbose=args.verbose,
+            mps_offload=(False if args.no_mps_offload else None),
         )
         _write_json(args.result_json, result)
     elif args.command == "relax-batch":
@@ -1406,6 +2455,8 @@ def main(argv=None):
             constraint_weight=args.constraint_weight,
             device=args.device,
             verbose=args.verbose,
+            mps_offload=(False if args.no_mps_offload else None),
+            max_batch_size=args.max_batch_size,
         )
         _write_json(args.result_json, result)
     elif args.command == "score":
@@ -1417,6 +2468,20 @@ def main(argv=None):
             hbond_energy_cutoff=args.hbond_cutoff,
             device=args.device,
             seed=args.seed,
+            mps_offload=(False if args.no_mps_offload else None),
+        )
+        _write_json(args.result_json, result)
+    elif args.command == "score-batch":
+        result = run_tmol_score_batch(
+            pdb_files=args.inputs,
+            binder_chain=args.binder_chain,
+            target_chain=args.target_chain,
+            pack_separated=not args.no_pack_separated,
+            hbond_energy_cutoff=args.hbond_cutoff,
+            device=args.device,
+            seed=args.seed,
+            max_batch_size=args.max_batch_size,
+            mps_offload=(False if args.no_mps_offload else None),
         )
         _write_json(args.result_json, result)
     elif args.command == "check":

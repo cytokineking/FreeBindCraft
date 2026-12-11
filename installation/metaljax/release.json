@@ -1,14 +1,14 @@
 {
-  "version": "0.11.9+fbc4",
+  "version": "0.11.9+fbc5",
   "repository": "https://github.com/cytokineking/metaljax",
-  "source_commit": "009242363c75dfd682fb1e23f51bcac4c0f30d75",
+  "source_commit": "932f88b137684bd4b601d99fac279f82316cd1df",
   "upstream_base": "7546eb93aa60c6570efdca95836276d03fe70a94",
-  "tag": "v0.11.9-fbc4",
+  "tag": "v0.11.9-fbc5",
   "jax": "0.11.2",
   "jaxlib": "0.11.2",
   "wheel": {
-    "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc4/metaljax-0.11.9+fbc4-py3-none-macosx_26_0_arm64.whl",
-    "sha256": "e45aff4fdac2be642ee2cec71fec61c1fc3a5ee043bd944c432cbc851f565bc7"
+    "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc5/metaljax-0.11.9+fbc5-py3-none-macosx_26_0_arm64.whl",
+    "sha256": "714b8eee01851d99b32516047281251a4cf839e403f3b61476057f1bd3793fe4"
   },
   "stock_wheel": {
     "filename": "metaljax-0.11.9-py3-none-macosx_14_0_arm64.whl",
@@ -16,8 +16,8 @@
     "url": "https://files.pythonhosted.org/packages/17/b3/c7deaa5599ba600bcd8d2647fcb34e9ea424a2f628f34f1a62de5ca08260/metaljax-0.11.9-py3-none-macosx_14_0_arm64.whl"
   },
   "source_archive": {
-    "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc4/metaljax-0.11.9-fbc4-source.tar.gz",
-    "sha256": "4586dea8059d0f50872730848ee2edeca5c213bfa61270f0bdb8e8bc8a496005"
+    "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc5/metaljax-0.11.9-fbc5-source.tar.gz",
+    "sha256": "1ddfa54313bb8ed27a2cd91d071f2ce06f0db4bdf020a46634319b721e49f4a9"
   },
   "mlx_sdk": {
     "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc1/metaljax-fbc1-mlx-sdk.tar.gz",
@@ -32,7 +32,7 @@
     "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc1/bazel-8.7.0-darwin-arm64",
     "sha256": "575f20fb23955e02f73519befd180df635b4ed0960c60f0e70fcc8d74014a713"
   },
-  "plugin_sha256": "d29d9ee64d510ffe67098dddd50f73b937fb351a8611545b1e142ec795d08c65",
+  "plugin_sha256": "c531652740a043f8370341634063eb22961ad2de8d481ee58b847052b4659696",
   "hatchling": "1.32.4",
   "publication_status": "published",
   "defaults": {

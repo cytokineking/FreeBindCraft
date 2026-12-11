@@ -14,12 +14,18 @@ from functions.metal_utils import (
     enable_metal_alignment,
     enable_metal_fast_kernels,
     enable_metal_threefry,
+    metal_effective_flash_info,
     metal_plugin_capabilities,
+    metal_plugin_capability_flags,
     metal_plugin_has_fbc_kernels,
+    metal_plugin_has_flash_attn,
+    metal_plugin_has_flash_qkvg,
     metal_plugin_has_nax,
     metal_plugin_has_r2_nax,
     metal_plugin_has_r2_portable,
+    metal_plugin_has_simdgroup_flash,
     metal_rot_to_quat,
+    metal_simdgroup_flash_opt_in,
 )
 from colabdesign.shared import protein
 from colabdesign.af.alphafold.model import quat_affine
@@ -133,11 +139,25 @@ class MetalAlignmentTest(unittest.TestCase):
 
     def test_plugin_capabilities_and_nax_gating(self):
         caps = metal_plugin_capabilities()
+        flags = metal_plugin_capability_flags(caps)
+        info = metal_effective_flash_info(caps=caps)
         self.assertGreaterEqual(caps, 0)
         self.assertEqual(metal_plugin_has_fbc_kernels(), bool(caps & 0x1))
         self.assertEqual(metal_plugin_has_nax(), (caps & 0x12) == 0x12)
         self.assertEqual(metal_plugin_has_r2_portable(), bool(caps & 0x4))
         self.assertEqual(metal_plugin_has_r2_nax(), (caps & 0x1a) == 0x1a)
+        self.assertEqual(metal_plugin_has_simdgroup_flash(), (caps & 0x30) == 0x30)
+        expected_flash = metal_plugin_has_nax() or (
+            metal_plugin_has_simdgroup_flash() and metal_simdgroup_flash_opt_in()
+        )
+        expected_qkvg = metal_plugin_has_r2_nax() or (
+            metal_plugin_has_simdgroup_flash() and metal_simdgroup_flash_opt_in()
+        )
+        self.assertEqual(metal_plugin_has_flash_attn(), expected_flash)
+        self.assertEqual(metal_plugin_has_flash_qkvg(), expected_qkvg)
+        self.assertEqual(flags['simdgroup_flash'], (caps & 0x30) == 0x30)
+        self.assertEqual(flags['flash_attn'], expected_flash)
+        self.assertEqual(info['eligible'], expected_flash)
         if os.environ.get('MLX_METAL_GPU_ARCH', '').startswith('applegpu_g16'):
             self.assertFalse(metal_plugin_has_nax())
             self.assertFalse(metal_plugin_has_r2_nax())
@@ -198,18 +218,24 @@ class MetalAlignmentTest(unittest.TestCase):
             refs[name] = (params, y_ref, dx_ref)
 
         # Save originals so monkey-patches do not leak across test methods.
+        from functions.af2_graph_patches import (
+            restore_af2_graph_patch_state,
+            snapshot_af2_graph_patch_state,
+        )
+
+        graph_snap = snapshot_af2_graph_patch_state()
         orig_methods = [
             (common_modules.LayerNorm, common_modules.LayerNorm.__call__, '_fbc_ln_patched'),
             (modules.Attention, modules.Attention.__call__, '_fbc_flash_patched'),
             (modules.TriangleMultiplication, modules.TriangleMultiplication.__call__, '_fbc_tm_patched'),
             (modules.Transition, modules.Transition.__call__, '_fbc_trans_patched'),
-            (modules.OuterProductMean, modules.OuterProductMean.__call__, '_fbc_opm_patched'),
         ]
         def _restore_patched():
             for cls, orig_fn, flag in orig_methods:
                 cls.__call__ = orig_fn
                 if hasattr(cls, flag):
                     delattr(cls, flag)
+            restore_af2_graph_patch_state(graph_snap)
         self.addCleanup(_restore_patched)
 
         enabled = enable_metal_fast_kernels()
@@ -219,7 +245,7 @@ class MetalAlignmentTest(unittest.TestCase):
             self.assertTrue(enabled.get('threefry'))
             self.assertTrue(enabled.get('haiku_ln'))
             self.assertTrue(enabled.get('tri_mul'))
-        self.assertEqual(bool(enabled.get('flash_attn')), metal_plugin_has_nax())
+        self.assertEqual(bool(enabled.get('flash_attn')), metal_plugin_has_flash_attn())
 
         for name, fn, args_in, g_out in specs:
             params, y_ref, dx_ref = refs[name]
@@ -260,7 +286,7 @@ class MetalAlignmentTest(unittest.TestCase):
         self.assertTrue(bool(jnp.isfinite(c_loss)) and float(c_loss) > 0.0)
         self.assertTrue(bool(jnp.all(jnp.isfinite(c_grad))) and float(jnp.max(jnp.abs(c_grad))) > 0.0)
 
-        if metal_plugin_has_nax():
+        if metal_plugin_has_flash_attn():
             # B3 regression: all-masked row must produce exact uniform 1/N dV, NOT 1.0!
             nm = 32
             q0 = jnp.zeros((1, nm, 1, 32), jnp.bfloat16)
@@ -290,8 +316,8 @@ class MetalAlignmentTest(unittest.TestCase):
             self.assertTrue(bool(jnp.all(jnp.isfinite(db_tiny))))
             self.assertGreater(float(jnp.max(jnp.abs(db_tiny))), 0.0)
 
-            # Verify QKVG D=16 on all-masked row too when R2 NAX supported
-            if metal_plugin_has_r2_nax():
+            # Verify QKVG D=16 on all-masked row too when QKVG Flash supported
+            if metal_plugin_has_flash_qkvg():
                 qkvg0 = jnp.zeros((1, nm, 4, 1, 16), jnp.bfloat16)
                 gb0 = jnp.zeros((1, 16), jnp.bfloat16)  # sigmoid(0) = 0.5
                 g16 = jnp.zeros((1, nm, 1, 16), jnp.bfloat16).at[0, 0, 0, :].set(1.0)

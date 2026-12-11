@@ -36,14 +36,16 @@ def _snapshot_cuda_patch_state():
     """Capture all mutable global state touched by functions/cuda_utils.py."""
     from colabdesign.af import prep as af_prep
     from colabdesign.af.alphafold.model import modules
+    from functions.af2_graph_patches import snapshot_af2_graph_patch_state
 
     return {
         "attn_call": modules.Attention.__call__,
         "attn_flag": getattr(modules.Attention, "_fbc_cuda_attn_patched", None),
+        "ta_call": modules.TriangleAttention.__call__,
+        "ta_flag": getattr(modules.TriangleAttention, "_fbc_cuda_tri_attn_ctx_patched", None),
         "tm_call": modules.TriangleMultiplication.__call__,
         "tm_flag": getattr(modules.TriangleMultiplication, "_fbc_cuda_tm_patched", None),
-        "opm_call": modules.OuterProductMean.__call__,
-        "opm_flag": getattr(modules.OuterProductMean, "_fbc_cuda_opm_patched", None),
+        "af2_graph_snap": snapshot_af2_graph_patch_state(),
         "prep_fn": af_prep._af_prep._prep_model,
         "prep_flag": getattr(af_prep._af_prep, "_fbc_cuda_unchunked_patched", None),
         "unchunked_max": cuda_utils._CUDA_UNCHUNKED_MAX_LEN,
@@ -53,6 +55,8 @@ def _snapshot_cuda_patch_state():
         "cache_enabled": getattr(jax.config, "jax_enable_compilation_cache", True),
         "cache_dir": getattr(jax.config, "jax_compilation_cache_dir", ""),
         "cache_max_size": getattr(jax.config, "jax_compilation_cache_max_size", -1),
+        "cache_min_secs": getattr(jax.config, "jax_persistent_cache_min_compile_time_secs", 1.0),
+        "cache_min_bytes": getattr(jax.config, "jax_persistent_cache_min_entry_size_bytes", 0),
     }
 
 
@@ -60,6 +64,7 @@ def _restore_cuda_patch_state(snap):
     """Restore all mutable global state captured by _snapshot_cuda_patch_state."""
     from colabdesign.af import prep as af_prep
     from colabdesign.af.alphafold.model import modules
+    from functions.af2_graph_patches import restore_af2_graph_patch_state
 
     modules.Attention.__call__ = snap["attn_call"]
     if snap["attn_flag"] is None:
@@ -68,6 +73,13 @@ def _restore_cuda_patch_state(snap):
     else:
         modules.Attention._fbc_cuda_attn_patched = snap["attn_flag"]
 
+    modules.TriangleAttention.__call__ = snap["ta_call"]
+    if snap["ta_flag"] is None:
+        if hasattr(modules.TriangleAttention, "_fbc_cuda_tri_attn_ctx_patched"):
+            delattr(modules.TriangleAttention, "_fbc_cuda_tri_attn_ctx_patched")
+    else:
+        modules.TriangleAttention._fbc_cuda_tri_attn_ctx_patched = snap["ta_flag"]
+
     modules.TriangleMultiplication.__call__ = snap["tm_call"]
     if snap["tm_flag"] is None:
         if hasattr(modules.TriangleMultiplication, "_fbc_cuda_tm_patched"):
@@ -75,12 +87,7 @@ def _restore_cuda_patch_state(snap):
     else:
         modules.TriangleMultiplication._fbc_cuda_tm_patched = snap["tm_flag"]
 
-    modules.OuterProductMean.__call__ = snap["opm_call"]
-    if snap["opm_flag"] is None:
-        if hasattr(modules.OuterProductMean, "_fbc_cuda_opm_patched"):
-            delattr(modules.OuterProductMean, "_fbc_cuda_opm_patched")
-    else:
-        modules.OuterProductMean._fbc_cuda_opm_patched = snap["opm_flag"]
+    restore_af2_graph_patch_state(snap["af2_graph_snap"])
 
     af_prep._af_prep._prep_model = snap["prep_fn"]
     if snap["prep_flag"] is None:
@@ -101,6 +108,8 @@ def _restore_cuda_patch_state(snap):
     jax.config.update("jax_enable_compilation_cache", snap["cache_enabled"])
     jax.config.update("jax_compilation_cache_dir", snap["cache_dir"])
     jax.config.update("jax_compilation_cache_max_size", snap["cache_max_size"])
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", snap["cache_min_secs"])
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", snap["cache_min_bytes"])
 
 
 class CudaUtilsPortableTest(unittest.TestCase):
@@ -579,20 +588,29 @@ class CudaUtilsPortableTest(unittest.TestCase):
                 self.restarted = True
 
         # Preparing 513 then 511 from the SAME shared config object must NOT mutate the first runner!
-        d513 = _Dummy([313, 200], shared_cfg)
-        d513._prep_model()
-        self.assertEqual(d513._cfg.model.global_config.subbatch_size, 4)
-        self.assertEqual(d513._model["fn"], ("fn", 4))
+        # With default flash chunks ON (eff VRAM 18 GiB), N=513 selects flash-safe chunk 64.
+        with patch.object(cuda_utils, "_effective_gpu_vram_gib", return_value=18.0):
+            d513 = _Dummy([313, 200], shared_cfg)
+            d513._prep_model()
+            self.assertEqual(d513._cfg.model.global_config.subbatch_size, 64)
+            self.assertEqual(d513._model["fn"], ("fn", 64))
 
         d511 = _Dummy([311, 200], shared_cfg)
         d511._prep_model()
         self.assertIsNone(d511._cfg.model.global_config.subbatch_size)
         self.assertEqual(d511._model["fn"], ("fn", None))
-        # First runner's config stayed 4 and shared_cfg was untouched!
-        self.assertEqual(d513._model["runner"].config.model.global_config.subbatch_size, 4)
+        # First runner's config stayed 64 and shared_cfg was untouched!
+        self.assertEqual(d513._model["runner"].config.model.global_config.subbatch_size, 64)
         self.assertEqual(shared_cfg.model.global_config.subbatch_size, 4)
 
-        # FP32 model (bfloat16=False) must stay at stock 384 cutoff even when cueq is active
+        # With FREEBINDCRAFT_CUDA_FLASH_CHUNKS=0, N=513 reverts cleanly to stock subbatch_size=4
+        with patch.dict(os.environ, {"FREEBINDCRAFT_CUDA_FLASH_CHUNKS": "0"}, clear=False):
+            d513_stock = _Dummy([313, 200], shared_cfg)
+            d513_stock._prep_model()
+            self.assertEqual(d513_stock._cfg.model.global_config.subbatch_size, 4)
+            self.assertEqual(d513_stock._model["fn"], ("fn", 4))
+
+        # FP32 model (bfloat16=False) must stay at stock 384 cutoff and subbatch_size=4 even when cueq is active
         d406_fp32 = _Dummy([256, 150], _Cfg(bf16=False))
         d406_fp32._prep_model()
         self.assertEqual(d406_fp32._cfg.model.global_config.subbatch_size, 4)

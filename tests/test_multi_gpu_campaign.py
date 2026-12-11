@@ -733,8 +733,8 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
             self.assertEqual(len(p_64), 1)
             self.assertIn("metal_auto_ram_conservative", p_64[0]["decision"])
 
-    def test_council_p1_regressions_and_real_launch_env_capture(self):
-        """Cover every council-flagged edge case including end-to-end child environment capture."""
+    def test_memory_cap_edge_cases_and_real_launch_env_capture(self):
+        """Cover memory-cap and environment-override edge cases including child environment capture."""
         clean_env = {
             k: v for k, v in os.environ.items()
             if not k.startswith(("XLA_", "METALJAX_", "FREEBINDCRAFT_", "TF_FORCE_UNIFIED_MEMORY",
@@ -2305,8 +2305,8 @@ for i in range(25):
         self.assertEqual([r["Design"] for r in merged_rows], ["T_l70_s1_mpnn1", "T_l70_s2_mpnn1", "T_l70_s3_mpnn1"])
 
     def test_live_monitor_permissions_truncation_healer_oserror_bom_and_symlink_mpnn(self):
-        """Regression tests for all 5 operational blockers raised in Astra Max audit."""
-        out_dir = Path(self.tmp.name) / "astra_5_fixes"
+        """Regression tests for live CSV permissions, truncation healer, OSError, BOM, and symlink handling."""
+        out_dir = Path(self.tmp.name) / "live_monitor_fixes"
         paths = campaign_state.generate_directories(out_dir)
         _, design_labels, final_labels = campaign_state.generate_dataframe_labels()
         mpnn_csv = out_dir / "mpnn_design_stats.csv"
@@ -2439,6 +2439,189 @@ for i in range(25):
                 {"number_of_final_designs": 3}, design_labels, finalize=True,
             )
         self.assertEqual(final_csv.read_bytes(), ranked_before)
+
+    def test_metal_probe_snippet_and_planner_nax_vs_opt_in_sg_agreement_and_cuda_cliff_warning(self):
+        """Verify _METAL_PROBE_SNIPPET on caps=0x35/0x3f/0x20, planner/policy agreement, and updated CUDA cliff warning."""
+        import ctypes as _ctypes
+        import tempfile as _tempfile
+        import warnings as _warnings
+
+        def _exec_probe_snippet(caps_value: int, env_extra: dict) -> dict:
+            with _tempfile.NamedTemporaryFile(suffix=".dylib") as fake_dylib:
+                class _FakeAbiFn:
+                    argtypes = []
+                    restype = None
+                    def __call__(self):
+                        return caps_value
+
+                class _FakeLib:
+                    def __init__(self, path):
+                        self.path = path
+                        if path == fake_dylib.name:
+                            self.metaljax_fbc_kernels_abi = _FakeAbiFn()
+
+                clean_env = {
+                    k: v for k, v in os.environ.items()
+                    if not k.startswith(("FREEBINDCRAFT_METAL_", "METALJAX_"))
+                }
+                clean_env["METALJAX_PLUGIN_PATH"] = fake_dylib.name
+                clean_env.update(env_extra)
+                buf = io.StringIO()
+                with (
+                    patch.dict(os.environ, clean_env, clear=True),
+                    patch.object(_ctypes, "CDLL", side_effect=lambda p, *a, **kw: _FakeLib(p)),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    exec(compile(design_workers._METAL_PROBE_SNIPPET, "<metal_probe>", "exec"), {})
+                return json.loads(buf.getvalue().strip())
+
+        # 1) M1-M4 fbc5 (caps=0x35) without opt-in -> has_metal_flash=False
+        p35_off = _exec_probe_snippet(0x35, {})
+        self.assertFalse(p35_off["has_metal_nax"])
+        self.assertTrue(p35_off["has_metal_simdgroup_flash"])
+        self.assertFalse(p35_off["metal_simdgroup_opt_in"])
+        self.assertFalse(p35_off["has_metal_flash"])
+
+        # 2) M1-M4 fbc5 (caps=0x35) with typo -> has_metal_flash=False
+        p35_typo = _exec_probe_snippet(0x35, {"FREEBINDCRAFT_METAL_SIMDGROUP_FLASH": "typo"})
+        self.assertFalse(p35_typo["metal_simdgroup_opt_in"])
+        self.assertFalse(p35_typo["has_metal_flash"])
+
+        # 3) M1-M4 fbc5 (caps=0x35) with explicit opt-in -> has_metal_flash=True, has_metal_nax=False
+        for opt_var in ("FREEBINDCRAFT_METAL_SIMDGROUP_FLASH", "METALJAX_FORCE_SIMDGROUP_FLASH"):
+            p35_on = _exec_probe_snippet(0x35, {opt_var: "1"})
+            self.assertFalse(p35_on["has_metal_nax"])
+            self.assertTrue(p35_on["has_metal_simdgroup_flash"])
+            self.assertTrue(p35_on["metal_simdgroup_opt_in"])
+            self.assertTrue(p35_on["has_metal_flash"])
+
+        # 4) Bare 0x20 without v2 ABI 0x10 -> rejected even with opt-in!
+        p20_on = _exec_probe_snippet(0x20, {"FREEBINDCRAFT_METAL_SIMDGROUP_FLASH": "1"})
+        self.assertFalse(p20_on["has_metal_nax"])
+        self.assertFalse(p20_on["has_metal_simdgroup_flash"])
+        self.assertFalse(p20_on["has_metal_flash"])
+
+        # 5) M5 NAX (caps=0x3f) without opt-in -> preserves raw metal_fbc_caps=0x3f, has_metal_r2_nax=True
+        p3f = _exec_probe_snippet(0x3F, {})
+        self.assertEqual(p3f["metal_fbc_caps"], 0x3F)
+        self.assertTrue(p3f["has_metal_nax"])
+        self.assertTrue(p3f["has_metal_r2_nax"])
+        self.assertTrue(p3f["has_metal_simdgroup_flash"])
+        self.assertFalse(p3f["metal_simdgroup_opt_in"])
+        self.assertTrue(p3f["has_metal_flash"])
+
+        # 5b) Legacy NAX caps=0x12 preserves metal_fbc_caps=0x12 (has_metal_r2_nax=False) -> planner denies Flash credit & NAX qual!
+        p12 = _exec_probe_snippet(0x12, {})
+        self.assertEqual(p12["metal_fbc_caps"], 0x12)
+        self.assertTrue(p12["has_metal_nax"])
+        self.assertFalse(p12["has_metal_r2_nax"])
+        self.assertEqual(
+            design_workers._metal_flash_plan_flags(p12, fast_kernels_enabled=True, environ={}),
+            (False, False),
+        )
+
+        # 5c) Native C++ literal "1" grammar: METALJAX_FORCE_SIMDGROUP_FLASH=true does NOT opt in SG
+        p35_force_true = _exec_probe_snippet(0x35, {"METALJAX_FORCE_SIMDGROUP_FLASH": "true"})
+        self.assertFalse(p35_force_true["metal_simdgroup_opt_in"])
+        self.assertFalse(p35_force_true["has_metal_flash"])
+        self.assertEqual(
+            design_workers._metal_flash_plan_flags(p3f, fast_kernels_enabled=True, environ={"METALJAX_FORCE_SIMDGROUP_FLASH": "true"}),
+            (True, True),
+        )
+        # fbc4 0x1f + METALJAX_FORCE_SIMDGROUP_FLASH=1 cleanly falls through to NAX
+        p1f = _exec_probe_snippet(0x1F, {"METALJAX_FORCE_SIMDGROUP_FLASH": "1"})
+        self.assertEqual(p1f["metal_fbc_caps"], 0x1F)
+        self.assertEqual(
+            design_workers._metal_flash_plan_flags(p1f, fast_kernels_enabled=True, environ={"METALJAX_FORCE_SIMDGROUP_FLASH": "1"}),
+            (True, True),
+        )
+
+        # 6) _plan_metal_workers keeps auto k=2 strictly on qualified M5 NAX (NOT opt-in SG!)
+        clean_metal_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("FREEBINDCRAFT_METAL_", "METALJAX_"))
+        }
+        auto_cfg = design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "auto"), {})
+        sg_128 = {
+            "device_id": "metal:0", "total_gb": 128.0, "claimed_gb": 20.0,
+            "available_gb": 108.0, "recommended_working_set_gb": 96.0,
+            "metal_fbc_caps": 0x35,
+            "has_metal_nax": False, "has_metal_simdgroup_flash": True,
+            "metal_simdgroup_opt_in": True, "has_metal_flash": True,
+        }
+        with patch.dict(os.environ, {**clean_metal_env, "FREEBINDCRAFT_METAL_SIMDGROUP_FLASH": "1"}, clear=True), \
+             patch.object(design_workers, "_metal_active", return_value=True), \
+             patch.object(design_workers, "discover_metal_device", return_value=sg_128), \
+             patch.object(design_workers, "available_cpu_cores", return_value=16):
+            plan_sg_auto = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(plan_sg_auto), 1)
+            self.assertIn("metal_auto_non_nax", plan_sg_auto[0]["decision"])
+
+        nax_128 = dict(sg_128, metal_fbc_caps=0x3F, has_metal_nax=True, has_metal_r2_nax=True, metal_simdgroup_opt_in=False)
+        with patch.dict(os.environ, clean_metal_env, clear=True), \
+             patch.object(design_workers, "_metal_active", return_value=True), \
+             patch.object(design_workers, "discover_metal_device", return_value=nax_128), \
+             patch.object(design_workers, "available_cpu_cores", return_value=16):
+            plan_nax_auto = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(plan_nax_auto), 2)
+            self.assertIn("metal_auto_packed", plan_nax_auto[0]["decision"])
+
+            # Solo N=512 on 128 GiB NAX estimates 29 GiB, while explicit k=2 (co_tenants=2) stays on
+            # conservative cubic (54.06 GiB/worker > 34.5 GiB/worker) and safely caps to k=1!
+            self.assertEqual(
+                design_workers.estimate_metal_working_set_gb(512, flash_attention=True, nax_qualified=True, total_gb=128.0, co_tenants=1),
+                29.0,
+            )
+            self.assertGreater(
+                design_workers.estimate_metal_working_set_gb(512, flash_attention=True, nax_qualified=True, total_gb=128.0, co_tenants=2),
+                50.0,
+            )
+            man2_cfg = design_workers.resolve_multi_gpu_config(_parse_cli("--workers-per-gpu", "2"), {})
+            with _warnings.catch_warnings(record=True):
+                _warnings.simplefilter("always")
+                plan_nax_512 = design_workers.plan_design_workers(man2_cfg, residue_count=512, backend="tmol")
+            self.assertEqual(len(plan_nax_512), 1)
+
+            # Explicit k=2 at N=406 (22 GiB/worker <= 34.5 GiB/worker) still fits k=2 cleanly!
+            plan_nax_406 = design_workers.plan_design_workers(man2_cfg, residue_count=406, backend="tmol")
+            self.assertEqual(len(plan_nax_406), 2)
+
+        with patch.dict(os.environ, {**clean_metal_env, "FREEBINDCRAFT_METAL_SIMDGROUP_FLASH": "1"}, clear=True), \
+             patch.object(design_workers, "_metal_active", return_value=True), \
+             patch.object(design_workers, "discover_metal_device", return_value=sg_128), \
+             patch.object(design_workers, "available_cpu_cores", return_value=16), \
+             _warnings.catch_warnings(record=True):
+            _warnings.simplefilter("always")
+            plan_sg_512 = design_workers.plan_design_workers(man2_cfg, residue_count=512, backend="tmol")
+            self.assertEqual(len(plan_sg_512), 1)
+
+        # 7) Updated CUDA cliff warning accurately describes Flash-safe cliff chunking (not ~3.7x subbatch=4)
+        #    and reflects explicit FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE overrides in {32, 64, 128}
+        cueq_card = {"uuid": "GPU-48", "cc_major": 8, "cc_minor": 9, "sm_count": 142, "compute_mode": 0, "has_cueq_pkg": True}
+        man3_cfg = design_workers.resolve_multi_gpu_config(
+            _parse_cli("--workers-per-gpu", "3", "--gpu-memory-cap", "0.95"), {}
+        )
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter("always")
+            k_man3, _ = design_workers.choose_cuda_workers_for_card(
+                man3_cfg, 47.5, 390, backend="pyrosetta", total_gb=48.0,
+                card_meta=cueq_card, environ={},
+            )
+        self.assertEqual(k_man3, 3)
+        cliff_msgs = [str(w.message) for w in caught if "unchunked cap=" in str(w.message)]
+        self.assertTrue(cliff_msgs, f"Expected cliff warning, got {[str(w.message) for w in caught]}")
+        self.assertIn("Flash-safe cliff chunking", cliff_msgs[0])
+        self.assertNotIn("3.7x", cliff_msgs[0])
+
+        with _warnings.catch_warnings(record=True) as caught_ov:
+            _warnings.simplefilter("always")
+            design_workers.choose_cuda_workers_for_card(
+                man3_cfg, 47.5, 390, backend="pyrosetta", total_gb=48.0,
+                card_meta=cueq_card, environ={"FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE": "128"},
+            )
+        ov_msgs = [str(w.message) for w in caught_ov if "unchunked cap=" in str(w.message)]
+        self.assertTrue(ov_msgs)
+        self.assertIn("subbatch_size=128 via FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE override", ov_msgs[0])
 
 
 if __name__ == "__main__":

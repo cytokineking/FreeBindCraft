@@ -216,6 +216,25 @@ class RepoContractLintTests(unittest.TestCase):
                 )
                 self.assertEqual(lint_repo.check_telemetry_documentation(), [])
                 self.assertEqual(lint_repo.check_markdown_links_and_anchors(), [])
+                # SVG orphan sweep and <source srcset="..."> validation
+                svg_fig = root / "performance_data/figures/hero_dark.svg"
+                svg_fig.parent.mkdir(parents=True, exist_ok=True)
+                svg_fig.touch()
+                svg_errs = lint_repo.check_markdown_links_and_anchors()
+                self.assertTrue(any("unreferenced figure" in e and "hero_dark.svg" in e for e in svg_errs), svg_errs)
+                doc.write_text(
+                    "Telemetry defaults on. ![Plot][fig1]\n"
+                    '<picture><source media="(prefers-color-scheme: dark)" srcset="performance_data/figures/missing.svg" /></picture>\n\n'
+                    "[fig1]: performance_data/internal/figures/plot.png\n"
+                )
+                broken_srcset = lint_repo.check_markdown_links_and_anchors()
+                self.assertTrue(any("broken local link" in e and "missing.svg" in e for e in broken_srcset), broken_srcset)
+                doc.write_text(
+                    "Telemetry defaults on. ![Plot][fig1]\n"
+                    '<picture><source media="(prefers-color-scheme: dark)" srcset="performance_data/figures/hero_dark.svg" /></picture>\n\n'
+                    "[fig1]: performance_data/internal/figures/plot.png\n"
+                )
+                self.assertEqual(lint_repo.check_markdown_links_and_anchors(), [])
 
     def test_stdlib_entry_point_and_bare_spec_loader_never_import_functions_package(self):
         code = (

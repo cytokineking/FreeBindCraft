@@ -1,14 +1,145 @@
 # Benchmark results
 
-These measurements describe computational runtime, agreement between scoring methods and filter outcomes.
-Experimental affinity and binding activity require separate measurements.
+These measurements describe computational runtime, peak memory footprint, agreement
+between scoring methods, and filter outcomes. Experimental affinity and binding activity
+require separate measurements.
 
-## Steady-state and cold-start workflow timings
+## Hardware coverage and measurement protocols
 
-**Protocol:** Each NVIDIA entry runs a single-worker four-attempt campaign (`--trajectory-cache` off, private empty XLA/CUDA caches before attempt 1, default persistent XLA disk cache and persistent `tmol` worker warm across attempts 2–4, `XLA_PYTHON_CLIENT_PREALLOCATE=false`, `BINDCRAFT_STRICT_BACKEND=1`) at revision `f7caa8c8`.
-Ubiquitin contains `76 + 70 = 146` residues and carbonic anhydrase II (CA2) contains `256 + 150 = 406` residues.
-Every attempt executes identical fixed work: 140 design iterations (`125` backpropagations + `16`/`31` forward evaluations on Ubq/CA2), one MPNN sample, two complex predictions, two binder predictions, three relaxations, three scorings and filter selection (replaying an archived structure and sequence downstream; figure hourly labels report `3600 / median s` for this fixed workload).
-Each NVIDIA cell lists the **steady-state median in seconds** across attempts 2–4 (`n=3`), followed in parentheses by the **empty-cache first-trajectory launch-to-completion time** (attempt 1, which adds `+82–157 s` over the warm median across the 24 shipping cells).
+Two distinct, non-mixed datasets cover six hardware platforms:
+
+| Hardware | Frozen Stack-Epoch releases (`v1.0.7` / `v2.0.0` / `v2.1.0`) | Archived Dec 2026 baseline study (`v2.0.0` / `f7caa8c8`) |
+| --- | --- | --- |
+| **RTX PRO 6000 Server · 96 GB** | CUDA E1 release campaigns, physical capacity (`146–1,280 aa`), Bridge replays, simulated 16/24 GB caps | 4-GPU × 3-backend (`tmol` / OpenMM / PyRosetta) & NVML VRAM attribution |
+| **NVIDIA L40 · 48 GB** | CUDA E1 physical capacity (`146–1,152 aa`) | 4-GPU × 3-backend study & multi-worker packing |
+| **RTX 4090 · 24 GB** | CUDA E1 physical capacity (`146–896 aa`) & step timings | — |
+| **H100 PCIe · 80 GB** | — | 4-GPU × 3-backend study & NVML VRAM attribution |
+| **A100 PCIe · 80 GB** | — | 4-GPU × 3-backend study & NVML VRAM attribution |
+| **Apple M5 Max · 128 GiB** | Metal E2 (`MetalJAX 0.11.9+fbc5`) steps, capacity (`146–768 aa`), `tmol` batch footprint, & campaigns | Fresh-process 3-backend timings, `fbc3 → fbc4`, & multi-worker packing |
+
+**Memory instruments (never mixed across tables):**
+- **JAX live peak (`GiB`):** Isolated fresh subprocess per length in the physical GPU capacity ladders (avoids XLA's flat `75–85%` BFC preallocation arena).
+- **NVML device / PID peak VRAM (`GiB`):** Whole-campaign GPU allocation (`XLA_PYTHON_CLIENT_PREALLOCATE=false` in the archived 4-GPU study; PID-scoped main + `tmol` worker peak in Epoch 1).
+- **Simultaneous process-tree physical footprint `ri_phys` (`GiB`):** Unified-memory measurement on Apple Silicon with verified `pageouts_delta = 0` and `gov_stalls = 0`.
+
+## Release progression and `v2.1.0` Stack-Epoch benchmarks
+
+**Protocol (`cuda12-jax0.11.2-cueq0.14.0-tmol1.0.0-e1`, RTX PRO 6000 Server 96 GB):**
+All three releases ran on the identical locked JAX `0.11.2` / CUDA 12.9 / ColabDesign stack
+with hermetic 4-cache isolation (`XDG_CACHE_HOME`, `JAX_COMPILATION_CACHE_DIR`,
+`TRITON_CACHE_DIR`, `CUDA_CACHE_PATH`), host Canary gate `green`, and zero linear
+rescaling. `v1.0.7` (`8a10b93a`, prior to `tmol`, custom attention/triangle kernels,
+persistent XLA disk caching, `--trajectory-cache`, and worker auto-packing) ran its
+shipping PyRosetta-free configuration (`--no-pyrosetta`, OpenMM CUDA, `w=1`, uncached).
+`v2.0.0` (`72484519`) and `v2.1.0` (`70ee8d90`) ran shipping `--backend tmol` with
+default fast kernels and persistent XLA disk caching (`w=2` via `--workers-per-gpu auto`
+on Ubiquitin auto-pack; `w=1` elsewhere).
+
+*Clock definitions:* External throughput counts completed trajectories from process launch
+to exit (`3600 × N / wall_s`); warm throughput covers completions after trajectory 1;
+TTFD measures launch to completion of trajectory 1. Work columns list `trajectories ×
+MPNN sequences per trajectory` (workload size, not replicate count).
+
+| Campaign (work) | `v1.0.7` ext (warm / TTFD) | `v2.0.0` ext (warm / TTFD) | `v2.1.0` ext (warm / TTFD) | Gain vs. `v1.0.7` |
+| --- | ---: | ---: | ---: | --- |
+| **Ubiquitin, auto-pack** (`6×4`, `146 aa`) | `14.24 /hr` (`1516.5 s` wall, `w=1`) | `57.37 /hr` (`376.5 s` wall, `w=2`) | **`64.96 /hr`** (`332.5 s` wall, `w=2`) | **`4.56×`** ext (**−78% GPU-hrs**) · `+13.2%` vs. `v2.0.0` |
+| **CA2 Medium** (`2×4`, `406 aa`, `w=1`) | `3.42 /hr` (`4.09 /hr` · `1224.8 s`) | `12.16 /hr` (`14.83 /hr` · `345.8 s`) | **`13.11 /hr`** (`15.76 /hr` · `317.1 s`) | **`3.84×`** ext · **`3.86×`** warm · **`3.86×`** TTFD |
+| **Ubiquitin, empty cache** (`3×10`, `146 aa`, `w=1`) | `9.14 /hr` (`10.06 /hr` · `464.0 s`) | `26.97 /hr` (`34.52 /hr` · `188.8 s`) | **`30.21 /hr`** (`39.00 /hr` · `170.5 s`) | **`3.30×`** ext · **`3.88×`** warm · **`2.72×`** TTFD |
+| **Ubiquitin, fresh process** (`1×10`, `146 aa`, `w=1`) | `9.14 /hr` (`392.8 s` TTFD) | `30.79 /hr` (`114.8 s` · `4/135` hits) | **`34.30 /hr`** (`102.2 s` · `133/134` hits) | **`3.75×`** ext · **`3.84×`** TTFD (`−11.0%` vs. `v2.0.0`) |
+| **Ubiquitin, traj-cache** (`3×10`, `146 aa`, `w=1`) | — *(mode absent)* | `26.84 /hr` (`35.87 /hr` · `402.4 s` wall) | **`30.32 /hr`** (`40.95 /hr` · `356.2 s` wall) | **`+14.1%`** warm · **`−11.5%`** wall vs. `v2.0.0` |
+| **PD-L1, variable length‡** (`4×2`, `[65, 150]`, `w=1`) | `13.68 /hr` (`15.32 /hr` · `345.9 s`) | `20.91 /hr` (`20.82 /hr` · `165.7 s`) | **`23.78 /hr`** (`23.62 /hr` · `144.5 s`) | **`1.74×`** ext · **`2.39×`** observed TTFD (`−12.8%` vs. `v2.0.0`) |
+
+*‡ Changing-length note (`seed=0`): `v1.0.7` drew binder lengths `[112, 127, 95, 85]`
+(mean `104.8 aa`), whereas `v2.0.0` and `v2.1.0`'s stratified scheduler visited
+`[76, 98, 119, 140]` (mean `108.3 aa`). Whole-campaign throughput (`1.74×`) covers
+slightly longer average binders in `v2.0.0`/`v2.1.0`; observed `v1.0.7 → v2.1.0` TTFD
+(`2.39×`) also reflects Trajectory 1 starting at `76` vs. `112 aa`, while `v2.0.0 →
+v2.1.0` (`165.7 → 144.5 s`, `−12.8%`) is exact-length matched.*
+
+## Physical GPU capacity and cliff behavior
+
+Each tested complex length ran in an isolated fresh subprocess measuring warm 48-layer
+AF2 multimer gradient step latency (`warm_grad_ms`) and live JAX peak memory
+(`jax_peak_gib`). Legacy `384 aa†` unchunked cutoffs were measured with `v2.0.0
+--no-fast-kernels`, executing the identical stock ColabDesign AF2 graph and `subbatch_size=4`
+chunking cutoff as `v1.0.7`.
+
+| Physical GPU | Legacy cutoff† | `v2.0.0` max fast path | `v2.1.0` max fast path | Gain vs. `v2.0.0` (vs. legacy) | Key `v2.1.0` cliff / endpoint measurement (`JAX live peak` · `step`) |
+| --- | ---: | ---: | ---: | --- | --- |
+| **RTX 4090 · 24 GB** | `384 aa` | `512 aa` (`sb=4` @ `513`, OOM @ `617`) | **`768 aa`** (OOM @ `896`) | **`+50%`** (`2.00×`) | `513 aa`: `16.70 → 11.07 GiB` (`−34%`), `10.59 → 4.62 s` (`2.29×`); `768 aa` (`sb=32`): `17.35 GiB`, `11.10 s` |
+| **NVIDIA L40 · 48 GB** | `384 aa` | `768 aa` (OOM @ `896`) | **`1,024 aa`** (OOM @ `1,152`) | **`+33%`** (`2.67×`) | `896 aa` (`sb=128`): `30.12 GiB`, `19.21 s`; `1,024 aa` (`sb=64`): `29.46 GiB`, `25.78 s` |
+| **RTX PRO 6000 · 96 GB** | `384 aa` | `1,024 aa` (OOM @ `1,152`) | **`1,280 aa`** *(highest tested)* | **`+25%`** (`3.33×`) | `1,152 aa` (`sb=128`): `48.62 GiB`, `13.90 s`; `1,280 aa` (`sb=128`): `59.61 GiB`, `17.97 s` |
+
+<details>
+<summary>Full capacity curves and stock-policy control (146–1,280 residues)</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_capacity_reference_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_capacity_reference_light.svg" />
+  <img src="figures/freebindcraft_capacity_reference_light.svg" width="1120" alt="Full physical GPU capacity ladders across RTX 4090, L40, and RTX PRO 6000 from 146 to 1,280 residues comparing stock kernels, v2.0.0, and v2.1.0." />
+</picture>
+
+</details>
+
+## Runtime changes in `v2.1.0`
+
+Isolating the `v2.0.0 → v2.1.0` changes on RTX PRO 6000 (`cuda12-jax0.11.2-cueq0.14.0-tmol1.0.0-e1`):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_v21_optimizations_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_v21_optimizations_light.svg" />
+  <img src="figures/freebindcraft_v21_optimizations_light.svg" width="1220" alt="FreeBindCraft v2.1.0 vs v2.0.0 stage breakdown with background tmol lane, simulated 16 and 24 GB cliff campaigns, persistent XLA disk cache hits, and 20-sequence Bridge replay times." />
+</picture>
+
+| Optimization area | Workload (RTX PRO 6000) | `v2.0.0` | `v2.1.0` | Observed delta |
+| --- | --- | ---: | ---: | --- |
+| **Async `tmol` & scoring overlap** | Ubiquitin traj-cache (`3×10`) | `402.4 s` wall (`AF2 144.6 s`, `MPNN 214.4 s`) | **`356.2 s`** wall (`AF2 135.5 s`, `MPNN 179.9 s`) | **`−46.2 s` (`−11.5%`)** · `83.2 s` relax + `14.0 s` score in background lane |
+| **Simulated VRAM-capped cliffs** | `16 GB` cap (`385 aa`, `15.3 GiB` peak) / `24 GB` cap (`513 aa`, `23.0 GiB` peak) | `846.1 s` / `1,319.3 s` (`sb=4`) | **`330.8 s`** / **`512.9 s`** (Flash-chunked) | **`2.56×`** / **`2.57×`** end-to-end campaign speedup |
+| **Fresh-process XLA disk cache** | Ubiquitin fresh process (`1×10`) | `4 / 135` hits (`1` miss) · `114.8 s` TTFD | **`133 / 134`** hits (`1` miss) · **`102.2 s`** TTFD | **`−11.0%`** fresh-process TTFD |
+| **20-sequence Bridge replays** | UBQ passing / reject-heavy · CA2 passing / reject-heavy | `110.6 / 20.2 s` · `231.1 / 53.2 s` | **`92.2 / 17.5 s`** · **`190.4 / 47.3 s`** | **`−16.6% / −13.3%`** (UBQ) · **`−17.6% / −10.9%`** (CA2) |
+
+## Apple Silicon performance (`MetalJAX 0.11.9+fbc5`)
+
+Measured on a 128 GiB Apple M5 Max (`metal-jax0.11.2-metaljax0.11.9fbc5-tmol1.0.0-e2`,
+`0` swap pageouts and `0` governor stalls across every recorded run). Both `v2.0.0` and
+`v2.1.0` release code ran on `MetalJAX 0.11.9+fbc5` to isolate `v2.1.0` memory/capacity
+improvements; the right panel isolates Metal 4 NAX kernels on the exact `v2.1.0` commit
+against `--no-fast-kernels`. On M1–M4 Macs without Metal 4 NAX hardware, portable
+`simdgroup_matrix` Flash Attention is available as an experimental opt-in
+(`FREEBINDCRAFT_METAL_SIMDGROUP_FLASH=1`; see [platform setup](../docs/platforms.md)).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_apple_silicon_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_apple_silicon_light.svg" />
+  <img src="figures/freebindcraft_apple_silicon_light.svg" width="1140" alt="Apple M5 Max MetalJAX 0.11.9+fbc5 benchmarks: 42% lower tmol batch footprint, 617-residue unchunked capacity unlock with zero pageouts, and 2.16 to 2.76x matched-SHA Metal 4 NAX gradient step speedups." />
+</picture>
+
+| Apple M5 Max (`128 GiB`, `fbc5`) metric | `v2.0.0` (`fbc5`) | `v2.1.0 --no-fast-kernels` | `v2.1.0` (`fbc5`) | Highlight |
+| --- | ---: | ---: | ---: | --- |
+| **`tmol` 1/4/20-pose batch `ri_phys`** | `8.25 GiB` | `5.60 GiB` | **`4.79 GiB`** | **`−42%`** vs. `v2.0.0` (`0` pageouts) |
+| **Unchunked capacity (`N = 617 aa`)** | Guard refused (`max 513 aa`) | Guard refused (`max 385 aa`) | **`13.23 s/step · 26.02 GiB`** | **Unlocked** (`0` pageouts; `768 aa` guarded under desktop load) |
+| **AF2 grad step: UBQ 146 / PD-L1 218 / CA2 406** | `0.60 / 1.16 / 4.73 s` | `1.25 / 2.90 / 12.65 s` | **`0.58 / 1.16 / 4.59 s`** | **`2.16× / 2.50× / 2.76×`** vs. same-build stock (`CA2 ri_phys −34%`: `28.2 → 18.6 GiB`) |
+| **`tmol` warm campaigns (UBQ / PD-L1 / CA2)** | — | `11.33 /hr` (UBQ) | **`16.21 / 13.32 / 3.97 /hr`** | **`1.43×`** same-build UBQ warm (`16.26 /hr` cold-cache warm; `0` pageouts) |
+
+## Cross-hardware and 3-backend reference matrix (archived Dec 2026)
+
+**Protocol difference vs. Epoch 1 above:** The five-device × three-backend matrix below
+(revision `f7caa8c8`, Dec 2026) executed a **1-MPNN fixed-replay diagnostic** (`3`
+relaxations per attempt, `XLA_PYTHON_CLIENT_PREALLOCATE=false`) to compare `tmol`,
+OpenMM, and PyRosetta across **RTX PRO 6000, H100 PCIe, A100 PCIe, L40, and M5 Max**.
+Because each attempt replays one MPNN sequence rather than live 4–10-sequence campaigns
+(`9–21` relaxations/attempt in the Epoch-1 tables above), per-trajectory times here are
+shorter and should not be mixed directly with the Epoch-1 campaign rates.
+
+Each NVIDIA entry runs a single-worker four-attempt campaign (`--trajectory-cache` off,
+private empty XLA/CUDA caches before attempt 1, default persistent XLA disk cache and
+persistent `tmol` worker warm across attempts 2–4, `BINDCRAFT_STRICT_BACKEND=1`).
+Ubiquitin contains `76 + 70 = 146` residues and carbonic anhydrase II (CA2) contains
+`256 + 150 = 406` residues. Each NVIDIA cell lists the **steady-state median in seconds**
+across attempts 2–4 (`n=3`), followed in parentheses by the **empty-cache first-trajectory
+launch-to-completion time** (attempt 1).
+
+![Workflow time by hardware and backend (Dec 2026 archived 1-MPNN fixed-work protocol)](figures/timing-3mode-overview.png)
 
 | System | Ubq `tmol` (s) | Ubq OpenMM (s) | Ubq PyRosetta (s) | CA2 `tmol` (s) | CA2 OpenMM (s) | CA2 PyRosetta (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -20,18 +151,22 @@ Each NVIDIA cell lists the **steady-state median in seconds** across attempts 2�
 
 *\*Apple M5 Max (`metaljax 0.11.9+fbc4`, 128 GB unified): archived Dec 2026 medians across `n=3` independent fresh processes (including startup).*
 
-[Download steady-state and cold-start CSV](figures/steady_state_medians.csv) · [Reproduce both README figures from tracked CSVs](../scripts/plot_benchmark_figures.py) (CSVs extracted from gitignored `runs/steady-state-benchmark-20261207/` and `runs/fbc4-benchmark-20261205/` archives)
+[Download steady-state and cold-start CSV](figures/steady_state_medians.csv) · [Reproduce the archived timing and optimization figures from tracked CSVs](../scripts/plot_benchmark_figures.py)
 
 ## Optimization attribution and memory reduction
 
-On each NVIDIA GPU tier, all arms ran back-to-back on the exact same physical GPU UUID, host CPU and driver:
-the pre-optimization `origin/master` worktree (`9af62280`), `f7caa8c8 --no-fast-kernels` with the default persistent XLA disk cache warm (`Warm stock`), a CA2 fixed-chunking control (`FREEBINDCRAFT_CUDA_UNCHUNKED_PREP=0`, holding `subbatch_size=4`), and shipping `f7caa8c8` (`Current`).
-At 406 residues, holding `subbatch_size=4` keeps PG4 `TriangleMultiplication` and fast `OuterProductMean` active while FreeBindCraft's `cuda_utils.py` dispatch guard (`min_batch=32` default) selects stock triangle attention, yielding a `1.08–1.16×` workflow ratio over warm stock (`−15%` to `−46%` VRAM); enabling VRAM-gated unchunking + `cuEquivariance` Flash TriAttn yields the full `2.69–3.86×` fast-path speedup.
-Apple M5 Max compares archived `n=3` independent fresh runs on the same Mac (`fbc3` commit `74462806` vs. `fbc4`, a full release comparison; `Fast path` is left blank because same-commit kernel controls are separate).
+In the archived Dec 2026 four-GPU study, all arms ran back-to-back on the exact same
+physical GPU, host CPU, and driver: pre-optimization `9af62280`, `f7caa8c8 --no-fast-kernels`
+with persistent XLA disk cache warm (`Warm stock`), a CA2 fixed-chunking control
+(`FREEBINDCRAFT_CUDA_UNCHUNKED_PREP=0`, holding `subbatch_size=4`), and shipping `f7caa8c8`
+(`v2.0.0` baseline). Apple M5 Max compares archived `n=3` independent fresh runs on the
+same Mac (`fbc3` commit `74462806` vs. `fbc4`).
 
-Memory columns report median per-attempt peak **NVML device VRAM** on NVIDIA (`XLA_PYTHON_CLIENT_PREALLOCATE=false`) and archived median peak **process physical footprint** on Apple M5 Max (`0` swap pageouts).
+Memory columns report median per-attempt peak **NVML device VRAM** on NVIDIA
+(`XLA_PYTHON_CLIENT_PREALLOCATE=false`) and archived median peak **process physical
+footprint** on Apple M5 Max (`0` swap pageouts).
 
-| Target | System (backend) | Baseline (s) | Warm stock (s) | Chunked fast (s) | Current (s) | Total speedup | Fast path | Peak memory (GiB, Δ%) |
+| Target | System (backend) | Baseline (s) | Warm stock (s) | Chunked fast (s) | `f7caa8c8` / `fbc4` (s) | Total speedup | Fast path | Peak memory (GiB, Δ%) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Ubiquitin | RTX PRO 6000 Server (`tmol`) | 144.7 | 63.4 | — | 46.9 | 3.09× | 1.35× | 5.71 → 5.71 (+0.1%) |
 | Ubiquitin | H100 PCIe (`tmol`) | 148.5 | 79.4 | — | 63.2 | 2.35× | 1.26× | 5.83 → 5.83 (0.0%) |
@@ -46,7 +181,7 @@ Memory columns report median per-attempt peak **NVML device VRAM** on NVIDIA (`X
 | CA2 | Apple M5 Max (`openmm`) | 1985.3 | — | — | 830.3 | 2.39× | — | 29.00 → 19.22 (−33.7%) |
 | CA2 | Apple M5 Max (`pyrosetta`) | 2001.2 | — | — | 869.8 | 2.30× | — | 29.19 → 19.42 (−33.5%) |
 
-[Download optimization attribution CSV](figures/optimization_medians.csv)
+[Download optimization attribution CSV](figures/optimization_medians.csv) · [Archived `v2.0.0` optimization overview figure](figures/optimization-speedup-overview.png)
 
 ## Packing workers on one GPU
 
@@ -80,7 +215,7 @@ two failed only shape complementarity and two failed only the interface methioni
 
 ## Paired scoring
 
-In a previously reported v1.0.9 paired check on five identical relaxed PDL1 complexes, `tmol` matched PyRosetta's interface residue
+In a previously reported `v1.0.9` paired check on five identical relaxed PDL1 complexes, `tmol` matched PyRosetta's interface residue
 and H-bond counts in all five. Buried unsatisfied H-bond counts differed by one on two structures.
 Absolute dG differences ranged from 0.12 to 3.66 REU.
 Surface hydrophobicity uses exposed area in `tmol` and OpenMM, and surface residue counts in PyRosetta.

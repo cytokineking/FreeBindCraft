@@ -31,18 +31,24 @@ def apply(package, assets):
     if actual == after:
         return dict(status='already applied', **manifest)
     matched_previous = None
+    interrupted_fresh_install = False
     if actual != before:
-        for prev in manifest.get('previous_revisions', []):
-            prev_files = prev.get('files') or {}
-            # Allow either a clean previous revision or an interrupted partial upgrade
-            # where every file strictly matches either the target `after` or that exact `prev`.
-            if set(prev_files) == set(files) and all(
-                actual[name] in (prev_files[name], after[name]) for name in files
-            ):
-                matched_previous = prev
-                break
-        if matched_previous is None:
-            raise RuntimeError('ColabDesign source differs from the exact pinned baseline; package unchanged')
+        if all(actual[name] in (before[name], after[name]) for name in files):
+            # Allow retry after an interrupted first install (e.g., new helper written
+            # before af/prep.py was patched, or vice versa).
+            interrupted_fresh_install = True
+        else:
+            for prev in manifest.get('previous_revisions', []):
+                prev_files = prev.get('files') or {}
+                # Allow either a clean previous revision or an interrupted partial upgrade
+                # where every file strictly matches either the target `after` or that exact `prev`.
+                if set(prev_files) == set(files) and all(
+                    actual[name] in (prev_files[name], after[name]) for name in files
+                ):
+                    matched_previous = prev
+                    break
+            if matched_previous is None:
+                raise RuntimeError('ColabDesign source differs from the exact pinned baseline; package unchanged')
     patch = full_patch
     for name, values in files.items():
         if 'payload' in values and sha(assets / values['payload']) != values['after']:
@@ -61,19 +67,20 @@ def apply(package, assets):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(package / name, target)
         env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(stage))
-        need_patch_apply = True
-        if matched_previous is not None:
-            if all(actual[name] == after[name] for name in non_payload_files):
-                need_patch_apply = False
-            else:
-                subprocess.run(
-                    ['git', 'apply', '-R', '--no-index', str(assets / matched_previous['reverse_patch'])],
-                    cwd=stage, env=env, check=True,
-                )
-                reverted = {name: sha(stage / 'colabdesign' / name) for name in non_payload_files}
-                expected_before = {name: before[name] for name in non_payload_files}
-                if reverted != expected_before:
-                    raise RuntimeError('ColabDesign reverse-patch checksum mismatch; package unchanged')
+        need_patch_apply = not all(actual[name] == after[name] for name in non_payload_files)
+        if interrupted_fresh_install and need_patch_apply and not all(
+            actual[name] == before[name] for name in non_payload_files
+        ):
+            raise RuntimeError('ColabDesign source differs from the exact pinned baseline; package unchanged')
+        if matched_previous is not None and need_patch_apply:
+            subprocess.run(
+                ['git', 'apply', '-R', '--no-index', str(assets / matched_previous['reverse_patch'])],
+                cwd=stage, env=env, check=True,
+            )
+            reverted = {name: sha(stage / 'colabdesign' / name) for name in non_payload_files}
+            expected_before = {name: before[name] for name in non_payload_files}
+            if reverted != expected_before:
+                raise RuntimeError('ColabDesign reverse-patch checksum mismatch; package unchanged')
         for name, values in files.items():
             if 'payload' in values:
                 target = stage / 'colabdesign' / name

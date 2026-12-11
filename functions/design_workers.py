@@ -49,11 +49,14 @@ def _load_contract_constants():
                     float(mod.DEFAULT_METAL_GPU_MEMORY_CAP),
                     float(mod.MAX_METAL_GPU_MEMORY_CAP),
                     tuple(mod.CUDA_UNCHUNKED_TIERS_GIB),
+                    tuple(mod.CUDA_FLASH_CHUNK_SIZES),
                     mod.recommended_cuda_unchunked_max_len,
+                    mod.recommended_cuda_flash_chunk_size,
                 )
         except Exception:
             pass
     fallback_tiers = ((14.5, 512), (22.0, 768), (42.0, 1024))
+    fallback_chunk_sizes = (32, 64, 128)
 
     def _fallback_max_len(effective_vram_gib: float) -> int:
         if effective_vram_gib <= 0.0:
@@ -63,7 +66,19 @@ def _load_contract_constants():
                 return max_len
         return 384
 
-    return (0.85, 0.75, 0.90, fallback_tiers, _fallback_max_len)
+    def _fallback_flash_chunk(total_len: int, effective_vram_gib: float) -> int:
+        n = max(1, int(total_len))
+        if effective_vram_gib <= 0.0:
+            return 32
+        base_gib = 3.5 + (18432.0 * n * n) / float(1024 ** 3)
+        headroom_gib = float(effective_vram_gib) - base_gib
+        if headroom_gib >= 12.0 and n <= 1536 and effective_vram_gib >= 22.0:
+            return 128
+        if headroom_gib >= 4.5 and n <= 2048 and effective_vram_gib >= 10.0:
+            return 64
+        return 32
+
+    return (0.85, 0.75, 0.90, fallback_tiers, fallback_chunk_sizes, _fallback_max_len, _fallback_flash_chunk)
 
 
 (
@@ -71,8 +86,34 @@ def _load_contract_constants():
     DEFAULT_METAL_GPU_MEMORY_CAP,
     MAX_METAL_GPU_MEMORY_CAP,
     CUDA_UNCHUNKED_TIERS_GIB,
+    CUDA_FLASH_CHUNK_SIZES,
     recommended_cuda_unchunked_max_len,
+    recommended_cuda_flash_chunk_size,
 ) = _load_contract_constants()
+
+_METAL_POLICY_MOD = None
+
+
+def _load_metal_execution_policy():
+    """Load pure-stdlib metal_execution_policy.py as the single Metal working-set formula owner."""
+    global _METAL_POLICY_MOD
+    if _METAL_POLICY_MOD is not None:
+        return _METAL_POLICY_MOD
+    policy_path = (
+        Path(__file__).resolve().parents[1]
+        / "installation"
+        / "colabdesign-metal"
+        / "metal_execution_policy.py"
+    )
+    if policy_path.is_file():
+        spec = importlib.util.spec_from_file_location("_bindcraft_metal_policy_dw", policy_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            _METAL_POLICY_MOD = mod
+            return _METAL_POLICY_MOD
+    return None
 
 DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR = 38000
 DESIGN_MODEL_RESIDENT_GB = 5.5
@@ -178,7 +219,19 @@ except Exception:
 
 _METAL_PROBE_SNIPPET = """
 import ctypes, importlib.util, json, os, sys
-info = {"recommended_working_set_gb": None, "has_metal_flash": False}
+sg_opt_in = (
+    os.environ.get("FREEBINDCRAFT_METAL_SIMDGROUP_FLASH", "").strip().lower() in ("1", "true", "yes", "on")
+    or os.environ.get("METALJAX_FORCE_SIMDGROUP_FLASH") == "1"
+)
+info = {
+    "recommended_working_set_gb": None,
+    "metal_fbc_caps": None,
+    "has_metal_nax": False,
+    "has_metal_r2_nax": False,
+    "has_metal_simdgroup_flash": False,
+    "metal_simdgroup_opt_in": sg_opt_in,
+    "has_metal_flash": False,
+}
 try:
     objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
     metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
@@ -219,7 +272,14 @@ for p in cand_paths:
                 abi_fn.argtypes = []
                 abi_fn.restype = ctypes.c_uint32
                 caps = int(abi_fn())
-                info["has_metal_flash"] = (caps & 0x12) == 0x12
+                has_nax = (caps & 0x12) == 0x12
+                has_r2_nax = (caps & 0x1a) == 0x1a
+                has_sg = (caps & 0x30) == 0x30
+                info["metal_fbc_caps"] = caps
+                info["has_metal_nax"] = has_nax
+                info["has_metal_r2_nax"] = has_r2_nax
+                info["has_metal_simdgroup_flash"] = has_sg
+                info["has_metal_flash"] = has_nax or (has_sg and sg_opt_in)
                 break
         except Exception:
             continue
@@ -624,7 +684,15 @@ def _probe_metal_runtime_via_subprocess() -> dict:
                 return parsed
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
-    return {"recommended_working_set_gb": None, "has_metal_flash": False}
+    return {
+        "recommended_working_set_gb": None,
+        "metal_fbc_caps": None,
+        "has_metal_nax": False,
+        "has_metal_r2_nax": False,
+        "has_metal_simdgroup_flash": False,
+        "metal_simdgroup_opt_in": False,
+        "has_metal_flash": False,
+    }
 
 
 def discover_metal_device(*, probe_runtime: bool = False, environ: dict | None = None) -> dict | None:
@@ -640,17 +708,38 @@ def discover_metal_device(*, probe_runtime: bool = False, environ: dict | None =
     if avail_gb is None:
         avail_gb = max(0.0, total_gb - claimed_gb)
     rws_gb = None
+    metal_fbc_caps = None
     has_flash = False
+    has_nax = False
+    has_r2_nax = False
+    has_sg = False
+    sg_opt_in = False
     if probe_runtime:
         probed = _probe_metal_runtime_via_subprocess()
         rws_gb = probed.get("recommended_working_set_gb")
-        has_flash = bool(probed.get("has_metal_flash", False))
+        if probed.get("metal_fbc_caps") is not None:
+            metal_fbc_caps = int(probed["metal_fbc_caps"])
+        has_nax = bool(probed.get("has_metal_nax", False))
+        has_r2_nax = bool(
+            probed.get(
+                "has_metal_r2_nax",
+                (metal_fbc_caps & 0x1A) == 0x1A if metal_fbc_caps is not None else has_nax,
+            )
+        )
+        has_sg = bool(probed.get("has_metal_simdgroup_flash", False))
+        sg_opt_in = bool(probed.get("metal_simdgroup_opt_in", False))
+        has_flash = bool(probed.get("has_metal_flash", has_nax or (has_sg and sg_opt_in)))
     return {
         "device_id": "metal:0",
         "total_gb": float(total_gb),
         "claimed_gb": float(claimed_gb),
         "available_gb": float(avail_gb),
         "recommended_working_set_gb": float(rws_gb) if rws_gb else None,
+        "metal_fbc_caps": metal_fbc_caps,
+        "has_metal_nax": has_nax,
+        "has_metal_r2_nax": has_r2_nax,
+        "has_metal_simdgroup_flash": has_sg,
+        "metal_simdgroup_opt_in": sg_opt_in,
         "has_metal_flash": has_flash,
     }
 
@@ -836,16 +925,31 @@ def estimate_metal_working_set_gb(
     residue_count: int,
     *,
     flash_attention: bool = False,
+    nax_qualified: bool = False,
     element_bytes: int = 2,
     num_heads: int = 4,
+    total_gb: float | None = None,
+    co_tenants: int = 1,
 ) -> float:
-    """Mirror metal_execution_policy.py working-set estimate for Apple Silicon planning."""
+    """Delegate Apple Silicon working-set estimation to the single canonical owner in metal_execution_policy.py."""
     n = max(1, int(residue_count))
+    policy_mod = _load_metal_execution_policy()
+    if policy_mod is not None and hasattr(policy_mod, "estimate_metal_design_working_set_bytes"):
+        total_bytes = int(float(total_gb) * float(1024 ** 3)) if total_gb is not None else None
+        est_bytes = policy_mod.estimate_metal_design_working_set_bytes(
+            n,
+            int(num_heads),
+            int(element_bytes),
+            flash_attention=bool(flash_attention),
+            nax_qualified=bool(nax_qualified),
+            total_bytes=total_bytes,
+            co_tenants=max(1, int(co_tenants)),
+        )
+        return float(est_bytes) / float(1024 ** 3)
+    # Conservative fallback if policy file is absent outside repo checkout.
     ratio = n / 406.0
     scale = max(ratio ** 2, ratio ** 3)
     dtype_heads = max(1.0, (float(element_bytes) / 2.0) * (float(num_heads) / 4.0))
-    if flash_attention:
-        return float(4.0 + 18.0 * scale * dtype_heads)
     return float(6.0 + 24.0 * scale * dtype_heads)
 
 
@@ -1438,10 +1542,39 @@ def choose_cuda_workers_for_card(
                 RuntimeWarning,
             )
         if chosen["k"] >= 2 and _straddling_range_hits_cliff(min_residue_count, residue_count, solo_tier_cap, chosen["tier_cap"]):
+            flash_chunks_on = (
+                fast_kernels_enabled
+                and kernel_mode == "cueq_o2"
+                and not _env_is_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS", env)
+            )
+            if flash_chunks_on:
+                raw_chunk = (env.get("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE") or "").strip()
+                override_chunk = None
+                if raw_chunk:
+                    try:
+                        cand_chunk = int(raw_chunk)
+                        if cand_chunk in CUDA_FLASH_CHUNK_SIZES:
+                            override_chunk = cand_chunk
+                    except ValueError:
+                        pass
+                if override_chunk is not None:
+                    chunk_note = (
+                        f"triggering Flash-safe cliff chunking (subbatch_size={override_chunk} via "
+                        "FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE override in {32, 64, 128} "
+                        "under cueq_tri_attn; non-Flash/FP32 falls back to subbatch_size=4)."
+                    )
+                else:
+                    flash_chunk = recommended_cuda_flash_chunk_size(residue_count, chosen["actual_bfc"])
+                    chunk_note = (
+                        f"triggering Flash-safe cliff chunking (subbatch_size={flash_chunk} in {{32, 64, 128}} "
+                        "under cueq_tri_attn; non-Flash/FP32 falls back to subbatch_size=4)."
+                    )
+            else:
+                chunk_note = "triggering non-Flash subbatch_size=4 chunking."
             warnings.warn(
                 f"--workers-per-gpu {chosen['k']} reduces JAX BFC slice to {chosen['actual_bfc']:.1f} GiB "
                 f"(unchunked cap={chosen['tier_cap']} < solo cap={solo_tier_cap} for N={residue_count}), "
-                "triggering subbatch_size=4 chunking (~3.7x slower).",
+                + chunk_note,
                 RuntimeWarning,
             )
         return _trace(
@@ -1517,21 +1650,71 @@ def design_workers_per_gpu(
     return workers
 
 
-def _metal_flash_enabled_for_plan(info: dict, *, fast_kernels_enabled: bool, environ: dict | None = None) -> bool:
-    """Mirror metal_utils.py + run_apple_silicon.sh Flash Triangle Attention gates."""
+def _metal_flash_plan_flags(
+    info: dict,
+    *,
+    fast_kernels_enabled: bool,
+    environ: dict | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(has_flash_memory_credit, nax_qualified)`` via shared resolve_metal_flash_selection."""
     env = os.environ if environ is None else environ
-    if not bool(info.get("has_metal_flash")):
-        return False
+    effective_env = env
+    if info.get("metal_fbc_caps") is not None:
+        caps = int(info["metal_fbc_caps"])
+    elif "has_metal_nax" in info or "has_metal_simdgroup_flash" in info or "has_metal_r2_nax" in info:
+        caps = 0
+        if info.get("has_metal_nax", False):
+            # Preserve explicit has_metal_r2_nax=False (0x12) vs full R2 NAX (0x1a).
+            caps |= 0x1A if info.get("has_metal_r2_nax", True) else 0x12
+        if info.get("has_metal_simdgroup_flash", False):
+            caps |= 0x30
+        if (
+            environ is None
+            and "FREEBINDCRAFT_METAL_SIMDGROUP_FLASH" not in env
+            and "METALJAX_FORCE_SIMDGROUP_FLASH" not in env
+            and info.get("metal_simdgroup_opt_in", False)
+        ):
+            effective_env = dict(env)
+            effective_env["FREEBINDCRAFT_METAL_SIMDGROUP_FLASH"] = "1"
+    else:
+        # Backward-compatible test fixtures providing only `has_metal_flash`.
+        caps = 0x1F if info.get("has_metal_flash", False) else 0x00
+
+    policy_mod = _load_metal_execution_policy()
+    if policy_mod is not None and hasattr(policy_mod, "resolve_metal_flash_selection"):
+        sel = policy_mod.resolve_metal_flash_selection(
+            caps,
+            effective_env,
+            flash_disabled_override=(not fast_kernels_enabled),
+        )
+        return bool(sel["flash_memory_credit"]), bool(sel["nax_qualified"])
+
+    # Conservative fallback if policy file is absent outside repo checkout.
     if not fast_kernels_enabled:
-        return False
-    if _env_is_disabled("FREEBINDCRAFT_METAL_FAST_KERNELS", env):
-        return False
-    if _env_is_disabled("FREEBINDCRAFT_METAL_FLASH_ATTN", env):
-        return False
-    # Disabling QKVG falls back D=16 TemplatePairStack attention to dense [N, 4, N, N].
-    if _env_is_disabled("FREEBINDCRAFT_METAL_FLASH_QKVG", env):
-        return False
-    return True
+        return False, False
+    has_nax = (caps & 0x12) == 0x12
+    has_r2_nax = (caps & 0x1A) == 0x1A
+    has_sg = (caps & 0x30) == 0x30
+    force_sg = effective_env.get("METALJAX_FORCE_SIMDGROUP_FLASH") == "1"
+    sg_opt_in = (
+        (effective_env.get("FREEBINDCRAFT_METAL_SIMDGROUP_FLASH") or "").strip().lower()
+        in ("1", "true", "yes", "on")
+        or force_sg
+    )
+    strict_false = frozenset({"0", "false", "no", "off"})
+    if (effective_env.get("FREEBINDCRAFT_METAL_FAST_KERNELS") or "").strip().lower() in strict_false:
+        return False, False
+    if (effective_env.get("FREEBINDCRAFT_METAL_FLASH_ATTN") or "").strip().lower() in strict_false:
+        return False, False
+    qkvg_ok = (effective_env.get("FREEBINDCRAFT_METAL_FLASH_QKVG") or "").strip().lower() not in strict_false
+    if force_sg and has_sg:
+        return True, False
+    if has_nax:
+        nax_q = bool(has_r2_nax and qkvg_ok)
+        return nax_q, nax_q
+    if has_sg and sg_opt_in:
+        return True, False
+    return False, False
 
 
 def _plan_metal_workers(
@@ -1567,7 +1750,7 @@ def _plan_metal_workers(
     claimed_gb = info["claimed_gb"]
     avail_gb = float(info.get("available_gb", max(0.0, total_gb - claimed_gb)) or 0.0)
     rws_gb = info.get("recommended_working_set_gb")
-    has_flash = _metal_flash_enabled_for_plan(info, fast_kernels_enabled=fast_kernels_enabled)
+    has_flash, nax_qualified = _metal_flash_plan_flags(info, fast_kernels_enabled=fast_kernels_enabled)
     helper_gb = (
         METAL_TMOL_HELPER_GB if backend == "tmol"
         else (METAL_OPENMM_HELPER_GB if backend == "openmm" else 0.0)
@@ -1588,8 +1771,19 @@ def _plan_metal_workers(
     drift_cushion_gb = min(4.0, total_gb / 16.0)
     raw_headroom_gb = max(0.0, sys_gb - claimed_gb)
     packed_headroom_gb = max(0.0, raw_headroom_gb - drift_cushion_gb)
-    need_gb = estimate_metal_working_set_gb(residue_count, flash_attention=has_flash) if residue_count else 0.0
-    need_mb = int(math.ceil(need_gb * 1024.0)) if residue_count else 0
+    def _need_gb_for_workers(cand_k: int) -> float:
+        if not residue_count:
+            return 0.0
+        return estimate_metal_working_set_gb(
+            residue_count,
+            flash_attention=has_flash,
+            nax_qualified=nax_qualified,
+            total_gb=total_gb,
+            co_tenants=max(1, int(cand_k)),
+        )
+
+    def _need_mb_for_workers(cand_k: int) -> int:
+        return int(math.ceil(_need_gb_for_workers(cand_k) * 1024.0)) if residue_count else 0
 
     def _effective_worker_budget_gb(cand_k: int) -> float:
         if cand_k == 1:
@@ -1615,7 +1809,7 @@ def _plan_metal_workers(
         # Empirically calibrated from Apple M5 Max (128 GB unified, Metal 4 NAX Flash):
         # k=2 delivers +23-38% pure AF2 design speedup (N=100..146) and 1.76x tmol bridge
         # with 0 pageouts, while N>=224 saturates (1.06-1.07x). Unlock k=2 strictly on
-        # flash-enabled >=96 GiB unified hosts for N<=160 when live headroom, host RAM,
+        # qualified M5 NAX >=96 GiB unified hosts for N<=160 when live headroom, host RAM,
         # and CPU core ceilings all admit both workers.
         per_worker_host_gb = TMOL_HOST_MEMORY_PER_WORKER_GB if backend == "tmol" else HOST_MEMORY_PER_WORKER_GB
         metal_host_ceiling = max(1, int(avail_gb // per_worker_host_gb))
@@ -1627,6 +1821,9 @@ def _plan_metal_workers(
         elif not has_flash:
             k = 1
             reason = "metal_auto_no_flash"
+        elif not nax_qualified:
+            k = 1
+            reason = "metal_auto_non_nax"
         elif total_gb < METAL_AUTO_MIN_RAM_GB:
             k = 1
             reason = "metal_auto_ram_conservative"
@@ -1636,7 +1833,7 @@ def _plan_metal_workers(
         elif auto_ceiling < 2:
             k = 1
             reason = "metal_auto_ceiling_1"
-        elif _effective_worker_budget_mb(2) >= need_mb:
+        elif _effective_worker_budget_mb(2) >= _need_mb_for_workers(2):
             k = 2
             reason = "metal_auto_packed"
         else:
@@ -1662,13 +1859,14 @@ def _plan_metal_workers(
         elif req_n > 1:
             max_fit = 1
             for cand_k in range(2, req_n + 1):
-                if _effective_worker_budget_mb(cand_k) >= need_mb:
+                if _effective_worker_budget_mb(cand_k) >= _need_mb_for_workers(cand_k):
                     max_fit = cand_k
             k = max_fit
             if k < req_n:
+                packed_need_gb = _need_gb_for_workers(req_n)
                 warnings.warn(
                     f"Capping Apple Silicon --workers-per-gpu {req_n} to {k} "
-                    f"(headroom {raw_headroom_gb:.1f} GiB under cap={cap:.2f}, need ~{need_gb:.1f} GiB + {helper_gb:.1f} GiB helper/worker).",
+                    f"(headroom {raw_headroom_gb:.1f} GiB under cap={cap:.2f}, need ~{packed_need_gb:.1f} GiB + {helper_gb:.1f} GiB helper/worker).",
                     RuntimeWarning,
                 )
                 reason = "metal_explicit_memory_capped"
@@ -1702,7 +1900,7 @@ def _plan_metal_workers(
             "metal_budget_mb": budget_mb,
             "decision": (
                 f"metal:0 requested={requested} granted={k} ({reason}, cap={cap:.2f}, "
-                f"sys={sys_mb}MiB, budget={budget_mb}MiB/worker, flash={has_flash})"
+                f"sys={sys_mb}MiB, budget={budget_mb}MiB/worker, flash={has_flash}, nax={nax_qualified})"
             ),
         }
         for rung in range(k)

@@ -21,14 +21,22 @@ Run the full verifier on a GPU host after deployment.
 
 Fast kernels activate automatically on supported NVIDIA GPUs with compute capability `sm_80+`.
 The attention path uses cuEquivariance when available and falls back to cuDNN when needed.
-The planner considers per-worker VRAM before selecting unchunked execution.
+The planner considers per-worker effective BFC VRAM before selecting unchunked execution:
+`< 14.5 / 14.5 / 22 / 42 GiB` select unchunked length caps of `384 / 512 / 768 / 1024`.
+Above the unchunked cap under BF16 `cueq_tri_attn`, Flash-safe cliff chunking selects a
+VRAM-tiered `subbatch_size` in `{32, 64, 128}` (overrideable via
+`FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE` or disabled via `FREEBINDCRAFT_CUDA_FLASH_CHUNKS=0`)
+so `cueq_tri_attn` stays active across full chunks and remainder shards instead of dropping
+to non-Flash `subbatch_size=4`; FP32 and non-cuEquivariance paths retain `subbatch_size=4`.
 Use `--no-fast-kernels` for a stock-kernel comparison.
 
-The CUDA XLA compilation cache is on by default. Compiled executables are keyed by shape
-and compilation configuration. Compatible trajectories, workers and resumed jobs can load
-them after `clear_mem()` releases in-memory compilations. A new length can require a new compile.
-The default private cache lives below `~/.cache/freebindcraft/jax_xla_cache/` (or XDG cache home),
-with a namespace for the runtime versions. Set `FREEBINDCRAFT_CUDA_COMPILATION_CACHE=0` to opt out.
+The CUDA XLA compilation cache is on by default, with persistence thresholds lowered to
+`0` s / `-1` B (`FREEBINDCRAFT_CUDA_CACHE_THRESHOLDS=1`) and a 4 GiB LRU size bound when
+managed. Compiled executables are keyed by shape and compilation configuration. Compatible
+trajectories, workers and resumed jobs can load them after `clear_mem()` releases in-memory
+compilations. A new length can require a new compile. The default private cache lives below
+`~/.cache/freebindcraft/jax_xla_cache/` (or XDG cache home), with a namespace for the runtime
+versions. Set `FREEBINDCRAFT_CUDA_COMPILATION_CACHE=0` to opt out.
 
 ## Apple Silicon
 
@@ -42,15 +50,29 @@ JAX_PLATFORMS=metal .venv-metaljax/bin/python extras/check_apple_installation.py
 ```
 
 The Apple installation includes tmol by default. Add `--with-pyrosetta` when that engine is required.
+When upgrading an existing `.venv-metaljax` checkout, re-run
+`.venv-metaljax/bin/python installation/apply_colabdesign_metal.py` (or `bash install_apple_silicon.sh`)
+to update the installed ColabDesign Metal preparation policy.
 Launch with `./run_apple_silicon.sh` to configure JAX Metal, OpenMM and the native helpers.
-Runtime capability probing enables Metal 4 flash attention on supported M5+ devices.
-M1–M4 machines use the portable kernels supported by the device.
+Runtime capability probing enables Metal 4 NAX flash attention by default on supported M5+ devices.
+On solo (`k=1`) 128 GiB+ M5 NAX hosts with live memory telemetry, the unchunked design preflight
+scales up to `N <= 1024` (`29 / 44 / 66 GiB` estimates at `N = 512 / 768 / 1024` plus a `4 GiB`
+drift cushion); `N = 768–1024` require a quiet 128 GiB host with sufficient free unified memory
+under the default `0.75` cap, or an explicit `--gpu-memory-cap` (up to `0.90`) or
+`FREEBINDCRAFT_METAL_CHUNKING=1` when other applications occupy unified memory. Smaller unified-memory
+tiers (`<= 96 GiB`), packed multi-worker runs (`k >= 2`), and non-NAX backends retain the
+conservative cubic preflight above 406 residues until physically qualified.
+M1–M4 machines use the portable kernels supported by the device by default; portable
+`simdgroup_matrix` Flash Attention (`FREEBINDCRAFT_METAL_SIMDGROUP_FLASH=1`, requiring
+`MetalJAX 0.11.9+fbc5` / `caps & 0x30 == 0x30`) remains experimental opt-in pending physical
+M1–M4 hardware qualification.
 
 | Launcher control | Effect |
 | --- | --- |
 | `--no-attention-epilogues` | Disables the attention epilogues and flash attention. |
 | `--no-fast-kernels` | Disables non-bit-exact accelerated kernels. |
 | `FREEBINDCRAFT_METAL_CHUNKING=1` | Allows chunking for complexes above 384 total residues to reduce memory demand. |
+| `FREEBINDCRAFT_METAL_SIMDGROUP_FLASH=1` | Opts into experimental portable `simdgroup_matrix` Flash Attention on M1–M4 (`MetalJAX 0.11.9+fbc5`). |
 
 ## Docker on NVIDIA Linux
 

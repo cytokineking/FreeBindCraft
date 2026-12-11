@@ -385,10 +385,16 @@ class TrajectoryTelemetry:
             "ipsae_val_s": 0.0,
             "mpnn_relax_s": 0.0,
             "mpnn_score_s": 0.0,
+            "mpnn_tmol_async_wait_s": 0.0,
             "val_prep_monomer_s": 0.0,
             "af2_monomer_s": 0.0,
             "monomer_align_rmsd_s": 0.0,
             "mpnn_csv_filter_io_s": 0.0,
+        }
+        # Overlapped background work durations (reported separately; never summed into foreground stages).
+        self.async_work: dict[str, float] = {
+            "tmol_relax_bg_s": 0.0,
+            "tmol_score_bg_s": 0.0,
         }
         # Iteration step summaries (isolating iter_0 compile/deserialization).
         self.step_stats: dict[str, Any] = {
@@ -444,6 +450,10 @@ class TrajectoryTelemetry:
     def add_sub(self, key: str, dur_s: float) -> None:
         self.sub_stages[key] = self.sub_stages.get(key, 0.0) + max(0.0, float(dur_s))
 
+    def add_async_work(self, key: str, dur_s: float) -> None:
+        """Accumulate overlapped background work duration separately from foreground stages."""
+        self.async_work[key] = self.async_work.get(key, 0.0) + max(0.0, float(dur_s))
+
     def record_step_durations(self, prefix: str, durations_s: list[float]) -> None:
         if not durations_s:
             return
@@ -495,6 +505,7 @@ class TrajectoryTelemetry:
             "unaccounted_s": round(unaccounted_s, 6),
             "stages": {k: round(v, 6) for k, v in self.stages.items()},
             "sub_stages": {k: round(v, 6) for k, v in self.sub_stages.items()},
+            "async_work": {k: round(v, 6) for k, v in self.async_work.items()},
             "step_stats": dict(self.step_stats),
             "counts": dict(self.counts),
             "spans": self.spans,

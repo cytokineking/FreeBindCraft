@@ -66,6 +66,15 @@
 | `BINDCRAFT_TMOL_TIMEOUT_SECONDS` | No timeout | Positive finite worker request timeout. |
 | `BINDCRAFT_TMOL_DEVICE` | Automatic | Worker device policy (auto, cuda or cpu). |
 | `BINDCRAFT_TMOL_MPS_MEMORY_FRACTION` | Unset | Override PyTorch MPS memory fraction. |
+| `FREEBINDCRAFT_ASYNC_TMOL` | Auto (on for Apple Silicon and single-worker CUDA >= 40 GiB VRAM; off on packed or < 40 GiB CUDA) | Overlap background `tmol` relax and interface scoring with monomer AF2 validation (`1`/`0`). |
+| `FREEBINDCRAFT_ASYNC_TMOL_MPS_OFFLOAD` | `auto` | Control `tmol` MPS offload during Apple Silicon async overlap (`auto`, `1`, or `0` for CPU-only). |
+| `FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE` | 4 on Apple Silicon / >= 40 GiB CUDA, 2 otherwise | Bounded PoseStack chunk size for batched `tmol` relaxation. |
+| `FREEBINDCRAFT_SCORE_ALT_THREADS` | Auto | Parallel FreeSASA/DSSP/SC thread count during batched interface scoring. |
+| `FREEBINDCRAFT_AF2_GRAPH_PATCHES` | 1 (off under `--no-fast-kernels`) | Master toggle for shared pure-JAX AF2 graph patches (`extra_msa_skip` and `fast_opm`). |
+| `FREEBINDCRAFT_EXTRA_MSA_SKIP` | 1 on CUDA; memory-guarded on Metal (> 36 GiB with live headroom) | Static zero-mask `extra_msa_stack` fast path. |
+| `FREEBINDCRAFT_FAST_OPM`, `FREEBINDCRAFT_FAST_OPM_MAX_NSEQ` | 1, 8 | Shared shallow-MSA bilinear outer product mean and sequence-count cap. |
+| `FREEBINDCRAFT_LEAN_STOPPED_RECYCLE` | `on` on Metal, `off` on CUDA | Lean `prev`-only non-final stopped recycles (`0`/`off`, `1`/`on`, or `always`). |
+| `FREEBINDCRAFT_VAL_FORILOOP` | 0 (opt-in) | Single-XLA `fori_loop` validation recycles for long same-length campaigns (`1` to enable). |
 | `TMOL_PYTHON` | Conda worker if present, else running Python | Interpreter override. |
 | `OPENMM_PLATFORM_ORDER` | Activated Linux/Docker: CUDA. Apple launcher: OpenCL | Ordered platforms. Unconfigured GPU path tries Metal/OpenCL/CUDA on Darwin and OpenCL/CUDA elsewhere. |
 | `FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS` | 1 | Number of cached length runtimes. |
@@ -80,8 +89,11 @@
 | `FREEBINDCRAFT_CUDA_TRI_MUL` | On | Triangle multiplication. |
 | `FREEBINDCRAFT_CUDA_FAST_OPM` | On | Shallow-MSA outer product mean. |
 | `FREEBINDCRAFT_CUDA_UNCHUNKED_PREP` | On when eligible | VRAM-gated unchunked preparation. |
-| `FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN` | Tier-dependent: 384/512/768/1024 | Override maximum unchunked length. |
-| `FREEBINDCRAFT_CUDA_COMPILATION_CACHE` | On | Persistent XLA cache. |
+| `FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN` | Tier-dependent: 384/512/768/1024 | Override maximum unchunked length (effective BFC tiers `< 14.5 / 14.5 / 22 / 42 GiB`). |
+| `FREEBINDCRAFT_CUDA_FLASH_CHUNKS` | On | Keep `cueq_tri_attn` Flash active above the unchunked cap using `{32, 64, 128}` chunks instead of `subbatch_size=4`. |
+| `FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE` | VRAM-tiered auto in `{32, 64, 128}` | Explicit Flash-safe chunk override (`32`, `64`, or `128`; invalid values warn and fall back to auto). |
+| `FREEBINDCRAFT_CUDA_COMPILATION_CACHE` | On | Persistent XLA cache (4 GiB LRU bounded when managed). |
+| `FREEBINDCRAFT_CUDA_CACHE_THRESHOLDS` | On (`0` s / `-1` B) | Persist fast-compiling and small XLA executables (`FREEBINDCRAFT_CUDA_CACHE_MIN_COMPILE_SECS`, `FREEBINDCRAFT_CUDA_CACHE_MIN_ENTRY_SIZE_BYTES`). |
 | `FREEBINDCRAFT_CUDA_SELFTEST_CACHE` | On when caches enabled | Reuse self-test results. |
 | `JAX_COMPILATION_CACHE_DIR` | ABI-specific directory below `$XDG_CACHE_HOME/freebindcraft/jax_xla_cache` | Override location. XDG default is `~/.cache`. |
 | `JAX_ENABLE_COMPILATION_CACHE` | Enabled | false disables persistent compilation caching. |
@@ -92,11 +104,13 @@
 | --- | --- | --- |
 | `FREEBINDCRAFT_METAL_FAST_KERNELS` | 1 | Master non-bit-exact acceleration switch. |
 | `FREEBINDCRAFT_METAL_FLASH_ATTN`, `FREEBINDCRAFT_METAL_FLASH_QKVG` | 1 each | Capability-gated flash attention and fused projections. |
+| `FREEBINDCRAFT_METAL_SIMDGROUP_FLASH` | 0 (opt-in) | Experimental portable `simdgroup_matrix` Flash Attention on M1–M4 with `MetalJAX 0.11.9+fbc5` (`caps & 0x30 == 0x30`); M5 NAX stays default-on. |
+| `FREEBINDCRAFT_METAL_EXTRA_MSA_SKIP` | Auto (> 36 GiB with live headroom) | Override static `extra_msa_skip` on Metal (`1`/`0`); takes precedence over `FREEBINDCRAFT_EXTRA_MSA_SKIP` on Metal. |
 | `FREEBINDCRAFT_METAL_HAIKU_LN` | 1 | Haiku layer normalization. |
 | `FREEBINDCRAFT_METAL_TRI_MUL`, `FREEBINDCRAFT_METAL_TRI_MUL_PG4` | 1 each | Triangle multiplication and portable PG4 path. |
 | `FREEBINDCRAFT_METAL_TRANSITION`, `FREEBINDCRAFT_METAL_FAST_OPM` | 1 each | Transition and outer product mean. |
 | `FREEBINDCRAFT_METAL_THREEFRY` | 1 | Bit-exact random number kernel. |
-| `FREEBINDCRAFT_METAL_CHUNKING` | Off | Enable chunking on large complexes. |
+| `FREEBINDCRAFT_METAL_CHUNKING` | Off | Enable chunking on large complexes (required when unchunked preflight refuses or live headroom is unavailable above 406 residues). |
 | `FREEBINDCRAFT_METALJAX`, `FREEBINDCRAFT_METALJAX_WHEEL` | frozen, no override | Wheel selection and optional local wheel path. |
 | `FREEBINDCRAFT_SKIP_MACOS_VERSION_CHECK` | 0 | Installer version-check override. |
 | `FREEBINDCRAFT_INSTALL_PYROSETTA` | Installer selection | Internal dependency-check input. |
@@ -133,7 +147,7 @@
 | `.campaign_state.json`, `.mpnn_sequences.json` | Campaign ledger and in-flight sequence claims |
 | `.campaign_state.lock`, `.campaign_owner.lock`, `.finalize.lock`, `.mpnn_sequences.lock` | State, owner, ranking and sequence synchronization |
 | `.trajectory-schedule.json`, `.trajectory-schedule.worker<ID>.json` | Cached-length schedule checkpoints |
-| `telemetry/<invocation_id>/*.jsonl` | Per-process coordinator, worker and device telemetry |
+| `telemetry/<invocation_id>/*.jsonl` | Per-process coordinator, worker and device telemetry. Under `trajectory` events, `sub_stages.mpnn_tmol_async_wait_s` records foreground critical-path wait on async `tmol` joins (disjoint from `mpnn_relax_s` / `mpnn_score_s`), while `async_work.tmol_relax_bg_s` and `async_work.tmol_score_bg_s` report overlapped background durations separately so foreground wall time is never double-counted. |
 
 ## Utilities
 

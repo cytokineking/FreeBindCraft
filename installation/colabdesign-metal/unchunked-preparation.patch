@@ -1,6 +1,6 @@
 --- a/colabdesign/af/prep.py
 +++ b/colabdesign/af/prep.py
-@@ -23,16 +23,76 @@
+@@ -23,17 +23,86 @@
  class _af_prep:
  
    def _prep_model(self, **kwargs):
@@ -14,10 +14,15 @@
 -
 -    self._opt = copy_dict(self.opt)  
 +    """Select the Metal chunking policy before tracing either callable."""
++    validation_only = bool(kwargs.pop("validation_only", False))
 +    backend = jax.default_backend()
 +    if backend == "metal":
 +      import copy
-+      from colabdesign.af.metal_execution_policy import select_global_policy, current_metal_memory
++      from colabdesign.af.metal_execution_policy import (
++          select_global_policy,
++          current_metal_memory,
++          resolve_prep_flash_flags,
++      )
 +      # The runner may alias self._cfg. Commit a private configuration only
 +      # after memory admission and construction of both callables succeed.
 +      cfg = copy.deepcopy(self._cfg)
@@ -31,16 +36,10 @@
 +        except (AttributeError, NotImplementedError, RuntimeError):
 +          stats = {}
 +        try:
-+          import os as _os
-+          from colabdesign.af.alphafold.model import modules as _af_modules
-+          _qkvg_ok = _os.environ.get("FREEBINDCRAFT_METAL_FLASH_QKVG", "1").strip().lower() not in ("0", "false", "no", "off")
-+          _flash_attn = bool(
-+              getattr(getattr(_af_modules, "Attention", None), "_fbc_flash_patched", False)
-+              and global_config.bfloat16
-+              and _qkvg_ok
-+          )
++          _flash_attn, _nax_qualified = resolve_prep_flash_flags(global_config.bfloat16)
 +        except Exception:
 +          _flash_attn = False
++          _nax_qualified = False
 +        memory = current_metal_memory(
 +            total_residues, heads, 2 if global_config.bfloat16 else 4,
 +            device_limit_bytes=stats.get("bytes_limit"),
@@ -53,7 +52,16 @@
 +            recycles=self.opt.get("num_recycles", cfg.model.num_recycle),
 +            recycle_mode=self._args.get("recycle_mode", "last"),
 +            model_kind="multimer" if self._args.get("use_multimer", False) else "monomer",
-+            flash_attention=_flash_attn)
++            flash_attention=_flash_attn,
++            validation_only=validation_only,
++            nax_qualified=_nax_qualified)
++        if total_residues > 406 and memory.get("status") != "admitted":
++          reasons = "; ".join(memory.get("uncertainty") or ()) or memory.get("note") or "unverified memory headroom"
++          raise MemoryError(
++              f"Refusing unchunked Metal preparation for N={total_residues} (> 406) because "
++              f"memory preflight status is {memory.get('status')!r} ({reasons}); "
++              "set FREEBINDCRAFT_METAL_CHUNKING=1, reduce the target size, or use a larger-memory host."
++          )
 +      else:
 +        # The unchunked working-set estimate does not apply to chunked jobs.
 +        memory = {"status": "native_guards_only"}
@@ -63,7 +71,7 @@
 +        if prepared["runner"].config.model.global_config.subbatch_size != policy["global_subbatch_size"]:
 +          raise RuntimeError("Prepared Metal model does not match the selected chunking policy")
 +        self._cfg, self._model = cfg, prepared
-+      self._execution_policy = dict(policy, memory=memory)
++      self._execution_policy = dict(policy, memory=memory, validation_only=validation_only)
 +    else:
 +      # Preserve the pinned dependency's CPU/CUDA preparation behavior.
 +      if not hasattr(self,"_model") or self._cfg != self._model["runner"].config:
@@ -74,15 +82,17 @@
 +          self._model["fn"] = self._get_model(self._cfg)["fn"]
 +      self._execution_policy = {
 +          "backend": backend, "total_residues": int(sum(self._lengths)),
-+          "global_subbatch_size": self._cfg.model.global_config.subbatch_size}
++          "global_subbatch_size": self._cfg.model.global_config.subbatch_size,
++          "validation_only": validation_only}
 +
 +    self._opt = copy_dict(self.opt)
      self.restart(**kwargs)
-+
+ 
 +  def get_execution_policy(self):
 +    """Return a copy of the current preparation policy and memory estimate."""
 +    import copy
 +    return copy.deepcopy(self._execution_policy)
- 
++
    def _prep_features(self, num_res, num_seq=None, num_templates=1):
      '''process features'''
+     if num_seq is None: num_seq = self._num

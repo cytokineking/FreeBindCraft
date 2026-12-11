@@ -140,7 +140,7 @@ Verbatim notice from the upstream ColabDesign license:
 | `PDBFixer` | https://github.com/openmm/pdbfixer | MIT |
 | `PyTorch` | https://pytorch.org | BSD-3-Clause |
 | `JAX` | https://github.com/jax-ml/jax | Apache-2.0 |
-| `MetalJAX` (`metaljax 0.11.9+fbc4`) *(Apple Silicon)* | https://github.com/cytokineking/metaljax (upstream: https://github.com/eterevsky/metaljax) | Apache-2.0 (`Copyright (c) Oleg Eterevsky`; includes OpenXLA/PJRT under Apache-2.0 and vendored Apple `MLX` under MIT; preserve wheel `LICENSE`, `LICENSES/MLX-MIT.txt`, and `THIRD_PARTY_NOTICES` when redistributing) |
+| `MetalJAX` (`metaljax 0.11.9+fbc5`) *(Apple Silicon)* | https://github.com/cytokineking/metaljax (upstream: https://github.com/eterevsky/metaljax) | Apache-2.0 (`Copyright (c) Oleg Eterevsky`; includes OpenXLA/PJRT under Apache-2.0 and vendored Apple `MLX` under MIT; preserve wheel `LICENSE`, `LICENSES/MLX-MIT.txt`, and `THIRD_PARTY_NOTICES` when redistributing) |
 | `MLX` (vendored in `metaljax`) *(Apple Silicon)* | https://github.com/ml-explore/mlx | MIT (`Copyright (c) 2023 Apple Inc.`) |
 | `cuEquivariance` (`cuequivariance`, `cuequivariance-jax`) | https://github.com/NVIDIA/cuEquivariance | Apache-2.0 (`Copyright (c) NVIDIA CORPORATION & AFFILIATES`) |
 | `cuEquivariance Ops` (`cuequivariance-ops-cu12`, `cuequivariance-ops-jax-cu12`, `0.14.0`) *(Linux CUDA)* | https://pypi.org/project/cuequivariance-ops-cu12/ | License Agreement for NVIDIA Math Libraries Software Development Kits (`LicenseRef-NvidiaProprietary`; proprietary binary wheels with package `Third_party_attr.txt` notices and redistribution conditions; automatic Tier-2 cuDNN/stock runtime fallback if omitted) |

@@ -15,11 +15,55 @@ safe MLX allocator cache release (`clear_metal_cache`).
 import ctypes
 from functools import partial
 import os
+import sys
+import warnings
 import jax
 import jax.numpy as jnp
 
 _CLEAR_CACHE_FN = None
 _PLUGIN_FBC_CAPS = None
+_PLUGIN_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_METAL_POLICY_MOD = None
+_TRUE_ENV_VALUES = frozenset({'1', 'true', 'yes', 'on'})
+_FALSE_ENV_VALUES = frozenset({'0', 'false', 'no', 'off'})
+_LEGACY_FALSE_ENV_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
+
+
+def _env_opt_in(name: str, environ=None) -> bool:
+    """Strict opt-in env boolean parser: only 1/true/yes/on enables; typos never enable."""
+    env = os.environ if environ is None else environ
+    raw = env.get(name)
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in _TRUE_ENV_VALUES
+
+
+def _env_enabled(name: str, default: str = '1', environ=None) -> bool:
+    """Parse an on/off env flag with explicit true/false sets, falling back to default."""
+    env = os.environ if environ is None else environ
+    raw = env.get(name)
+    if raw is None or str(raw).strip() == '':
+        return str(default).strip().lower() in _TRUE_ENV_VALUES
+    norm = str(raw).strip().lower()
+    if norm in _TRUE_ENV_VALUES:
+        return True
+    if norm in _FALSE_ENV_VALUES:
+        return False
+    return str(default).strip().lower() in _TRUE_ENV_VALUES
+
+
+def _parse_tri_state_env(name: str, environ=None) -> tuple[bool | None, bool]:
+    """Parse an optional override env var -> (value_or_none, is_invalid)."""
+    env = os.environ if environ is None else environ
+    raw = env.get(name)
+    if raw is None or str(raw).strip() == '':
+        return None, False
+    norm = str(raw).strip().lower()
+    if norm in _TRUE_ENV_VALUES:
+        return True, False
+    if norm in _FALSE_ENV_VALUES:
+        return False, False
+    return None, True
 
 
 def _jacobi4(matrix):
@@ -155,12 +199,13 @@ def _find_loaded_dylib(substring: bytes, env_override: str = None):
 def metal_plugin_capabilities() -> int:
     """Return FreeBindCraft kernel capability bitmask from the loaded MetalJAX plugin.
 
-    Bit 0 (0x1): portable Apple Silicon kernels (threefry, haiku_ln, tri_mul, clear_cache).
     Bit 0 (0x01): portable Apple Silicon kernels (threefry, haiku_ln, tri_mul, clear_cache).
     Bit 1 (0x02): Metal 4 / M5 NAX Flash Triangle Attention.
     Bit 2 (0x04): Round 2 portable kernels (zero-copy tri_mul_pg4).
     Bit 3 (0x08): Round 2 Metal 4 / M5 NAX kernels (fused flash_tri_attn_qkvg + D=16).
     Bit 4 (0x10): Flash Attention v2 ABI (L[B,H,N,2] natural-unit float2 normalizer, bf16 dBpart).
+    Bit 5 (0x20): Portable Apple7+ (M1-M5) simdgroup_matrix Flash Triangle Attention
+                  (requires v2 ABI bit 0x10 -> (caps & 0x30) == 0x30; opt-in on M1-M4).
     """
     global _PLUGIN_FBC_CAPS
     if _PLUGIN_FBC_CAPS is not None:
@@ -184,6 +229,40 @@ def metal_plugin_capabilities() -> int:
     return 0
 
 
+def metal_simdgroup_flash_opt_in(environ=None) -> bool:
+    """Return True only when portable simdgroup_matrix Flash Attention is explicitly opted in.
+
+    Matches native C++ (`flash_tri_attn.cc:EnvFlagDefault`) grammar verbatim for
+    `METALJAX_FORCE_SIMDGROUP_FLASH` (only literal ``"1"`` forces simdgroup_matrix).
+    """
+    env = os.environ if environ is None else environ
+    return (
+        _env_opt_in('FREEBINDCRAFT_METAL_SIMDGROUP_FLASH', env)
+        or env.get('METALJAX_FORCE_SIMDGROUP_FLASH') == '1'
+    )
+
+
+def metal_plugin_capability_flags(caps: int | None = None, *, environ=None) -> dict:
+    """Decode a MetalJAX FreeBindCraft capability bitmask into named boolean flags."""
+    c = metal_plugin_capabilities() if caps is None else int(caps)
+    nax_flash = (c & 0x12) == 0x12
+    r2_nax = (c & 0x1a) == 0x1a
+    simdgroup_flash = (c & 0x30) == 0x30
+    sg_opt_in = metal_simdgroup_flash_opt_in(environ)
+    sg_effective = simdgroup_flash and sg_opt_in
+    return {
+        'caps': c,
+        'fbc_kernels': bool(c & 0x1),
+        'r2_portable': bool(c & 0x4),
+        'nax_flash': nax_flash,
+        'r2_nax': r2_nax,
+        'simdgroup_flash': simdgroup_flash,
+        'simdgroup_opt_in': sg_opt_in,
+        'flash_attn': nax_flash or sg_effective,
+        'flash_qkvg': r2_nax or sg_effective,
+    }
+
+
 def metal_plugin_identity() -> dict:
     """Return provenance metadata for the active MetalJAX native plugin."""
     import hashlib
@@ -197,15 +276,26 @@ def metal_plugin_identity() -> dict:
     digest = None
     if path and os.path.isfile(path):
         try:
-            with open(path, 'rb') as fh:
-                digest = hashlib.file_digest(fh, 'sha256').hexdigest()
+            st = os.stat(path)
+            cache_k = (path, st.st_mtime_ns, st.st_size)
+            digest = _PLUGIN_SHA256_CACHE.get(cache_k)
+            if digest is None:
+                with open(path, 'rb') as fh:
+                    digest = hashlib.file_digest(fh, 'sha256').hexdigest()
+                _PLUGIN_SHA256_CACHE[cache_k] = digest
         except OSError:
             pass
+    caps = metal_plugin_capabilities()
+    flags = metal_plugin_capability_flags(caps)
     return {
         'version': version,
         'path': path,
         'sha256': digest,
-        'caps': hex(metal_plugin_capabilities()),
+        'caps': hex(caps),
+        'nax_flash': flags['nax_flash'],
+        'simdgroup_flash': flags['simdgroup_flash'],
+        'simdgroup_opt_in': flags['simdgroup_opt_in'],
+        'flash_attn': flags['flash_attn'],
     }
 
 
@@ -227,6 +317,25 @@ def metal_plugin_has_r2_portable() -> bool:
 def metal_plugin_has_r2_nax() -> bool:
     """Return True if the active MetalJAX plugin & GPU support Round 2 Flash v2 NAX ABI."""
     return (metal_plugin_capabilities() & 0x1a) == 0x1a
+
+
+def metal_plugin_has_simdgroup_flash() -> bool:
+    """Return True if the active MetalJAX plugin supports M1-M5 simdgroup_matrix Flash v2 ABI (0x30)."""
+    return (metal_plugin_capabilities() & 0x30) == 0x30
+
+
+def metal_plugin_has_flash_attn() -> bool:
+    """Return True if M5 NAX is available or portable simdgroup_matrix Flash is available & opted in."""
+    return metal_plugin_has_nax() or (
+        metal_plugin_has_simdgroup_flash() and metal_simdgroup_flash_opt_in()
+    )
+
+
+def metal_plugin_has_flash_qkvg() -> bool:
+    """Return True if fused QKVG Flash Attention is eligible (M5 R2 NAX or opted-in fbc5 0x30)."""
+    return metal_plugin_has_r2_nax() or (
+        metal_plugin_has_simdgroup_flash() and metal_simdgroup_flash_opt_in()
+    )
 
 
 def clear_metal_cache() -> None:
@@ -377,67 +486,333 @@ def _flash_tri_attn_qkvg_bwd(res, g_out):
 _metal_flash_tri_attn_qkvg.defvjp(_flash_tri_attn_qkvg_fwd, _flash_tri_attn_qkvg_bwd)
 
 _NAX_SELFTEST_OK = None
+_METAL_FLASH_SELFTEST_CACHE: dict[tuple, bool] = {}
+
+
+def _flash_selftest_dtype_key(environ=None) -> str:
+    env = os.environ if environ is None else environ
+    sg_dtype = str(env.get('METALJAX_SIMDGROUP_FLASH_DTYPE', '')).strip().lower()
+    arch = str(env.get('MLX_METAL_GPU_ARCH', '')).strip().lower()
+    return f'{sg_dtype}|{arch}' if arch else sg_dtype
+
+
+def _flash_selftest_plugin_key(caps: int | None = None) -> tuple:
+    ident = metal_plugin_identity()
+    c = metal_plugin_capabilities() if caps is None else int(caps)
+    return (ident.get('version'), ident.get('path'), ident.get('sha256'), hex(c))
+
+
+def _resolve_flash_eligibility(*, caps: int | None = None, environ=None) -> dict:
+    env = os.environ if environ is None else environ
+    c = metal_plugin_capabilities() if caps is None else int(caps)
+    policy_mod = _load_metal_execution_policy()
+    if policy_mod is not None and hasattr(policy_mod, 'resolve_metal_flash_selection'):
+        return policy_mod.resolve_metal_flash_selection(c, env)
+    nax_available = (c & 0x12) == 0x12
+    r2_nax_available = (c & 0x1A) == 0x1A
+    simdgroup_available = (c & 0x30) == 0x30
+    force_sg = env.get('METALJAX_FORCE_SIMDGROUP_FLASH') == '1'
+    simdgroup_opt_in = _env_opt_in('FREEBINDCRAFT_METAL_SIMDGROUP_FLASH', env) or force_sg
+    fast_k_val, _ = _parse_tri_state_env('FREEBINDCRAFT_METAL_FAST_KERNELS', env)
+    flash_attn_val, _ = _parse_tri_state_env('FREEBINDCRAFT_METAL_FLASH_ATTN', env)
+    qkvg_val, _ = _parse_tri_state_env('FREEBINDCRAFT_METAL_FLASH_QKVG', env)
+    enabled_by_env = (fast_k_val is not False) and (flash_attn_val is not False)
+    qkvg_enabled = (qkvg_val is not False)
+
+    if not enabled_by_env:
+        backend = 'none'
+    elif force_sg and simdgroup_available:
+        backend = 'simdgroup'
+    elif nax_available:
+        backend = 'nax'
+    elif simdgroup_available and simdgroup_opt_in:
+        backend = 'simdgroup'
+    else:
+        backend = 'none'
+
+    eligible = backend != 'none'
+    r2_qkvg_eligible = bool(
+        eligible
+        and qkvg_enabled
+        and ((backend == 'nax' and r2_nax_available) or (backend == 'simdgroup' and simdgroup_available))
+    )
+    nax_qualified = bool(backend == 'nax' and r2_nax_available and qkvg_enabled)
+    support_d16 = bool(eligible and (r2_qkvg_eligible or backend == 'simdgroup'))
+    return {
+        'caps': c,
+        'backend': backend,
+        'eligible': eligible,
+        'has_flash': eligible,
+        'flash_memory_credit': bool(eligible and support_d16),
+        'nax_available': nax_available,
+        'r2_nax_available': r2_nax_available,
+        'simdgroup_available': simdgroup_available,
+        'simdgroup_opt_in': simdgroup_opt_in,
+        'force_simdgroup': force_sg,
+        'qkvg_enabled': qkvg_enabled,
+        'r2_qkvg_eligible': r2_qkvg_eligible,
+        'support_d16': support_d16,
+        'nax_qualified': nax_qualified,
+    }
+
+
+def _metal_flash_selftest_cache_key(
+    use_r2: bool,
+    *,
+    backend: str | None = None,
+    check_d16: bool | None = None,
+    caps: int | None = None,
+    environ=None,
+) -> tuple:
+    env = os.environ if environ is None else environ
+    if backend is None:
+        backend = _resolve_flash_eligibility(caps=caps, environ=env)['backend']
+    verify_d16 = bool(use_r2 or backend == 'simdgroup') if check_d16 is None else bool(check_d16)
+    return (
+        str(backend),
+        _flash_selftest_dtype_key(env),
+        bool(use_r2),
+        bool(verify_d16),
+        _flash_selftest_plugin_key(caps),
+    )
+
+
+def metal_effective_flash_info(*, caps: int | None = None, environ=None) -> dict:
+    """Return structured effective Metal Flash Attention state shared by runtime, planner, and prep."""
+    env = os.environ if environ is None else environ
+    resolved = _resolve_flash_eligibility(caps=caps, environ=env)
+    backend = resolved['backend']
+    eligible = resolved['eligible']
+    r2_qkvg_eligible = resolved['r2_qkvg_eligible']
+    support_d16 = resolved['support_d16']
+
+    if eligible:
+        cache_key = _metal_flash_selftest_cache_key(
+            r2_qkvg_eligible,
+            backend=backend,
+            check_d16=support_d16,
+            caps=resolved['caps'],
+            environ=env,
+        )
+        verified = _METAL_FLASH_SELFTEST_CACHE.get(cache_key)
+    else:
+        verified = None
+
+    af_modules = sys.modules.get('colabdesign.af.alphafold.model.modules')
+    attn_patched = bool(
+        af_modules is not None
+        and getattr(getattr(af_modules, 'Attention', None), '_fbc_flash_patched', False)
+    )
+    active = bool(eligible and verified is True and attn_patched)
+    return {
+        'caps': resolved['caps'],
+        'backend': backend,
+        'eligible': eligible,
+        'has_flash': resolved['has_flash'],
+        'flash_memory_credit': resolved['flash_memory_credit'],
+        'nax_available': resolved['nax_available'],
+        'r2_nax_available': resolved['r2_nax_available'],
+        'simdgroup_available': resolved['simdgroup_available'],
+        'simdgroup_opt_in': resolved['simdgroup_opt_in'],
+        'r2_qkvg_eligible': r2_qkvg_eligible,
+        'support_d16': support_d16,
+        'nax_qualified': resolved['nax_qualified'],
+        'verified': verified,
+        'active': active,
+    }
+
+
+def _tensor_parity_ok(got, ref, *, min_cos: float = 0.995, max_rel_norm_err: float = 0.08) -> bool:
+    """Verify finiteness, directional cosine similarity, and relative-norm magnitude sanity."""
+    g = jnp.asarray(got, dtype=jnp.float32).ravel()
+    r = jnp.asarray(ref, dtype=jnp.float32).ravel()
+    if not (bool(jnp.all(jnp.isfinite(g))) and bool(jnp.all(jnp.isfinite(r)))):
+        return False
+    gn = float(jnp.linalg.norm(g))
+    rn = float(jnp.linalg.norm(r))
+    if rn <= 1e-7:
+        return gn <= 1e-4
+    if gn <= 1e-12:
+        return False
+    cos = float(jnp.dot(g, r) / (gn * rn))
+    rel_norm_err = abs(gn - rn) / rn
+    return (cos >= min_cos) and (rel_norm_err <= max_rel_norm_err)
+
+
+def _verify_metal_flash_attn(
+    use_r2: bool,
+    *,
+    check_d16: bool | None = None,
+    backend: str | None = None,
+) -> bool:
+    """Run a synchronous Metal Flash Attention self-test on B=5, N=17, H=2 across enabled paths.
+
+    Exercises:
+      - `B=5, N=17, H=2` (`nbg=2`: all 4 simdgroups in `bg=0`, ragged `b_ok` in `bg=1`,
+        and multi-group `dBias` reduction).
+      - Both a broadcast mask `(1, 1, 1, N)` and a per-batch mask `(B, 1, 1, N)` with a
+        fully masked row (all keys `-1e9`), plus nonzero pair bias `(H, N, N)`.
+      - Independent verification of `Y`, `dQ`, `dK`, `dV`, `dGate`, `dGateBias`, and `dBias`
+        (cosine similarity AND finite/relative-norm magnitude sanity) against FP32 reference.
+      - Every enabled path & head-dim: separate QKV `D=32`, separate QKV `D=16` whenever
+        `D=16` is enabled (including when `use_r2=True`), and fused QKVG `D=32`/`D=16` when
+        `use_r2=True`.
+    """
+    global _NAX_SELFTEST_OK
+    resolved_backend = (
+        _resolve_flash_eligibility()['backend'] if backend is None else str(backend)
+    )
+    verify_d16 = bool(use_r2 or resolved_backend == 'simdgroup') if check_d16 is None else bool(check_d16)
+    cache_key = _metal_flash_selftest_cache_key(
+        use_r2,
+        backend=resolved_backend,
+        check_d16=verify_d16,
+    )
+    if cache_key in _METAL_FLASH_SELFTEST_CACHE:
+        _NAX_SELFTEST_OK = _METAL_FLASH_SELFTEST_CACHE[cache_key]
+        return _NAX_SELFTEST_OK
+
+    try:
+        # B=5, N=17, H=2 -> nbg=2 (full 4-simdgroup bg=0 + ragged bg=1) & partial 1-row tail tile.
+        b, n, h = 5, 17, 2
+        bias = jax.random.normal(jax.random.PRNGKey(3), (h, n, n), jnp.bfloat16) * 0.3
+        # Per-batch mask with batch 0 fully masked (all keys -1e9), batches 1..3 tail-masked, batch 4 ragged.
+        mask_full = (
+            jnp.zeros((b, 1, 1, n), jnp.bfloat16)
+            .at[0, :, :, :].set(-1e9)
+            .at[1:4, :, :, -2:].set(-1e9)
+            .at[4, :, :, -3:].set(-1e9)
+        )
+        # Broadcast mask (1, 1, 1, N) across all B=5 batches.
+        mask_bcast = jnp.zeros((1, 1, 1, n), jnp.bfloat16).at[:, :, :, -2:].set(-1e9)
+        masks = (mask_full, mask_bcast)
+
+        def _check_sep(head_dim: int, seed_base: int) -> bool:
+            q = jax.random.normal(jax.random.PRNGKey(seed_base), (b, n, h, head_dim), jnp.bfloat16) * 0.4
+            k = jax.random.normal(jax.random.PRNGKey(seed_base + 1), (b, n, h, head_dim), jnp.bfloat16) * 0.4
+            v = jax.random.normal(jax.random.PRNGKey(seed_base + 2), (b, n, h, head_dim), jnp.bfloat16) * 0.4
+            g_out = jax.random.normal(jax.random.PRNGKey(seed_base + 3), (b, n, h, head_dim), jnp.bfloat16) * 0.5
+
+            for m_in in masks:
+                def _got_sep(qq, kk, vv, bb):
+                    y = _metal_flash_tri_attn(qq, kk, vv, m_in, bb)
+                    loss = jnp.sum(y.astype(jnp.float32) * g_out.astype(jnp.float32))
+                    return loss, y
+
+                def _ref_sep(qq, kk, vv, bb):
+                    logits = jnp.clip(
+                        jnp.einsum('bqhc,bkhc->bhqk', qq.astype(jnp.float32), kk.astype(jnp.float32))
+                        + bb.astype(jnp.float32)[None, ...]
+                        + m_in.astype(jnp.float32),
+                        -1e8,
+                        1e8,
+                    )
+                    y = jnp.einsum('bhqk,bkhc->bqhc', jax.nn.softmax(logits, axis=-1), vv.astype(jnp.float32))
+                    loss = jnp.sum(y * g_out.astype(jnp.float32))
+                    return loss, y
+
+                (loss_got, y_got), (dq, dk, dv, db) = jax.jit(
+                    jax.value_and_grad(_got_sep, argnums=(0, 1, 2, 3), has_aux=True)
+                )(q, k, v, bias)
+                (loss_ref, y_ref), (ref_dq, ref_dk, ref_dv, ref_db) = jax.jit(
+                    jax.value_and_grad(_ref_sep, argnums=(0, 1, 2, 3), has_aux=True)
+                )(q, k, v, bias)
+
+                if not (
+                    bool(jnp.isfinite(loss_got))
+                    and _tensor_parity_ok(y_got, y_ref)
+                    and _tensor_parity_ok(dq, ref_dq)
+                    and _tensor_parity_ok(dk, ref_dk)
+                    and _tensor_parity_ok(dv, ref_dv)
+                    and _tensor_parity_ok(db, ref_db)
+                ):
+                    return False
+            return True
+
+        def _check_qkvg(head_dim: int, seed_base: int) -> bool:
+            qkvg = jax.random.normal(jax.random.PRNGKey(seed_base), (b, n, 4, h, head_dim), jnp.bfloat16) * 0.4
+            gb = jax.random.normal(jax.random.PRNGKey(seed_base + 1), (h, head_dim), jnp.bfloat16) * 0.3 + 0.5
+            g_out = jax.random.normal(jax.random.PRNGKey(seed_base + 2), (b, n, h, head_dim), jnp.bfloat16) * 0.5
+
+            for m_in in masks:
+                def _got_qkvg(x, gate_b, bb):
+                    y = _metal_flash_tri_attn_qkvg(x, gate_b, m_in, bb)
+                    loss = jnp.sum(y.astype(jnp.float32) * g_out.astype(jnp.float32))
+                    return loss, y
+
+                def _ref_qkvg(x, gate_b, bb):
+                    xf = x.astype(jnp.float32)
+                    qf, kf, vf, gf = xf[:, :, 0], xf[:, :, 1], xf[:, :, 2], xf[:, :, 3]
+                    logits = jnp.clip(
+                        jnp.einsum('bqhc,bkhc->bhqk', qf, kf)
+                        + bb.astype(jnp.float32)[None, ...]
+                        + m_in.astype(jnp.float32),
+                        -1e8,
+                        1e8,
+                    )
+                    ao = jnp.einsum('bhqk,bkhc->bqhc', jax.nn.softmax(logits, axis=-1), vf)
+                    y = ao * jax.nn.sigmoid(gf + gate_b.astype(jnp.float32))
+                    loss = jnp.sum(y * g_out.astype(jnp.float32))
+                    return loss, y
+
+                (loss_got, y_got), (dqkvg, dgb, db) = jax.jit(
+                    jax.value_and_grad(_got_qkvg, argnums=(0, 1, 2), has_aux=True)
+                )(qkvg, gb, bias)
+                (loss_ref, y_ref), (ref_dqkvg, ref_dgb, ref_db) = jax.jit(
+                    jax.value_and_grad(_ref_qkvg, argnums=(0, 1, 2), has_aux=True)
+                )(qkvg, gb, bias)
+
+                if not (
+                    bool(jnp.isfinite(loss_got))
+                    and _tensor_parity_ok(y_got, y_ref)
+                    and _tensor_parity_ok(dqkvg[:, :, 0], ref_dqkvg[:, :, 0])  # dQ
+                    and _tensor_parity_ok(dqkvg[:, :, 1], ref_dqkvg[:, :, 1])  # dK
+                    and _tensor_parity_ok(dqkvg[:, :, 2], ref_dqkvg[:, :, 2])  # dV
+                    and _tensor_parity_ok(dqkvg[:, :, 3], ref_dqkvg[:, :, 3])  # dGate
+                    and _tensor_parity_ok(dgb, ref_dgb)                         # dGateBias
+                    and _tensor_parity_ok(db, ref_db)                           # dBias
+                ):
+                    return False
+            return True
+
+        ok = _check_sep(32, 10)
+        if ok and verify_d16:
+            # Always check separate D=16 even when use_r2=True because dispatch can select separate D=16!
+            ok = _check_sep(16, 20)
+        if ok and use_r2:
+            ok = _check_qkvg(32, 30) and (not verify_d16 or _check_qkvg(16, 40))
+
+        _METAL_FLASH_SELFTEST_CACHE[cache_key] = bool(ok)
+        _NAX_SELFTEST_OK = bool(ok)
+        if not ok:
+            warnings.warn(
+                'Metal Flash Attention self-test failed; falling back to portable Metal attention.',
+                RuntimeWarning,
+            )
+    except Exception as exc:
+        warnings.warn(
+            f'Metal Flash Attention self-test raised {exc!r}; falling back to portable Metal attention.',
+            RuntimeWarning,
+        )
+        _METAL_FLASH_SELFTEST_CACHE[cache_key] = False
+        _NAX_SELFTEST_OK = False
+    return bool(_METAL_FLASH_SELFTEST_CACHE[cache_key])
 
 
 def _verify_nax_flash_attn(use_r2_nax: bool) -> bool:
-    """Run a tiny synchronous NAX Flash Attention self-test so incompatible hosts disable it cleanly."""
-    global _NAX_SELFTEST_OK
-    if _NAX_SELFTEST_OK is not None:
-        return _NAX_SELFTEST_OK
-    try:
-        key = jax.random.PRNGKey(0)
-        q = jax.random.normal(key, (1, 16, 1, 32), jnp.bfloat16) * 0.2
-        k = jax.random.normal(jax.random.PRNGKey(1), (1, 16, 1, 32), jnp.bfloat16) * 0.2
-        v = jax.random.normal(jax.random.PRNGKey(2), (1, 16, 1, 32), jnp.bfloat16) * 0.2
-        mask = jnp.zeros((1, 1, 1, 16), jnp.bfloat16)
-        bias = jax.random.normal(jax.random.PRNGKey(3), (1, 16, 16), jnp.bfloat16) * 0.1
-        y, gq = jax.jit(
-            jax.value_and_grad(lambda qq: jnp.sum(_metal_flash_tri_attn(qq, k, v, mask, bias) ** 2))
-        )(q)
-        y_val = float(y)
-        gq_fin = bool(jnp.all(jnp.isfinite(gq)))
-        logits = jnp.clip(jnp.einsum('bqhc,bkhc->bhqk', q.astype(jnp.float32), k.astype(jnp.float32)) + bias.astype(jnp.float32), -1e8, 1e8)
-        ref_y = jnp.einsum('bhqk,bkhc->bqhc', jax.nn.softmax(logits, axis=-1), v.astype(jnp.float32))
-        ref_val = float(jnp.sum(ref_y ** 2))
-        ok = gq_fin and (abs(y_val - ref_val) <= max(1e-2, 5e-2 * abs(ref_val)))
-        if ok and use_r2_nax:
-            qkvg = jax.random.normal(jax.random.PRNGKey(4), (1, 16, 4, 1, 16), jnp.bfloat16) * 0.2
-            gb = jnp.ones((1, 16), jnp.bfloat16)
-            y2, g2 = jax.jit(
-                jax.value_and_grad(lambda x: jnp.sum(_metal_flash_tri_attn_qkvg(x, gb, mask, bias) ** 2))
-            )(qkvg)
-            def _ref_qkvg_loss(x):
-                xf = x.astype(jnp.float32)
-                qf, kf, vf, gf = xf[:, :, 0], xf[:, :, 1], xf[:, :, 2], xf[:, :, 3]
-                lg = jnp.clip(jnp.einsum('bqhc,bkhc->bhqk', qf, kf) + bias.astype(jnp.float32), -1e8, 1e8)
-                ao = jnp.einsum('bhqk,bkhc->bqhc', jax.nn.softmax(lg, axis=-1), vf)
-                yg = ao * jax.nn.sigmoid(gf + gb.astype(jnp.float32))
-                return jnp.sum(yg ** 2)
-            ref_y2, ref_g2 = jax.jit(jax.value_and_grad(_ref_qkvg_loss))(qkvg)
-            y2_val, ref_y2_val = float(y2), float(ref_y2)
-            g2_f = g2.astype(jnp.float32).ravel()
-            rg2_f = ref_g2.astype(jnp.float32).ravel()
-            g2_cos = float(jnp.dot(g2_f, rg2_f) / (jnp.linalg.norm(g2_f) * jnp.linalg.norm(rg2_f) + 1e-12))
-            ok = (
-                bool(jnp.isfinite(y2))
-                and bool(jnp.all(jnp.isfinite(g2)))
-                and abs(y2_val - ref_y2_val) <= max(1e-2, 5e-2 * abs(ref_y2_val))
-                and g2_cos > 0.995
-            )
-        _NAX_SELFTEST_OK = bool(ok)
-        if not _NAX_SELFTEST_OK:
-            import warnings
-            warnings.warn('Metal 4 NAX Flash Attention self-test failed; falling back to portable Metal attention.', RuntimeWarning)
-    except Exception as exc:
-        import warnings
-        warnings.warn(f'Metal 4 NAX Flash Attention self-test raised {exc!r}; falling back to portable Metal attention.', RuntimeWarning)
-        _NAX_SELFTEST_OK = False
-    return _NAX_SELFTEST_OK
+    """Backward-compatible alias for `_verify_metal_flash_attn`."""
+    return _verify_metal_flash_attn(use_r2_nax)
 
 
 def enable_metal_flash_attention(min_seq_len: int = 16) -> bool:
-    """Route AF2 Attention.__call__ (kd=vd in {16, 32}, bf16) to M5 NAX Flash Triangle Attention."""
-    if not metal_plugin_has_nax():
+    """Route AF2 Attention.__call__ (kd=vd in {16, 32}, bf16) to Metal Flash Triangle Attention.
+
+    Supports M5 Metal 4 NAX (`caps & 0x12 == 0x12`, default-on) and portable M1-M5
+    `simdgroup_matrix` Flash Attention (`caps & 0x30 == 0x30`, opt-in via
+    `FREEBINDCRAFT_METAL_SIMDGROUP_FLASH=1` or `METALJAX_FORCE_SIMDGROUP_FLASH=1`).
+    """
+    info = _resolve_flash_eligibility()
+    if not info['eligible']:
         return False
     import haiku as hk
     from haiku._src import module as hk_module
@@ -451,8 +826,9 @@ def enable_metal_flash_attention(min_seq_len: int = 16) -> bool:
         return True
     orig_call = cls.__call__
     orig_unbound = getattr(orig_call, '__wrapped__', orig_call)
-    use_r2_nax = metal_plugin_has_r2_nax() and os.environ.get('FREEBINDCRAFT_METAL_FLASH_QKVG', '1') != '0'
-    if not _verify_nax_flash_attn(use_r2_nax):
+    use_flash_qkvg = info['r2_qkvg_eligible']
+    support_d16 = info['support_d16']
+    if not _verify_metal_flash_attn(use_flash_qkvg, check_d16=support_d16, backend=info['backend']):
         return False
 
     def _patched_call(self, q_data, m_data, bias, nonbatched_bias=None):
@@ -463,7 +839,7 @@ def enable_metal_flash_attention(min_seq_len: int = 16) -> bool:
             return orig_unbound(self, q_data, m_data, bias, nonbatched_bias=nonbatched_bias)
         kd = key_dim // num_head
         vd = value_dim // num_head
-        allowed_d = (16, 32) if use_r2_nax else (32,)
+        allowed_d = (16, 32) if support_d16 else (32,)
         use_flash = (
             nonbatched_bias is not None
             and q_data.dtype == jnp.bfloat16
@@ -508,7 +884,7 @@ def enable_metal_flash_attention(min_seq_len: int = 16) -> bool:
         q_scale = jnp.asarray(kd ** (-0.5), dtype=q_data.dtype)
 
         bsz, nlen = int(q_data.shape[0]), int(q_data.shape[1])
-        if use_r2_nax and self.config.gating and (q_data is m_data):
+        if use_flash_qkvg and self.config.gating and (q_data is m_data):
             gating_weights = hk.get_parameter(
                 'gating_w', shape=(c_in, num_head, vd),
                 dtype=q_data.dtype, init=hk.initializers.Constant(0.0),
@@ -912,88 +1288,147 @@ def enable_metal_fast_transition() -> bool:
     return True
 
 
-def enable_metal_fast_opm(max_nseq: int = 8) -> bool:
-    """Use exact bilinear factorization for shallow-MSA OuterProductMean (N_seq <= max_nseq)."""
-    import haiku as hk
-    from haiku._src import module as hk_module
-    from colabdesign.af.alphafold.model import modules, common_modules
+def enable_metal_fast_opm(max_nseq=None) -> bool:
+    """Use exact bilinear factorization for shallow-MSA OuterProductMean (N_seq <= max_nseq).
 
-    cls = getattr(modules, 'OuterProductMean', None)
-    if cls is None:
-        return False
-    if getattr(cls, '_fbc_opm_patched', False):
-        return True
-    orig_call = cls.__call__
-    orig_unbound = getattr(orig_call, '__wrapped__', orig_call)
+    Delegates to the shared implementation in ``functions/af2_graph_patches.py``.
+    """
+    from .af2_graph_patches import enable_fast_opm
 
-    def _patched_opm_call(self, act, mask):
-        if act.ndim != 3 or int(act.shape[0]) > max_nseq or mask.ndim != 2 or mask.shape != act.shape[:2]:
-            return orig_unbound(self, act, mask)
-        gc = self.global_config
-        c = self.config
-        s, n, _ = act.shape
-        co = int(c.num_outer_channel)
-        out_c = int(self.num_output_channel)
+    return enable_fast_opm(max_nseq=max_nseq)
 
-        mask3 = mask[..., None].astype(act.dtype)
-        act = common_modules.LayerNorm([-1], True, True, name='layer_norm_input')(act)
-        left_act = mask3 * common_modules.Linear(
-            co, initializer='linear', name='left_projection'
-        )(act)
-        right_act = mask3 * common_modules.Linear(
-            co, initializer='linear', name='right_projection'
-        )(act)
 
-        init_w = (
-            hk.initializers.Constant(0.0)
-            if gc.zero_init
-            else hk.initializers.VarianceScaling(scale=2.0, mode='fan_in')
+def _load_metal_execution_policy():
+    """Load metal_execution_policy with small-Mac extra_msa_skip guard helpers."""
+    global _METAL_POLICY_MOD
+    if _METAL_POLICY_MOD is not None:
+        return _METAL_POLICY_MOD
+    try:
+        from colabdesign.af import metal_execution_policy as installed_mod
+        if (
+            hasattr(installed_mod, 'current_metal_extra_msa_skip_policy')
+            and hasattr(installed_mod, 'resolve_metal_flash_selection')
+        ):
+            _METAL_POLICY_MOD = installed_mod
+            return _METAL_POLICY_MOD
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        from pathlib import Path
+        asset_path = (
+            Path(__file__).resolve().parents[1]
+            / 'installation'
+            / 'colabdesign-metal'
+            / 'metal_execution_policy.py'
         )
-        output_w = hk.get_parameter(
-            'output_w', shape=(co, co, out_c), dtype=act.dtype, init=init_w
-        )
-        output_b = hk.get_parameter(
-            'output_b', shape=(out_c,), dtype=act.dtype, init=hk.initializers.Constant(0.0),
-        )
+        if asset_path.is_file():
+            spec = importlib.util.spec_from_file_location('_fbc_metal_execution_policy', asset_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if (
+                    hasattr(mod, 'current_metal_extra_msa_skip_policy')
+                    and hasattr(mod, 'resolve_metal_flash_selection')
+                ):
+                    _METAL_POLICY_MOD = mod
+                    return _METAL_POLICY_MOD
+    except Exception:
+        pass
+    return None
 
-        w_ecf = jnp.transpose(output_w, (1, 0, 2)).reshape((co, co * out_c))
-        tmp = jnp.matmul(right_act.reshape((s * n, co)), w_ecf).reshape((s, n, co, out_c))
-        tmp_2d = jnp.transpose(tmp, (0, 2, 1, 3)).reshape((s * co, n * out_c))
-        left_2d = jnp.transpose(left_act, (1, 0, 2)).reshape((n, s * co))
-        out = jnp.matmul(left_2d, tmp_2d).reshape((n, n, out_c)) + output_b
 
-        norm = jnp.einsum('abc,adc->bdc', mask[..., None], mask[..., None])
-        return out / (1e-3 + norm)
+def metal_extra_msa_skip_policy(*, environ=None) -> tuple[bool, dict]:
+    """Return ``(allowed, details)`` for enabling static extra_msa_skip on Metal.
 
-    cls.__call__ = hk_module.wrap_method('__call__', _patched_opm_call, lambda c=cls: c)
-    cls._fbc_opm_patched = True
-    return True
+    Protects memory-constrained Macs (<= 36 GiB unified memory or low available
+    headroom) from the +3.5 GiB transient MLX validation peak unless explicitly
+    forced by ``FREEBINDCRAFT_METAL_EXTRA_MSA_SKIP=1`` or
+    ``FREEBINDCRAFT_EXTRA_MSA_SKIP=1`` (misspelled values warn and fall back to policy).
+    """
+    policy_mod = _load_metal_execution_policy()
+    if policy_mod is not None and hasattr(policy_mod, 'current_metal_extra_msa_skip_policy'):
+        return policy_mod.current_metal_extra_msa_skip_policy(environ=environ)
+    env = os.environ if environ is None else environ
+    raw_master = env.get('FREEBINDCRAFT_AF2_GRAPH_PATCHES')
+    if raw_master is not None and str(raw_master).strip().lower() in _LEGACY_FALSE_ENV_VALUES:
+        return False, {
+            'allowed': False,
+            'reason': 'af2_graph_patches_disabled',
+            'source': 'FREEBINDCRAFT_AF2_GRAPH_PATCHES',
+        }
+    for env_name in ('FREEBINDCRAFT_METAL_EXTRA_MSA_SKIP', 'FREEBINDCRAFT_EXTRA_MSA_SKIP'):
+        parsed, invalid = _parse_tri_state_env(env_name, env)
+        if invalid:
+            warnings.warn(
+                f"Ignoring unrecognized {env_name}={env.get(env_name)!r}; expected one of "
+                "1/true/yes/on or 0/false/no/off. Falling back to automatic Metal memory policy.",
+                RuntimeWarning,
+            )
+            continue
+        if parsed is not None:
+            return parsed, {
+                'allowed': parsed,
+                'reason': 'explicit_env_forced' if parsed else 'explicit_env_disabled',
+                'source': env_name,
+            }
+    return False, {
+        'allowed': False,
+        'reason': 'policy_unavailable',
+        'source': 'metal_memory_guard',
+    }
 
 
 def enable_metal_fast_kernels() -> dict:
     """Enable supported Apple Silicon Metal kernels automatically based on GPU & plugin capability.
 
-    All portable optimizations (including shallow-MSA bilinear OPM) are enabled by
-    default on Metal. Metal 4 NAX Flash Triangle Attention is gated dynamically on
-    GPU + OS capability so M1-M4 Macs transparently fall back to portable kernels.
+    All portable optimizations (including shallow-MSA bilinear OPM and shared AF2
+    graph patches) are enabled by default on Metal, subject to the small-Mac
+    unified-memory guard on static extra_msa_skip. Flash Triangle Attention is
+    default-on for M5 NAX (`caps & 0x12 == 0x12`) and opt-in for portable M1-M4
+    `simdgroup_matrix` (`caps & 0x30 == 0x30`, requiring
+    `FREEBINDCRAFT_METAL_SIMDGROUP_FLASH=1` or `METALJAX_FORCE_SIMDGROUP_FLASH=1`).
     Set FREEBINDCRAFT_METAL_FAST_KERNELS=0 to disable all non-bit-exact kernels.
     """
     enabled = {}
     if jax.default_backend().lower() != 'metal':
         return enabled
     has_plugin = metal_plugin_has_fbc_kernels()
-    has_nax = metal_plugin_has_nax()
-    if has_plugin and os.environ.get('FREEBINDCRAFT_METAL_THREEFRY', '1') != '0':
+    flash_info = _resolve_flash_eligibility()
+    if has_plugin and _env_enabled('FREEBINDCRAFT_METAL_THREEFRY', '1'):
         enabled['threefry'] = enable_metal_threefry()
-    if os.environ.get('FREEBINDCRAFT_METAL_FAST_KERNELS', '1') != '0':
-        if has_nax and os.environ.get('FREEBINDCRAFT_METAL_FLASH_ATTN', '1') != '0':
+    if _env_enabled('FREEBINDCRAFT_METAL_FAST_KERNELS', '1'):
+        if flash_info['eligible']:
             enabled['flash_attn'] = enable_metal_flash_attention()
-        if has_plugin and os.environ.get('FREEBINDCRAFT_METAL_HAIKU_LN', '1') != '0':
+        if has_plugin and _env_enabled('FREEBINDCRAFT_METAL_HAIKU_LN', '1'):
             enabled['haiku_ln'] = enable_metal_haiku_layernorm()
-        if has_plugin and os.environ.get('FREEBINDCRAFT_METAL_TRI_MUL', '1') != '0':
+        if has_plugin and _env_enabled('FREEBINDCRAFT_METAL_TRI_MUL', '1'):
             enabled['tri_mul'] = enable_metal_tri_mul()
-        if os.environ.get('FREEBINDCRAFT_METAL_TRANSITION', '1') != '0':
+        if _env_enabled('FREEBINDCRAFT_METAL_TRANSITION', '1'):
             enabled['transition'] = enable_metal_fast_transition()
-        if os.environ.get('FREEBINDCRAFT_METAL_FAST_OPM', '1') != '0':
+        if (
+            _env_enabled('FREEBINDCRAFT_AF2_GRAPH_PATCHES', '1')
+            and _env_enabled('FREEBINDCRAFT_METAL_FAST_OPM', '1')
+            and _env_enabled('FREEBINDCRAFT_FAST_OPM', '1')
+        ):
             enabled['fast_opm'] = enable_metal_fast_opm()
+        allow_extra_msa_skip, skip_policy = metal_extra_msa_skip_policy()
+        if allow_extra_msa_skip:
+            from .af2_graph_patches import enable_af2_graph_patches
+
+            graph_enabled = enable_af2_graph_patches(include_fast_opm=False)
+            if graph_enabled:
+                enabled.update(graph_enabled)
+        elif skip_policy.get('source') == 'metal_memory_guard':
+            total_b = skip_policy.get('total_bytes')
+            avail_b = skip_policy.get('available_bytes')
+            total_str = f'{total_b / (1024 ** 3):.1f} GiB' if total_b else 'unknown'
+            avail_str = f'{avail_b / (1024 ** 3):.1f} GiB' if avail_b is not None else 'unknown'
+            warnings.warn(
+                f"Disabling static extra_msa_skip on Metal ({skip_policy.get('reason')}: "
+                f"total={total_str}, available={avail_str}) to avoid the +3.5 GiB transient "
+                "validation peak on memory-constrained Macs. Set FREEBINDCRAFT_METAL_EXTRA_MSA_SKIP=1 "
+                "or FREEBINDCRAFT_EXTRA_MSA_SKIP=1 to force-enable.",
+                RuntimeWarning,
+            )
     return {k: v for k, v in enabled.items() if v}

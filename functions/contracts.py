@@ -259,6 +259,31 @@ def recommended_cuda_unchunked_max_len(effective_vram_gib: float) -> int:
     return cap
 
 
+CUDA_FLASH_CHUNK_SIZES: tuple[int, ...] = (32, 64, 128)
+
+
+def recommended_cuda_flash_chunk_size(total_len: int, effective_vram_gib: float) -> int:
+    """Return a flash-compatible subbatch size in ``{32, 64, 128}`` when chunking under cueq_tri_attn.
+
+    When ``total_len`` exceeds the unchunked length cap, stock ColabDesign drops
+    straight to ``subbatch_size = 4``, which falls below ``cueq_tri_attn``'s
+    batch dispatch threshold and triggers a 2.6-4.7x slowdown. Choosing a
+    VRAM-tiered chunk size in ``{32, 64, 128}`` keeps ``cueq_tri_attn`` active
+    while bounding per-shard activation workspace after accounting for weights
+    (~3.5 GiB) and 48-block remat pair carries (~18 KiB * N^2).
+    """
+    n = max(1, int(total_len))
+    if effective_vram_gib <= 0.0:
+        return 32
+    base_gib = 3.5 + (18432.0 * n * n) / float(1024 ** 3)
+    headroom_gib = float(effective_vram_gib) - base_gib
+    if headroom_gib >= 12.0 and n <= 1536 and effective_vram_gib >= 22.0:
+        return 128
+    if headroom_gib >= 4.5 and n <= 2048 and effective_vram_gib >= 10.0:
+        return 64
+    return 32
+
+
 @dataclass(frozen=True)
 class MultiGpuControlSpec:
     key: str

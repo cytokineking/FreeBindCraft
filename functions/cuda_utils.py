@@ -25,10 +25,13 @@ This module wires:
     monomer unfused parameter layouts, zero Triton dependency).
   - Exact shallow-MSA bilinear `OuterProductMean` (1 <= N_seq <= 8).
   - VRAM-gated unchunked preparation (`subbatch_size = None` up to 512–1024
-    depending on GPU VRAM budget) strictly when true O(N^2) `cueq_tri_attn` is
-    active (keeping stock `384` under O(N^3)-bias `cudnn_tri_attn`).
+    depending on GPU VRAM budget) and flash-compatible cliff chunks
+    (`subbatch_size in {32, 64, 128}` with remainder-shard `cueq_tri_attn`
+    support) strictly when true O(N^2) `cueq_tri_attn` is active (keeping stock
+    `384` / `subbatch_size = 4` under FP32 or O(N^3)-bias `cudnn_tri_attn`).
   - Persistent, ABI-namespaced, `filelock`-bounded XLA disk compilation cache
-    (`enable_cuda_compilation_cache()`, decoupled from `--no-fast-kernels`).
+    (`enable_cuda_compilation_cache()`, decoupled from `--no-fast-kernels`, with
+    lowered compile-time/size thresholds on non-Metal backends).
 
 Set `FREEBINDCRAFT_CUDA_FAST_KERNELS=0` (or pass `--no-fast-kernels`) to disable
 all accelerated CUDA kernel patches and restore stock ColabDesign ops. Note that
@@ -37,6 +40,7 @@ is bitwise deterministic across runs.
 """
 from __future__ import annotations
 
+import contextvars
 import copy
 import ctypes
 import glob
@@ -65,6 +69,10 @@ _SELFTEST_SCHEMA_VERSION = "v3"
 _DEFAULT_XLA_CACHE_MAX_BYTES = 4 * 1024 ** 3  # 4 GiB bounded LRU (engages filelock)
 
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
+
+_CTX_IN_TRIANGLE_ATTENTION: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_fbc_cuda_in_triangle_attention", default=False,
+)
 
 # Explicit dependency-ordered soname patterns (never globbing libnvblas or .alt variants)
 _EXPLICIT_NVIDIA_PRELOADS = (
@@ -235,6 +243,37 @@ def _recommended_unchunked_max_len(effective_vram_gib: float) -> int:
     """
     from .contracts import recommended_cuda_unchunked_max_len
     return recommended_cuda_unchunked_max_len(effective_vram_gib)
+
+
+def _recommended_flash_chunk_size(total_len: int, effective_vram_gib: float) -> int:
+    """Choose flash-compatible subbatch chunk size in {32, 64, 128} when N > effective_cap.
+
+    Delegates to the canonical pure-stdlib tier helper in ``functions/contracts.py``.
+    """
+    from .contracts import recommended_cuda_flash_chunk_size
+    return recommended_cuda_flash_chunk_size(total_len, effective_vram_gib)
+
+
+def _select_cuda_flash_chunk_size(total_len: int, effective_vram_gib: float | None = None) -> int:
+    """Resolve flash-safe chunk size for N > effective_cap, honoring declared {32, 64, 128} overrides."""
+    from .contracts import CUDA_FLASH_CHUNK_SIZES
+
+    raw = os.environ.get("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE", "").strip()
+    if raw:
+        try:
+            override = int(raw)
+            if override in CUDA_FLASH_CHUNK_SIZES:
+                return override
+        except ValueError:
+            pass
+        warnings.warn(
+            f"Invalid FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE={raw!r} "
+            f"(must be one of {CUDA_FLASH_CHUNK_SIZES}); "
+            "falling back to VRAM-tiered flash chunk size.",
+            RuntimeWarning,
+        )
+    vram_gib = _effective_gpu_vram_gib() if effective_vram_gib is None else float(effective_vram_gib)
+    return _recommended_flash_chunk_size(total_len, vram_gib)
 
 
 def _nvidia_package_roots() -> list[str]:
@@ -783,6 +822,22 @@ def enable_cuda_flash_attention(
     orig_unbound = getattr(orig_call, "__wrapped__", orig_call)
     use_qkvg = not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_QKVG")
 
+    if chosen == "cueq_tri_attn":
+        ta_cls = getattr(modules, "TriangleAttention", None)
+        if ta_cls is not None and not getattr(ta_cls, "_fbc_cuda_tri_attn_ctx_patched", False):
+            orig_ta_call = ta_cls.__call__
+            orig_ta_unbound = getattr(orig_ta_call, "__wrapped__", orig_ta_call)
+
+            def _patched_cuda_tri_attn_ctx(self, pair_act, pair_mask):
+                tok = _CTX_IN_TRIANGLE_ATTENTION.set(True)
+                try:
+                    return orig_ta_unbound(self, pair_act, pair_mask)
+                finally:
+                    _CTX_IN_TRIANGLE_ATTENTION.reset(tok)
+
+            ta_cls.__call__ = hk_module.wrap_method("__call__", _patched_cuda_tri_attn_ctx, lambda c=ta_cls: c)
+            ta_cls._fbc_cuda_tri_attn_ctx_patched = True
+
     def _patched_cuda_attn_call(self, q_data, m_data, bias, nonbatched_bias=None):
         key_dim = self.config.get("key_dim", int(q_data.shape[-1]))
         value_dim = self.config.get("value_dim", int(m_data.shape[-1]))
@@ -791,6 +846,21 @@ def enable_cuda_flash_attention(
             return orig_unbound(self, q_data, m_data, bias, nonbatched_bias=nonbatched_bias)
         kd = key_dim // num_head
         vd = value_dim // num_head
+        gc_subbatch = getattr(self.global_config, "subbatch_size", None)
+        try:
+            gc_subbatch_int = int(gc_subbatch) if gc_subbatch is not None else None
+        except (TypeError, ValueError):
+            gc_subbatch_int = None
+        allow_small_tri_shard = (
+            chosen == "cueq_tri_attn"
+            and not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS")
+            and _CTX_IN_TRIANGLE_ATTENTION.get()
+            and q_data.ndim == 3
+            and int(q_data.shape[1]) >= max(min_seq_len, 32)
+            and gc_subbatch_int is not None
+            and gc_subbatch_int >= max(min_batch, 32)
+        )
+        eff_min_batch = 1 if allow_small_tri_shard else min_batch
         use_fast = (
             nonbatched_bias is not None
             and q_data.dtype == jnp.bfloat16
@@ -800,7 +870,7 @@ def enable_cuda_flash_attention(
             and kd % 8 == 0
             and q_data.ndim == 3
             and m_data.ndim == 3
-            and int(q_data.shape[0]) >= min_batch
+            and int(q_data.shape[0]) >= eff_min_batch
             and q_data.shape[0] == m_data.shape[0]
             and q_data.shape[1] == m_data.shape[1]
             and int(q_data.shape[1]) >= min_seq_len
@@ -1041,74 +1111,16 @@ def enable_cuda_tri_mul(*, require_cuda: bool = True) -> bool:
     return True
 
 
-def enable_cuda_fast_opm(max_nseq: int = 8, *, require_cuda: bool = True) -> bool:
-    """Use exact bilinear factorization for shallow-MSA OuterProductMean (1 <= N_seq <= max_nseq)."""
+def enable_cuda_fast_opm(max_nseq: int | None = None, *, require_cuda: bool = True) -> bool:
+    """Use exact bilinear factorization for shallow-MSA OuterProductMean (1 <= N_seq <= max_nseq).
+
+    Delegates to the shared implementation in ``functions/af2_graph_patches.py``.
+    """
     if require_cuda and not _is_cuda_backend():
         return False
-    import haiku as hk
-    from haiku._src import module as hk_module
-    from colabdesign.af.alphafold.model import modules, common_modules
+    from .af2_graph_patches import enable_fast_opm
 
-    cls = getattr(modules, "OuterProductMean", None)
-    if cls is None:
-        return False
-    if getattr(cls, "_fbc_cuda_opm_patched", False):
-        return True
-    orig_call = cls.__call__
-    orig_unbound = getattr(orig_call, "__wrapped__", orig_call)
-
-    def _patched_cuda_opm_call(self, act, mask):
-        if (
-            act.ndim != 3
-            or int(act.shape[0]) < 1
-            or int(act.shape[0]) > max_nseq
-            or mask.ndim != 2
-            or mask.shape != act.shape[:2]
-        ):
-            # Normalize bool masks before stock fallback so stock einsum doesn't saturate bool+bool
-            if getattr(mask, "dtype", None) == jnp.bool_:
-                mask = mask.astype(jnp.float32)
-            return orig_unbound(self, act, mask)
-        gc = self.global_config
-        c = self.config
-        s, n, _ = act.shape
-        co = int(c.num_outer_channel)
-        out_c = int(self.num_output_channel)
-
-        mask_f = mask.astype(jnp.float32) if mask.dtype == jnp.bool_ else mask
-        mask3 = mask_f[..., None].astype(act.dtype)
-        act = common_modules.LayerNorm([-1], True, True, name="layer_norm_input")(act)
-        left_act = mask3 * common_modules.Linear(
-            co, initializer="linear", name="left_projection",
-        )(act)
-        right_act = mask3 * common_modules.Linear(
-            co, initializer="linear", name="right_projection",
-        )(act)
-
-        init_w = (
-            hk.initializers.Constant(0.0)
-            if gc.zero_init
-            else hk.initializers.VarianceScaling(scale=2.0, mode="fan_in")
-        )
-        output_w = hk.get_parameter(
-            "output_w", shape=(co, co, out_c), dtype=act.dtype, init=init_w,
-        )
-        output_b = hk.get_parameter(
-            "output_b", shape=(out_c,), dtype=act.dtype, init=hk.initializers.Constant(0.0),
-        )
-
-        w_ecf = jnp.transpose(output_w, (1, 0, 2)).reshape((co, co * out_c))
-        tmp = jnp.matmul(right_act.reshape((s * n, co)), w_ecf).reshape((s, n, co, out_c))
-        tmp_2d = jnp.transpose(tmp, (0, 2, 1, 3)).reshape((s * co, n * out_c))
-        left_2d = jnp.transpose(left_act, (1, 0, 2)).reshape((n, s * co))
-        out = jnp.matmul(left_2d, tmp_2d).reshape((n, n, out_c)) + output_b
-
-        norm = jnp.einsum("abc,adc->bdc", mask_f[..., None], mask_f[..., None])
-        return out / (1e-3 + norm)
-
-    cls.__call__ = hk_module.wrap_method("__call__", _patched_cuda_opm_call, lambda c=cls: c)
-    cls._fbc_cuda_opm_patched = True
-    return True
+    return enable_fast_opm(max_nseq=max_nseq)
 
 
 def enable_cuda_unchunked_prep(max_len: int | None = None, *, require_cuda: bool = True) -> int:
@@ -1143,26 +1155,42 @@ def enable_cuda_unchunked_prep(max_len: int | None = None, *, require_cuda: bool
         else:
             max_len = _recommended_unchunked_max_len(_effective_gpu_vram_gib())
     max_len = max(384, int(max_len))
-    if max_len <= 384:
+    if max_len <= 384 and _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS"):
         return 384
 
     def _cuda_prep_model(self, **kwargs):
-        if not hasattr(self, "_model") or self._cfg != self._model["runner"].config:
-            # Never mutate ColabDesign's shared global CONFIG_MULTIMER singleton in place.
-            self._cfg = copy.deepcopy(self._cfg)
-            self._cfg.model.global_config.subbatch_size = None
-            self._model = self._get_model(self._cfg)
-            effective_cap = (
-                _CUDA_UNCHUNKED_MAX_LEN
-                if (
-                    _CUDA_ACTIVE_FLASH_BACKEND == "cueq_tri_attn"
-                    and bool(getattr(self._cfg.model.global_config, "bfloat16", False))
-                )
-                else 384
-            )
-            if sum(self._lengths) > effective_cap:
-                self._cfg.model.global_config.subbatch_size = 4
-                self._model["fn"] = self._get_model(self._cfg)["fn"]
+        use_cueq_bf16 = (
+            _CUDA_ACTIVE_FLASH_BACKEND == "cueq_tri_attn"
+            and bool(getattr(self._cfg.model.global_config, "bfloat16", False))
+        )
+        effective_cap = _CUDA_UNCHUNKED_MAX_LEN if use_cueq_bf16 else 384
+        total_len = int(sum(self._lengths))
+        if total_len > effective_cap:
+            if use_cueq_bf16 and not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS"):
+                desired_sb: int | None = _select_cuda_flash_chunk_size(total_len)
+            else:
+                desired_sb = 4
+        else:
+            desired_sb = None
+
+        needs_rebuild = (
+            not hasattr(self, "_model")
+            or self._cfg != self._model["runner"].config
+            or getattr(self, "_fbc_cuda_subbatch_size", "unset") != desired_sb
+        )
+        if needs_rebuild:
+            # Never mutate ColabDesign's shared global CONFIG_MULTIMER singleton in place,
+            # and build the full callable set (fn, grad_fn, prev_fn) cleanly from the final
+            # private config so policy transitions on reused model objects never drift.
+            cfg = copy.deepcopy(self._cfg)
+            cfg.model.global_config.subbatch_size = desired_sb
+            prepared = self._get_model(cfg)
+            if "prev_fn" in prepared:
+                prepared["_fbc_prev_fn_compiled"] = False
+            prepared.pop("_fbc_fori_predict_cache", None)
+            self._cfg = cfg
+            self._model = prepared
+            self._fbc_cuda_subbatch_size = desired_sb
         self._opt = af_prep.copy_dict(self.opt)
         self.restart(**kwargs)
 
@@ -1190,10 +1218,19 @@ def enable_cuda_compilation_cache() -> str | None:
     Decoupled from `--no-fast-kernels` so stock CUDA also benefits from disk caching.
     Respects `JAX_ENABLE_COMPILATION_CACHE=false`, `FREEBINDCRAFT_CUDA_COMPILATION_CACHE=0`,
     programmatic `jax.config.jax_enable_compilation_cache=False`, and any user-configured
-    `JAX_COMPILATION_CACHE_DIR` (including remote URIs such as `gs://`). Uses a bounded
-    4 GiB LRU cache on the default directory when `filelock` is available so multi-worker
-    campaigns share the cache safely without evicting entries from user-managed directories.
+    `JAX_COMPILATION_CACHE_DIR` (including remote URIs such as `gs://`). Lowers JAX's
+    persistent cache thresholds (`min_compile_time_secs=0`, `min_entry_size_bytes=-1`) on
+    non-Metal backends unless explicitly overridden by the user via
+    `JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS` / `JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES`
+    or disabled via `FREEBINDCRAFT_CUDA_CACHE_THRESHOLDS=0`. Uses a bounded 4 GiB LRU cache
+    on the default directory when `filelock` is available so multi-worker campaigns share the
+    cache safely without evicting entries from user-managed directories.
     """
+    try:
+        if jax.default_backend().lower() == "metal":
+            return None
+    except Exception:
+        pass
     if _env_disabled("JAX_ENABLE_COMPILATION_CACHE"):
         return None
     if getattr(jax.config, "jax_enable_compilation_cache", True) is False:
@@ -1240,6 +1277,40 @@ def enable_cuda_compilation_cache() -> str | None:
             pass
         jax.config.update("jax_enable_compilation_cache", True)
         jax.config.update("jax_compilation_cache_dir", cache_dir)
+        if not _env_disabled("FREEBINDCRAFT_CUDA_CACHE_THRESHOLDS"):
+            # Guard on os.environ directly (not jax.config's default 1.0 / 0) so we lower
+            # defaults cleanly while honoring explicit user JAX_* env overrides first.
+            if not os.environ.get("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "").strip():
+                min_secs: int | float = 0
+                raw_secs = os.environ.get("FREEBINDCRAFT_CUDA_CACHE_MIN_COMPILE_SECS", "").strip()
+                if raw_secs:
+                    try:
+                        parsed_secs = float(raw_secs)
+                        if parsed_secs >= 0.0 and np.isfinite(parsed_secs):
+                            min_secs = int(parsed_secs) if parsed_secs.is_integer() else parsed_secs
+                        else:
+                            warnings.warn(
+                                f"Invalid FREEBINDCRAFT_CUDA_CACHE_MIN_COMPILE_SECS={raw_secs!r}; using 0.",
+                                RuntimeWarning,
+                            )
+                    except ValueError:
+                        warnings.warn(
+                            f"Invalid FREEBINDCRAFT_CUDA_CACHE_MIN_COMPILE_SECS={raw_secs!r}; using 0.",
+                            RuntimeWarning,
+                        )
+                jax.config.update("jax_persistent_cache_min_compile_time_secs", min_secs)
+            if not os.environ.get("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "").strip():
+                min_bytes = -1
+                raw_bytes = os.environ.get("FREEBINDCRAFT_CUDA_CACHE_MIN_ENTRY_SIZE_BYTES", "").strip()
+                if raw_bytes:
+                    try:
+                        min_bytes = int(raw_bytes)
+                    except ValueError:
+                        warnings.warn(
+                            f"Invalid FREEBINDCRAFT_CUDA_CACHE_MIN_ENTRY_SIZE_BYTES={raw_bytes!r}; using -1.",
+                            RuntimeWarning,
+                        )
+                jax.config.update("jax_persistent_cache_min_entry_size_bytes", min_bytes)
         # Only bound our own default cache directory so we never evict external entries in shared dirs.
         if not existing and has_filelock and "JAX_COMPILATION_CACHE_MAX_SIZE" not in os.environ:
             cur_max = getattr(jax.config, "jax_compilation_cache_max_size", -1)
@@ -1280,15 +1351,32 @@ def enable_cuda_fast_kernels() -> dict:
         if enable_cuda_tri_mul():
             enabled["tri_mul"] = True
 
-    if not _env_disabled("FREEBINDCRAFT_CUDA_FAST_OPM"):
+    if (
+        not _env_disabled("FREEBINDCRAFT_AF2_GRAPH_PATCHES")
+        and not _env_disabled("FREEBINDCRAFT_CUDA_FAST_OPM")
+        and not _env_disabled("FREEBINDCRAFT_FAST_OPM")
+    ):
         if enable_cuda_fast_opm():
             enabled["fast_opm"] = True
 
-    # Only raise ColabDesign's subbatch threshold above 384 under true O(N^2) cuEquivariance;
-    # JAX's cuDNN wrapper broadcasts [N, H, N, N] biases, so keep stock 384 under cuDNN.
-    if flash_backend == "cueq_tri_attn" and not _env_disabled("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP"):
-        max_len = enable_cuda_unchunked_prep()
-        if max_len > 384:
-            enabled["unchunked_prep"] = max_len
+    from .af2_graph_patches import enable_af2_graph_patches
+
+    graph_enabled = enable_af2_graph_patches(include_fast_opm=False)
+    if graph_enabled:
+        enabled.update(graph_enabled)
+
+    # Only raise ColabDesign's subbatch threshold or enable flash-safe chunks under true
+    # O(N^2) cuEquivariance; JAX's cuDNN wrapper broadcasts [N, H, N, N] biases, so keep
+    # stock 384 / subbatch_size=4 under cuDNN.
+    if flash_backend == "cueq_tri_attn":
+        if not _env_disabled("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP"):
+            max_len = enable_cuda_unchunked_prep()
+            if max_len > 384:
+                enabled["unchunked_prep"] = max_len
+            if not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS"):
+                enabled["flash_chunks"] = True
+        elif not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS"):
+            enable_cuda_unchunked_prep(max_len=384)
+            enabled["flash_chunks"] = True
 
     return enabled

@@ -86,6 +86,281 @@ _SHARED_OPT_CACHE = {}
 _MPNN_MODEL_CACHE = {}
 _RUNTIME_OPTS_INSTALLED = False
 
+_FALSE_ENV_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
+_TRUE_ENV_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
+
+
+def _lean_stopped_recycle_mode():
+    """Return 'off', 'on', or 'always' for FREEBINDCRAFT_LEAN_STOPPED_RECYCLE.
+
+    Default when unset: 'on' on Apple Metal (`metal`), 'off' on CUDA (`gpu`/`cuda`)
+    and other non-Metal backends until re-qualified against the exact v2.0.0 baseline.
+    - 'off' (0/false): always run full `fn` on stopped recycles (stock behavior).
+    - 'on' (1/true): run lean `prev`-only `prev_fn` on non-final stopped recycles when
+      `backprop=True` (design steps) or when `prev_fn` is already compiled on this
+      model (e.g. Stage 4 reusing Stage 1's compiled `prev_fn`), avoiding a second
+      48-block XLA compile on pure-inference `pyloop` validation.
+    - 'always' (always/all/2): run lean `prev_fn` on all non-final stopped recycles
+      including pure-inference `pyloop` validation.
+    """
+    raw = os.environ.get("FREEBINDCRAFT_LEAN_STOPPED_RECYCLE")
+    if raw is None or not raw.strip():
+        return "on" if jax.default_backend().lower() == "metal" else "off"
+    val = raw.strip().lower()
+    if val in _FALSE_ENV_VALUES:
+        return "off"
+    if val in ("always", "all", "2"):
+        return "always"
+    return "on"
+
+
+def _val_foriloop_enabled():
+    """Return True when opt-in single-XLA fori_loop validation is enabled (default False)."""
+    raw = os.environ.get("FREEBINDCRAFT_VAL_FORILOOP", "0").strip().lower()
+    return raw in _TRUE_ENV_VALUES
+
+
+def _build_initial_recycle_state(model, dev):
+    """Return (prev_dict, initial_atom_pos_or_None) matching stock _recycle with uniform float32 device arrays."""
+    a = model._args
+    L = model._inputs["residue_index"].shape[0]
+    use_dgram = bool(a.get("use_dgram", False))
+    cache_key = (L, use_dgram, dev)
+    zero_prev = getattr(model, "_fbc_zero_prev_cache", None)
+    if zero_prev is None or zero_prev[0] != cache_key or _tree_has_deleted_array(zero_prev[1]):
+        zp = {
+            "prev_msa_first_row": jax.device_put(jnp.zeros((L, 256), dtype=jnp.float32), dev),
+            "prev_pair": jax.device_put(jnp.zeros((L, L, 128), dtype=jnp.float32), dev),
+            "prev_pos": jax.device_put(jnp.zeros((L, 37, 3), dtype=jnp.float32), dev),
+        }
+        if use_dgram:
+            zp["prev_dgram"] = jax.device_put(jnp.zeros((L, L, 64), dtype=jnp.float32), dev)
+        model._fbc_zero_prev_cache = (cache_key, zp)
+    prev = dict(model._fbc_zero_prev_cache[1])
+    batch = model._inputs.get("batch")
+    if a.get("use_initial_guess") and batch is not None:
+        prev["prev_pos"] = jax.device_put(
+            jnp.asarray(batch["all_atom_positions"], dtype=jnp.float32), dev
+        )
+    init_atom_pos = None
+    if a.get("use_initial_atom_pos"):
+        if batch is not None:
+            init_atom_pos = jax.device_put(
+                jnp.asarray(batch["all_atom_positions"], dtype=jnp.float32), dev
+            )
+        else:
+            init_atom_pos = prev["prev_pos"]
+    return prev, init_atom_pos
+
+
+def _build_prev_only_callable(model, runner):
+    """Build an exact-parity `prev`-only forward function so XLA DCEs dead heads/losses on stopped recycles."""
+    from inspect import signature
+    from colabdesign.shared.utils import Key
+    from colabdesign.af.inputs import update_seq, update_aatype
+
+    a = model._args
+
+    def _prev_only(params, model_params, inputs, key):
+        inputs = dict(inputs)
+        inputs["params"] = params
+        opt = inputs["opt"]
+
+        aux = {}
+        key = Key(key=key).get
+
+        # Exact same sequence / template / mask / pre-callback preparation and RNG consumption as _model.
+        seq = model._get_seq(inputs, aux, key())
+
+        pssm = jnp.where(opt["pssm_hard"], seq["hard"], seq["pseudo"])
+        if a["use_mlm"]:
+            shape = seq["pseudo"].shape[:2]
+            mlm = jax.random.bernoulli(key(), opt["mlm_dropout"], shape)
+            update_seq(seq["pseudo"], inputs, seq_pssm=pssm, mlm=mlm)
+        else:
+            update_seq(seq["pseudo"], inputs, seq_pssm=pssm)
+
+        update_aatype(seq["pseudo"][0].argmax(-1), inputs)
+        inputs["msa_mask"] = jnp.where(inputs["seq_mask"], inputs["msa_mask"], 0)
+        inputs["seq"] = aux["seq"]
+
+        inputs["mask_template_interchain"] = opt["template"]["rm_ic"]
+        if a["use_templates"]:
+            model._update_template(inputs, key())
+
+        inputs["use_dropout"] = opt["dropout"]
+        if "batch" not in inputs:
+            inputs["batch"] = None
+
+        for fn in model._callbacks["model"]["pre"]:
+            fn_args = {
+                "inputs": inputs,
+                "opt": opt,
+                "aux": aux,
+                "seq": seq,
+                "key": key(),
+                "params": params,
+            }
+            sub_args = {k: fn_args.get(k, None) for k in signature(fn).parameters}
+            fn(**sub_args)
+
+        outputs = runner.apply(model_params, key(), inputs)
+        return outputs["prev"]
+
+    return _prev_only
+
+
+def _normalize_carry_prev(next_prev, ref_prev):
+    """Match carry dtypes to `ref_prev` with zero HLO cast when dtypes already match (the default)."""
+    return jax.tree_util.tree_map(
+        lambda a, ref: a if a.dtype == ref.dtype else a.astype(ref.dtype),
+        next_prev,
+        ref_prev,
+    )
+
+
+def build_validation_fori_fn(model, *, use_lean_prev=True):
+    """Build a single-XLA `jax.lax.fori_loop` prediction callable matching stock `model.predict()`.
+
+    The returned function accepts `(params, model_params, shared_inputs, init_prev, keys_arr)`
+    where `keys_arr` has shape `(num_recycles + 1, ...)` drawn sequentially via `model.key()`,
+    runs recycles `0 .. num_recycles - 1` inside `jax.lax.fori_loop` (using `prev_fn` when
+    available and `use_lean_prev=True` so dead heads/losses are never traced in the loop body),
+    and executes the full `fn` on the final recycle `keys_arr[num_recycles]`.
+    """
+    model_dict = model._model
+    full_fn = model_dict["fn"]
+    prev_fn = model_dict.get("prev_fn") if use_lean_prev else None
+    use_initial_atom_pos = bool(model._args.get("use_initial_atom_pos", False))
+
+    def _fori_predict(params, model_params, shared_inputs, init_prev, keys_arr):
+        num_recycles = keys_arr.shape[0] - 1
+        if use_initial_atom_pos:
+            init_atom_pos = shared_inputs.get("initial_atom_pos", init_prev["prev_pos"])
+
+            def _step_with_pos(i, carry):
+                prev_carry, atom_pos_carry = carry
+                inp = dict(shared_inputs)
+                inp["prev"] = prev_carry
+                inp["initial_atom_pos"] = atom_pos_carry
+                if prev_fn is not None:
+                    next_prev = prev_fn(params, model_params, inp, keys_arr[i])
+                else:
+                    _, aux = full_fn(params, model_params, inp, keys_arr[i])
+                    next_prev = aux["prev"]
+                next_prev = _normalize_carry_prev(next_prev, prev_carry)
+                next_pos = next_prev["prev_pos"]
+                if next_pos.dtype != atom_pos_carry.dtype:
+                    next_pos = next_pos.astype(atom_pos_carry.dtype)
+                return (next_prev, next_pos)
+
+            final_prev, final_atom_pos = jax.lax.fori_loop(
+                0, num_recycles, _step_with_pos, (init_prev, init_atom_pos)
+            )
+            inp_last = dict(shared_inputs)
+            inp_last["prev"] = final_prev
+            inp_last["initial_atom_pos"] = final_atom_pos
+            return full_fn(params, model_params, inp_last, keys_arr[num_recycles])
+
+        def _step_prev(i, prev_carry):
+            inp = dict(shared_inputs)
+            inp["prev"] = prev_carry
+            if prev_fn is not None:
+                next_prev = prev_fn(params, model_params, inp, keys_arr[i])
+            else:
+                _, aux = full_fn(params, model_params, inp, keys_arr[i])
+                next_prev = aux["prev"]
+            return _normalize_carry_prev(next_prev, prev_carry)
+
+        final_prev = jax.lax.fori_loop(0, num_recycles, _step_prev, init_prev)
+        inp_last = dict(shared_inputs)
+        inp_last["prev"] = final_prev
+        return full_fn(params, model_params, inp_last, keys_arr[num_recycles])
+
+    return jax.jit(_fori_predict)
+
+
+def _all_loss_callbacks_prev_readonly(model):
+    """Return True only when every registered `model['loss']` callback is known not to mutate `aux['prev']`."""
+    loss_cbs = (getattr(model, "_callbacks", None) or {}).get("model", {}).get("loss") or ()
+    return all(bool(getattr(cb, "_fbc_prev_readonly", False)) for cb in loss_cbs)
+
+
+def _should_use_static_empty_extra_msa(model, inputs):
+    """Return True only when static empty-extra-MSA specialization is concretely verified for this call.
+
+    Re-evaluates concretely before entering `jax.jit` so a non-zero `extra_msa_mask`
+    injected after model preparation is never skipped.
+    """
+    from .af2_graph_patches import is_extra_msa_skip_active
+
+    if not is_extra_msa_skip_active():
+        return False
+    args = getattr(model, "_args", None) or {}
+    if args.get("debug", False):
+        return False
+    model_cbs = (getattr(model, "_callbacks", None) or {}).get("model", {})
+    if model_cbs.get("pre") or model_cbs.get("post"):
+        return False
+    if not _all_loss_callbacks_prev_readonly(model):
+        return False
+    if not isinstance(inputs, dict) or "extra_msa_mask" not in inputs:
+        return False
+    mask = inputs["extra_msa_mask"]
+    if mask is None or isinstance(mask, jax.core.Tracer):
+        return False
+    return bool(np.all(np.asarray(mask) == 0))
+
+
+def _tag_static_empty_extra_msa_inputs(inputs, is_static_empty):
+    """Attach/omit a zero-leaf PyTree key so nested `jax.jit` caches stay separated by static-empty mode."""
+    if is_static_empty:
+        tagged = dict(inputs)
+        tagged["_fbc_static_empty_extra_msa"] = None
+        return tagged
+    if "_fbc_static_empty_extra_msa" in inputs:
+        tagged = dict(inputs)
+        tagged.pop("_fbc_static_empty_extra_msa", None)
+        return tagged
+    return inputs
+
+
+def _should_use_lean_prev(model, backprop):
+    """Return True when a non-final stopped recycle should dispatch to `prev_fn`."""
+    mode = _lean_stopped_recycle_mode()
+    if mode == "off":
+        return False
+    model_dict = getattr(model, "_model", None)
+    if not isinstance(model_dict, dict) or "prev_fn" not in model_dict:
+        return False
+    if model._args.get("debug", False):
+        return False
+    post_cbs = (getattr(model, "_callbacks", None) or {}).get("model", {}).get("post")
+    if post_cbs:
+        return False
+    if not _all_loss_callbacks_prev_readonly(model):
+        return False
+    if mode == "always":
+        return True
+    return bool(backprop) or bool(model_dict.get("_fbc_prev_fn_compiled", False))
+
+
+def _can_use_val_foriloop(model, backprop, recycle_mode, num_recycles):
+    """Return True when opt-in single-XLA fori_loop validation should handle `_recycle`."""
+    if backprop or recycle_mode != "last" or num_recycles <= 0:
+        return False
+    if not _val_foriloop_enabled():
+        return False
+    model_dict = getattr(model, "_model", None)
+    if not isinstance(model_dict, dict) or "fn" not in model_dict:
+        return False
+    if model._args.get("debug", False):
+        return False
+    post_cbs = (getattr(model, "_callbacks", None) or {}).get("model", {}).get("post")
+    if post_cbs:
+        return False
+    return True
+
 
 def _cuda_subbatch_threshold():
     """Return active CUDA subbatching threshold (VRAM-gated 384-1024 with cuEquivariance, 384 stock)."""
@@ -151,7 +426,9 @@ def _install_colabdesign_runtime_optimizations():
 
     from colabdesign.af.alphafold.model import data as af_data
     from colabdesign.af import design as af_design
+    from colabdesign.af import model as af_model_mod
     from colabdesign.shared import model as shared_model
+    from colabdesign.shared.utils import to_float, to_list
 
     # 1. Share immutable AF2 Haiku params across length switches and design/validation models,
     #    reloading transparently if clear_mem() deleted the cached device arrays.
@@ -177,24 +454,64 @@ def _install_colabdesign_runtime_optimizations():
         _cached_get_params._fbc_shared_cached = True
         af_data.get_model_haiku_params = _cached_get_params
 
-    # 2. Collapse redundant grad_fn (3 -> 1) and fn (2 -> 1) compiles by normalizing
+    # 2. Attach lean `prev`-only JIT entry point to mk_af_model._get_model so stopped
+    #    recycles dead-code-eliminate unused PAE/distogram/pLDDT/masked_msa heads and losses.
+    if not getattr(af_model_mod.mk_af_model._get_model, "_fbc_prev_fn_patched", False):
+        orig_get_model = af_model_mod.mk_af_model._get_model
+
+        def _get_model_with_prev_fn(self, cfg, callback=None):
+            res = orig_get_model(self, cfg, callback=callback)
+            if isinstance(res, dict) and "prev_fn" not in res:
+                runner = res.get("runner")
+                if runner is not None and callable(getattr(runner, "apply", None)):
+                    res["prev_fn"] = jax.jit(_build_prev_only_callable(self, runner))
+                    res["_fbc_prev_fn_compiled"] = False
+            return res
+
+        _get_model_with_prev_fn._fbc_prev_fn_patched = True
+        af_model_mod.mk_af_model._get_model = _get_model_with_prev_fn
+
+    # 3. Collapse redundant grad_fn (3 -> 1) and fn (2 -> 1) compiles by normalizing
     #    device placement & dtypes of params['seq'], inputs['prev'], and opt scalars
     if not getattr(af_design._af_design._single, "_fbc_jit_norm", False):
         def _norm_single(self, model_params, backprop=True):
+            from .af2_graph_patches import static_empty_extra_msa_context
+
             dev = jax.devices()[0]
             self._inputs["opt"] = self.opt
             _normalize_device_inputs(self, dev)
-            flags = [self._params, model_params, self._inputs, self.key()]
-            if backprop:
-                (loss, aux), grad = self._model["grad_fn"](*flags)
-            else:
-                loss, aux = self._model["fn"](*flags)
-                grad = jax.tree_util.tree_map(np.zeros_like, self._params)
+            is_static_empty = _should_use_static_empty_extra_msa(self, self._inputs)
+            call_inputs = _tag_static_empty_extra_msa_inputs(self._inputs, is_static_empty)
+            flags = [self._params, model_params, call_inputs, self.key()]
+            with static_empty_extra_msa_context(is_static_empty):
+                if backprop:
+                    (loss, aux), grad = self._model["grad_fn"](*flags)
+                else:
+                    loss, aux = self._model["fn"](*flags)
+                    grad = jax.tree_util.tree_map(np.zeros_like, self._params)
             aux.update({"loss": loss, "grad": grad})
             return aux
 
         _norm_single._fbc_jit_norm = True
         af_design._af_design._single = _norm_single
+
+    if not getattr(getattr(af_design._af_design, "_single_prev", None), "_fbc_prev_single", False):
+        def _single_prev(self, model_params):
+            from .af2_graph_patches import static_empty_extra_msa_context
+
+            dev = jax.devices()[0]
+            self._inputs["opt"] = self.opt
+            _normalize_device_inputs(self, dev)
+            is_static_empty = _should_use_static_empty_extra_msa(self, self._inputs)
+            call_inputs = _tag_static_empty_extra_msa_inputs(self._inputs, is_static_empty)
+            flags = [self._params, model_params, call_inputs, self.key()]
+            with static_empty_extra_msa_context(is_static_empty):
+                prev = self._model["prev_fn"](*flags)
+            self._model["_fbc_prev_fn_compiled"] = True
+            return prev
+
+        _single_prev._fbc_prev_single = True
+        af_design._af_design._single_prev = _single_prev
 
     if not getattr(af_design._af_design._recycle, "_fbc_cached_prev", False):
         orig_recycle = af_design._af_design._recycle
@@ -203,37 +520,58 @@ def _install_colabdesign_runtime_optimizations():
             a = self._args
             mode = a["recycle_mode"]
             if mode not in ("backprop", "add_prev") and ("prev" not in self._inputs or a["clear_prev"]):
-                L = self._inputs["residue_index"].shape[0]
                 dev = jax.devices()[0]
-                cache_key = (L, bool(a["use_dgram"]), dev)
-                zero_prev = getattr(self, "_fbc_zero_prev_cache", None)
-                if zero_prev is None or zero_prev[0] != cache_key or _tree_has_deleted_array(zero_prev[1]):
-                    zp = {
-                        "prev_msa_first_row": jax.device_put(jnp.zeros((L, 256), dtype=jnp.float32), dev),
-                        "prev_pair": jax.device_put(jnp.zeros((L, L, 128), dtype=jnp.float32), dev),
-                        "prev_pos": jax.device_put(jnp.zeros((L, 37, 3), dtype=jnp.float32), dev),
-                    }
-                    if a["use_dgram"]:
-                        zp["prev_dgram"] = jax.device_put(jnp.zeros((L, L, 64), dtype=jnp.float32), dev)
-                    self._fbc_zero_prev_cache = (cache_key, zp)
-                prev = dict(self._fbc_zero_prev_cache[1])
-                batch = self._inputs.get("batch")
-                if a["use_initial_guess"] and batch is not None:
-                    prev["prev_pos"] = jax.device_put(
-                        jnp.asarray(batch["all_atom_positions"], dtype=jnp.float32), dev
-                    )
+                prev, init_atom_pos = _build_initial_recycle_state(self, dev)
                 self._inputs["prev"] = prev
                 if a["use_initial_atom_pos"]:
-                    if batch is not None:
-                        self._inputs["initial_atom_pos"] = jax.device_put(
-                            jnp.asarray(batch["all_atom_positions"], dtype=jnp.float32), dev
-                        )
-                    else:
-                        self._inputs["initial_atom_pos"] = prev["prev_pos"]
+                    self._inputs["initial_atom_pos"] = init_atom_pos
 
                 if num_recycles is None:
                     num_recycles = self.opt["num_recycles"]
+                num_recycles = int(num_recycles)
                 cycles = num_recycles + 1
+
+                if _can_use_val_foriloop(self, backprop, mode, num_recycles):
+                    from .af2_graph_patches import static_empty_extra_msa_context
+
+                    self._inputs["opt"] = self.opt
+                    _normalize_device_inputs(self, dev)
+                    use_lean = (
+                        _lean_stopped_recycle_mode() != "off"
+                        and _all_loss_callbacks_prev_readonly(self)
+                    )
+                    is_static_empty = _should_use_static_empty_extra_msa(self, self._inputs)
+                    cache_sig = (
+                        id(self._model["fn"]),
+                        id(self._model.get("prev_fn")) if use_lean else None,
+                        bool(a.get("use_initial_atom_pos", False)),
+                        is_static_empty,
+                    )
+                    fori_cache = self._model.setdefault("_fbc_fori_predict_cache", {})
+                    fori_fn = fori_cache.get(cache_sig)
+                    if fori_fn is None:
+                        fori_fn = build_validation_fori_fn(self, use_lean_prev=use_lean)
+                        fori_cache[cache_sig] = fori_fn
+                    keys_arr = jax.device_put(
+                        jnp.stack([self.key() for _ in range(cycles)], axis=0), dev
+                    )
+                    shared_inputs = {k: v for k, v in self._inputs.items() if k != "prev"}
+                    shared_inputs = _tag_static_empty_extra_msa_inputs(shared_inputs, is_static_empty)
+                    with static_empty_extra_msa_context(is_static_empty):
+                        loss, aux = fori_fn(
+                            self._params,
+                            model_params,
+                            shared_inputs,
+                            self._inputs["prev"],
+                            keys_arr,
+                        )
+                    grad_zeros = jax.tree_util.tree_map(np.zeros_like, self._params)
+                    aux.update({"loss": loss, "grad": grad_zeros, "num_recycles": num_recycles})
+                    self._inputs["prev"] = aux["prev"]
+                    if a["use_initial_atom_pos"]:
+                        self._inputs["initial_atom_pos"] = aux["prev"]["prev_pos"]
+                    return aux
+
                 mask = [0] * cycles
                 if mode == "sample":
                     mask[np.random.randint(0, cycles)] = 1
@@ -245,23 +583,108 @@ def _install_colabdesign_runtime_optimizations():
                     mask[0] = 1
 
                 grad = []
-                for m in mask:
+                for idx_c, m in enumerate(mask):
+                    is_stopped_nonfinal = (m == 0 and idx_c < cycles - 1)
+                    if is_stopped_nonfinal and _should_use_lean_prev(self, backprop):
+                        prev_out = self._single_prev(model_params)
+                        self._inputs["prev"] = prev_out
+                        if a["use_initial_atom_pos"]:
+                            self._inputs["initial_atom_pos"] = prev_out["prev_pos"]
+                        continue
                     if m == 0:
                         aux = self._single(model_params, backprop=False)
                     else:
                         aux = self._single(model_params, backprop)
-                        grad.append(jax.tree_util.tree_map(lambda x: x * m, aux["grad"]))
+                        if m == 1:
+                            grad.append(aux["grad"])
+                        else:
+                            grad.append(jax.tree_util.tree_map(lambda x, w=m: x * w, aux["grad"]))
                     self._inputs["prev"] = aux["prev"]
                     if a["use_initial_atom_pos"]:
                         self._inputs["initial_atom_pos"] = aux["prev"]["prev_pos"]
 
-                aux["grad"] = jax.tree_util.tree_map(lambda *x: np.stack(x).sum(0), *grad)
+                if len(grad) == 1:
+                    aux["grad"] = grad[0]
+                else:
+                    aux["grad"] = jax.tree_util.tree_map(lambda *x: np.stack(x).sum(0), *grad)
                 aux["num_recycles"] = num_recycles
                 return aux
             return orig_recycle(self, model_params, num_recycles=num_recycles, backprop=backprop)
 
         _fast_recycle._fbc_cached_prev = True
         af_design._af_design._recycle = _fast_recycle
+
+    # 4. Eliminate redundant np.stack + .mean(0) double host copy in run() when num_models == 1
+    if not getattr(af_design._af_design.run, "_fbc_single_model_run", False):
+        def _fast_run(self, num_recycles=None, num_models=None, sample_models=None, models=None,
+                      backprop=True, callback=None, model_nums=None, return_aux=False):
+            for fn in self._callbacks["design"]["pre"]:
+                fn(self)
+
+            if model_nums is None:
+                model_nums = self._get_model_nums(num_models, sample_models, models)
+            assert len(model_nums) > 0, "ERROR: no model params defined"
+
+            auxs = []
+            for n in model_nums:
+                p = self._model_params[n]
+                auxs.append(self._recycle(p, num_recycles=num_recycles, backprop=backprop))
+
+            if len(auxs) == 1:
+                # Single device-to-host transfer per leaf, then independent writable host
+                # arrays for `self.aux` and `self.aux["all"]` (no read-only JAX views,
+                # no cross-aliasing, and no `np.stack` + `.mean(0)` reduction overhead).
+                host_leaves = jax.tree_util.tree_map(np.asarray, auxs[0])
+                self.aux = jax.tree_util.tree_map(
+                    lambda x: x.astype(np.float64, copy=True) if x.dtype == np.bool_ else np.array(x, copy=True),
+                    host_leaves,
+                )
+                self.aux["all"] = jax.tree_util.tree_map(
+                    lambda x: np.expand_dims(x, axis=0).copy(),
+                    host_leaves,
+                )
+            else:
+                auxs = jax.tree_util.tree_map(lambda *x: np.stack(x), *auxs)
+
+                def avg_or_first(x):
+                    if np.issubdtype(x.dtype, np.integer):
+                        return x[0]
+                    return x.mean(0)
+
+                self.aux = jax.tree_util.tree_map(avg_or_first, auxs)
+                self.aux["atom_positions"] = auxs["atom_positions"][0]
+                self.aux["all"] = auxs
+
+            for fn in (self._callbacks["design"]["post"] + to_list(callback)):
+                fn(self)
+
+            self.aux["log"] = {**self.aux["losses"]}
+            self.aux["log"]["plddt"] = 1 - self.aux["log"]["plddt"]
+            for k in ["loss", "i_ptm", "ptm"]:
+                self.aux["log"][k] = self.aux[k]
+            for k in ["hard", "soft", "temp"]:
+                self.aux["log"][k] = self.opt[k]
+
+            if self.protocol in ["fixbb", "partial"] or (self.protocol == "binder" and self._args["redesign"]):
+                if self.protocol == "partial":
+                    aatype = self.aux["aatype"][..., self.opt["pos"]]
+                else:
+                    aatype = self.aux["seq"]["pseudo"].argmax(-1)
+                mask = self._wt_aatype != -1
+                true = self._wt_aatype[mask]
+                pred = aatype[..., mask]
+                self.aux["log"]["seqid"] = (true == pred).mean()
+
+            self.aux["log"] = to_float(self.aux["log"])
+            self.aux["log"].update({
+                "recycles": int(self.aux["num_recycles"]),
+                "models": model_nums,
+            })
+            if return_aux:
+                return self.aux
+
+        _fast_run._fbc_single_model_run = True
+        af_design._af_design.run = _fast_run
 
     # 3. Reuse compiled optax update_grad function across trajectory restarts
     if not getattr(shared_model.design_model.set_optimizer, "_fbc_opt_cached", False):
@@ -499,6 +922,10 @@ class ValidationModelRuntime:
             and self.length is None
         ):
             return
+        if self.complex_model is not None and hasattr(self.complex_model, "_fbc_zero_prev_cache"):
+            delattr(self.complex_model, "_fbc_zero_prev_cache")
+        if self.binder_model is not None and hasattr(self.binder_model, "_fbc_zero_prev_cache"):
+            delattr(self.binder_model, "_fbc_zero_prev_cache")
         self.complex_model = self.complex_signature = None
         self.binder_model = self.binder_signature = None
         self.length = None
@@ -574,6 +1001,7 @@ class ValidationModelRuntime:
                         rm_target_seq=settings["rm_template_seq_predict"],
                         rm_target_sc=settings["rm_template_sc_predict"],
                         rm_template_ic=True,
+                        validation_only=True,
                     )
                 else:
                     self.complex_model.prep_inputs(
@@ -582,6 +1010,7 @@ class ValidationModelRuntime:
                         binder_len=length,
                         rm_target_seq=settings["rm_template_seq_predict"],
                         rm_target_sc=settings["rm_template_sc_predict"],
+                        validation_only=True,
                     )
         except Exception:
             self.complex_model = self.complex_signature = None
@@ -626,7 +1055,7 @@ class ValidationModelRuntime:
                     data_dir=settings["af_params_dir"],
                     use_multimer=multimer_validation,
                 )
-                self.binder_model.prep_inputs(length=length)
+                self.binder_model.prep_inputs(length=length, validation_only=True)
             else:
                 vprint(f"[AF2] Reusing validation monomer model for binder length {length}")
         except Exception:
@@ -1031,6 +1460,7 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
     # reset filtering conditionals
     pass_af2_filters = True
     filter_failures = {}
+    save_all = bool(advanced_settings.get("save_all", False))
 
     # Removed cyclize_peptide offset in v1.5.2
 
@@ -1050,30 +1480,18 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
                         telemetry.step_stats["val_m1_iter0_s"] = round(pred_s, 6)
                 else:
                     telemetry.add_sub("af2_complex_m2plus_s", pred_s)
-            prediction_model.save_pdb(complex_pdb)
+
+            # Extract the five cheap AF2 statistics and evaluate early filters BEFORE
+            # serializing PDBs or running calculate_ipsae so rejected candidates skip
+            # discarded I/O and PAE postprocessing (unless save_all is explicitly enabled).
             prediction_metrics = copy_dict(prediction_model.aux["log"]) # contains plddt, ptm, i_ptm, pae, i_pae
-
-            # Calculate ipSAE from full PAE matrix
-            t_ipsae = time.monotonic()
-            try:
-                pae_matrix = np.array(prediction_model.aux["pae"])
-                target_len = prediction_model._target_len
-                binder_len = prediction_model._binder_len
-                ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len)
-                ipsae_score = ipsae_result['ipSAE']
-            except Exception:
-                ipsae_score = None
-            if telemetry is not None:
-                telemetry.add_sub("ipsae_val_s", time.monotonic() - t_ipsae)
-
-            # extract the statistics for the model
             stats = {
                 'pLDDT': round(prediction_metrics['plddt'], 2), 
                 'pTM': round(prediction_metrics['ptm'], 2), 
                 'i_pTM': round(prediction_metrics['i_ptm'], 2), 
                 'pAE': round(prediction_metrics['pae'], 2), 
                 'i_pAE': round(prediction_metrics['i_pae'], 2),
-                'ipSAE': ipsae_score
+                'ipSAE': None
             }
             prediction_stats[model_num+1] = stats
 
@@ -1086,7 +1504,7 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
                 (f"{model_num+1}_i_pAE", 'i_pAE', False),
             ]
 
-            # perform initial AF2 values filtering to determine whether to skip relaxation and interface scoring
+            # perform initial AF2 values filtering to determine whether to skip PDB/ipSAE/relaxation
             for filter_name, stats_key, default_higher in filter_conditions:
                 filter_cfg = filters.get(filter_name, {})
                 threshold = filter_cfg.get("threshold")
@@ -1105,6 +1523,23 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
 
             if idx_m == 0 and pass_af2_filters and telemetry is not None:
                 telemetry.counts["n_mpnn_m1_passed"] = telemetry.counts.get("n_mpnn_m1_passed", 0) + 1
+
+            if pass_af2_filters or save_all:
+                prediction_model.save_pdb(complex_pdb)
+
+                # Calculate ipSAE from full PAE matrix
+                t_ipsae = time.monotonic()
+                try:
+                    pae_matrix = np.array(prediction_model.aux["pae"])
+                    target_len = prediction_model._target_len
+                    binder_len = prediction_model._binder_len
+                    ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len)
+                    ipsae_score = ipsae_result['ipSAE']
+                except Exception:
+                    ipsae_score = None
+                if telemetry is not None:
+                    telemetry.add_sub("ipsae_val_s", time.monotonic() - t_ipsae)
+                stats['ipSAE'] = ipsae_score
 
             if not pass_af2_filters:
                 break
@@ -1128,7 +1563,7 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
         pr_relax_batch(relax_pairs, use_pyrosetta=use_pyrosetta, backend=backend)
         if telemetry is not None:
             telemetry.add_sub("mpnn_relax_s", time.monotonic() - t_rel)
-    else:
+    elif not save_all:
         for model_num in prediction_models:
             complex_pdb = os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb")
             if os.path.exists(complex_pdb):
@@ -1233,6 +1668,7 @@ def add_rg_loss(self, weight=0.1):
         rg = jax.nn.elu(rg - rg_th)
         return {"rg":rg}
 
+    loss_fn._fbc_prev_readonly = True
     self._callbacks["model"]["loss"].append(loss_fn)
     self.opt["weights"]["rg"] = weight
 
@@ -1243,6 +1679,7 @@ def add_i_ptm_loss(self, weight=0.1):
         i_ptm = mask_loss(p)
         return {"i_ptm": i_ptm}
     
+    loss_iptm._fbc_prev_readonly = True
     self._callbacks["model"]["loss"].append(loss_iptm)
     self.opt["weights"]["i_ptm"] = weight
 
@@ -1273,6 +1710,7 @@ def add_helix_loss(self, weight=0):
         helix_loss = jnp.where(mask,x,0.0).sum() / (mask.sum() + 1e-8)
 
       return {"helix":helix_loss}
+    binder_helicity._fbc_prev_readonly = True
     self._callbacks["model"]["loss"].append(binder_helicity)
     self.opt["weights"]["helix"] = weight
 
@@ -1299,6 +1737,7 @@ def add_termini_distance_loss(self, weight=0.1, threshold_distance=7.0):
         return {"NC": termini_distance_loss}
 
     # Append the loss function to the model callbacks
+    loss_fn._fbc_prev_readonly = True
     self._callbacks["model"]["loss"].append(loss_fn)
     self.opt["weights"]["NC"] = weight
 

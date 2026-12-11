@@ -136,6 +136,7 @@ def check_markdown_links_and_anchors(md_paths: list[Path] | None = None) -> list
     md_ref_def_re = re.compile(r"^[ ]{0,3}\[([^\]]+)\]:\s*<?([^\s>]+)>?")
     md_ref_use_re = re.compile(r"!?\[([^\]]*)\]\[([^\]]*)\]")
     html_attr_re = re.compile(r"""<(?:img|source)\b[^>]*\bsrc=["']([^"']+)["']|<a\b[^>]*\bhref=["']([^"']+)["']""", re.I)
+    html_srcset_re = re.compile(r"""<(?:img|source)\b[^>]*\bsrcset=["']([^"']+)["']""", re.I)
 
     for md_path in md_files:
         text = md_path.read_text(encoding="utf-8")
@@ -176,6 +177,12 @@ def check_markdown_links_and_anchors(md_paths: list[Path] | None = None) -> list
             if val:
                 lineno = masked_text.count("\n", 0, hm.start()) + 1
                 entries.append((lineno, val))
+        for sm in html_srcset_re.finditer(masked_text):
+            lineno = masked_text.count("\n", 0, sm.start()) + 1
+            for candidate in sm.group(1).split(","):
+                url_tok = candidate.strip().split()[0] if candidate.strip() else ""
+                if url_tok:
+                    entries.append((lineno, url_tok))
 
         try:
             display = str(md_path.relative_to(ROOT))
@@ -237,9 +244,10 @@ def check_markdown_links_and_anchors(md_paths: list[Path] | None = None) -> list
             pass
     if md_paths is None:
         for directory in ("performance_data/figures", "performance_data/internal/figures"):
-            for figure in (ROOT / directory).rglob("*.png"):
-                if figure.resolve() not in destinations:
-                    errors.append(f"unreferenced figure: {figure.relative_to(ROOT)}")
+            for pattern in ("*.png", "*.svg"):
+                for figure in (ROOT / directory).rglob(pattern):
+                    if figure.resolve() not in destinations:
+                        errors.append(f"unreferenced figure: {figure.relative_to(ROOT)}")
     return errors
 
 

@@ -21,6 +21,7 @@ MetalJAX's native sequential FFI lane batching on Apple Silicon (zero monkeypatc
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
 import json
 import math
@@ -65,24 +66,52 @@ PARITY_TOLERANCES = {
     "i_pAE": 0.01,
     "ipSAE": 0.02,
     "ca_rmsd": 0.25,
+    "kabsch_ca_rmsd": 0.25,
+    "target_aligned_binder_rmsd": 0.25,
 }
 
 VAL_SHAPES_CORE: list[dict[str, Any]] = [
-    {"id": "mono_70",      "mode": "monomer", "L_t": 0,   "L_b": 70,  "bs": [1, 2, 4, 8]},
-    {"id": "mono_150",     "mode": "monomer", "L_t": 0,   "L_b": 150, "bs": [1, 2, 4, 8]},
-    {"id": "cplx_146",     "mode": "complex", "L_t": 76,  "L_b": 70,  "bs": [1, 2, 4, 8]},
-    {"id": "cplx_147_odd", "mode": "complex", "L_t": 77,  "L_b": 70,  "bs": [1, 2, 4]},
-    {"id": "cplx_224",     "mode": "complex", "L_t": 174, "L_b": 50,  "bs": [1, 2, 4, 8]},
-    {"id": "cplx_406",     "mode": "complex", "L_t": 256, "L_b": 150, "bs": [1, 2, 4]},
-    {"id": "cplx_512",     "mode": "complex", "L_t": 416, "L_b": 96,  "bs": [1, 2, 4]},
-    {"id": "cplx_768",     "mode": "complex", "L_t": 672, "L_b": 96,  "bs": [1, 2]},
+    {"id": "mono_70",       "mode": "monomer", "L_t": 0,   "L_b": 70,  "bs": [1, 2, 4, 8]},
+    {"id": "mono_150",      "mode": "monomer", "L_t": 0,   "L_b": 150, "bs": [1, 2, 4, 8]},
+    {"id": "cplx_146",      "mode": "complex", "L_t": 76,  "L_b": 70,  "bs": [1, 2, 4, 8]},
+    {"id": "cplx_147_odd",  "mode": "complex", "L_t": 77,  "L_b": 70,  "bs": [1, 2, 4]},
+    {"id": "pdl1_real_218", "mode": "complex", "L_t": 115, "L_b": 103, "bs": [1, 2], "real_fixture": "pdl1_103"},
+    {"id": "cplx_224",      "mode": "complex", "L_t": 174, "L_b": 50,  "bs": [1, 2, 4, 8]},
+    {"id": "cplx_406",      "mode": "complex", "L_t": 256, "L_b": 150, "bs": [1, 2, 4]},
+    {"id": "cplx_512",      "mode": "complex", "L_t": 416, "L_b": 96,  "bs": [1, 2, 4]},
+    {"id": "cplx_768",      "mode": "complex", "L_t": 672, "L_b": 96,  "bs": [1, 2]},
 ]
 
 VAL_SHAPES_QUICK: list[dict[str, Any]] = [
-    {"id": "mono_70",  "mode": "monomer", "L_t": 0,   "L_b": 70,  "bs": [1, 2, 4]},
-    {"id": "cplx_146", "mode": "complex", "L_t": 76,  "L_b": 70,  "bs": [1, 2, 4]},
-    {"id": "cplx_406", "mode": "complex", "L_t": 256, "L_b": 150, "bs": [1, 2]},
+    {"id": "mono_70",       "mode": "monomer", "L_t": 0,   "L_b": 70,  "bs": [1, 2, 4]},
+    {"id": "cplx_146",      "mode": "complex", "L_t": 76,  "L_b": 70,  "bs": [1, 2, 4]},
+    {"id": "pdl1_real_218", "mode": "complex", "L_t": 115, "L_b": 103, "bs": [1, 2], "real_fixture": "pdl1_103"},
+    {"id": "cplx_406",      "mode": "complex", "L_t": 256, "L_b": 150, "bs": [1, 2]},
 ]
+
+
+def _load_real_pdl1_fixture(length: int = 103) -> tuple[str, list[str]]:
+    """Load real PDL1 target PDB and archived high-confidence binder sequences of `length`."""
+    target_pdb = ROOT / "example" / "PDL1.pdb"
+    stats_csv = ROOT / "performance_data" / "pdl1_miniprotein" / "pdl1_final_design_stats_freebindcraft.csv"
+    if not target_pdb.is_file() or not stats_csv.is_file():
+        raise FileNotFoundError(f"Missing real PDL1 fixture assets: {target_pdb} / {stats_csv}")
+    seqs: list[str] = []
+    seen: set[str] = set()
+    with stats_csv.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            try:
+                if int(row.get("Length", 0)) != length:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            seq = (row.get("Sequence") or "").strip().upper()
+            if len(seq) == length and seq not in seen:
+                seen.add(seq)
+                seqs.append(seq)
+    if not seqs:
+        raise RuntimeError(f"No real PDL1 sequences of length {length} found in {stats_csv}")
+    return str(target_pdb), seqs
 
 
 def _deterministic_sequences(length: int, count: int, seed: int = 12345) -> list[str]:
@@ -148,6 +177,37 @@ def _is_finite_number(val: Any) -> bool:
         return False
 
 
+def _kabsch_align(p_arr, q_arr):
+    """Return optimal proper rotation R (3x3) and centroids (c_p, c_q) aligning p_arr onto q_arr."""
+    import numpy as np
+
+    cp = p_arr.mean(axis=0)
+    cq = q_arr.mean(axis=0)
+    pc = p_arr - cp
+    qc = q_arr - cq
+    h_mat = pc.T @ qc
+    u_mat, _, vt_mat = np.linalg.svd(h_mat)
+    det_sign = 1.0 if np.linalg.det(vt_mat.T @ u_mat.T) >= 0.0 else -1.0
+    rot = vt_mat.T @ np.diag([1.0, 1.0, det_sign]) @ u_mat.T
+    return rot, cp, cq
+
+
+def _kabsch_rmsd(p_arr, q_arr) -> float:
+    import numpy as np
+
+    rot, cp, cq = _kabsch_align(p_arr, q_arr)
+    p_aln = (p_arr - cp) @ rot.T + cq
+    return float(np.sqrt(np.mean(np.sum((p_aln - q_arr) ** 2, axis=-1))))
+
+
+def _target_aligned_binder_rmsd(p_arr, q_arr, target_len: int) -> float:
+    import numpy as np
+
+    rot, cp, cq = _kabsch_align(p_arr[:target_len], q_arr[:target_len])
+    pb_aln = (p_arr[target_len:] - cp) @ rot.T + cq
+    return float(np.sqrt(np.mean(np.sum((pb_aln - q_arr[target_len:]) ** 2, axis=-1))))
+
+
 def _compare_parity(
     ref_list: list[dict[str, Any]],
     test_list: list[dict[str, Any]],
@@ -155,8 +215,12 @@ def _compare_parity(
     mode: str,
     expected_N: int,
     filters: dict[str, Any],
+    target_len: int = 0,
+    strict_undetermined_coords: bool = True,
 ) -> dict[str, Any]:
     """Strict parity check: equal IDs/shapes, finite metrics, explicit tolerances, production gates."""
+    import numpy as np
+
     failures: list[str] = []
     if not ref_list or not test_list:
         return {"passed": False, "checked": 0, "failures": ["empty_reference_or_test_list"]}
@@ -175,7 +239,11 @@ def _compare_parity(
         if mode == "complex"
         else ("pLDDT", "pTM", "pAE")
     )
-    max_d: dict[str, float] = {k: 0.0 for k in (*applicable_keys, "ca_rmsd")}
+    has_target_split = mode == "complex" and 0 < int(target_len) < int(expected_N)
+    coord_keys = ("ca_rmsd", "kabsch_ca_rmsd", "target_aligned_binder_rmsd") if has_target_split else ("ca_rmsd", "kabsch_ca_rmsd")
+    max_d: dict[str, float] = {k: 0.0 for k in (*applicable_keys, *coord_keys)}
+    max_d_determined: dict[str, float] = {k: 0.0 for k in coord_keys}
+    determined_checked = 0
     gate_matches = 0
     checked = 0
 
@@ -190,6 +258,10 @@ def _compare_parity(
             diff = abs(float(rv) - float(tv))
             max_d[mkey] = max(max_d[mkey], diff)
 
+        ref_plddt = float(r["pLDDT"]) if _is_finite_number(r.get("pLDDT")) else 0.0
+        ref_iptm = float(r["i_pTM"]) if (mode == "complex" and _is_finite_number(r.get("i_pTM"))) else 1.0
+        is_determined = (ref_plddt >= 0.70) and (mode != "complex" or ref_iptm >= 0.50)
+
         rc, tc = r.get("ca_xyz"), t.get("ca_xyz")
         if (
             not isinstance(rc, list)
@@ -202,20 +274,26 @@ def _compare_parity(
                 f"test={len(tc) if isinstance(tc, list) else None},expected={expected_N}"
             )
         else:
-            sq = 0.0
-            coord_ok = True
-            for p1, p2 in zip(rc, tc):
-                if len(p1) != 3 or len(p2) != 3 or not all(_is_finite_number(v) for v in (*p1, *p2)):
-                    failures.append(f"nonfinite_ca_xyz:{key}")
-                    coord_ok = False
-                    break
-                dx = float(p1[0]) - float(p2[0])
-                dy = float(p1[1]) - float(p2[1])
-                dz = float(p1[2]) - float(p2[2])
-                sq += dx * dx + dy * dy + dz * dz
-            if coord_ok:
-                rmsd = math.sqrt(sq / expected_N)
+            p_arr = np.asarray(rc, dtype=np.float64)
+            q_arr = np.asarray(tc, dtype=np.float64)
+            if p_arr.shape != (expected_N, 3) or q_arr.shape != (expected_N, 3) or not (np.all(np.isfinite(p_arr)) and np.all(np.isfinite(q_arr))):
+                failures.append(f"nonfinite_ca_xyz:{key}")
+            else:
+                rmsd = float(np.sqrt(np.mean(np.sum((p_arr - q_arr) ** 2, axis=-1))))
+                k_rmsd = _kabsch_rmsd(p_arr, q_arr)
                 max_d["ca_rmsd"] = max(max_d["ca_rmsd"], rmsd)
+                max_d["kabsch_ca_rmsd"] = max(max_d["kabsch_ca_rmsd"], k_rmsd)
+                if has_target_split:
+                    tb_rmsd = _target_aligned_binder_rmsd(p_arr, q_arr, int(target_len))
+                    max_d["target_aligned_binder_rmsd"] = max(max_d["target_aligned_binder_rmsd"], tb_rmsd)
+                if is_determined:
+                    determined_checked += 1
+                    max_d_determined["ca_rmsd"] = max(max_d_determined["ca_rmsd"], rmsd)
+                    max_d_determined["kabsch_ca_rmsd"] = max(max_d_determined["kabsch_ca_rmsd"], k_rmsd)
+                    if has_target_split:
+                        max_d_determined["target_aligned_binder_rmsd"] = max(
+                            max_d_determined["target_aligned_binder_rmsd"], tb_rmsd
+                        )
 
         model_1based = int(key[1]) + 1
         g_ref = _eval_production_gates(r, model_1based, mode, filters)
@@ -228,22 +306,43 @@ def _compare_parity(
     if checked == 0:
         failures.append("zero_checked_pairs")
 
-    for mkey, val in max_d.items():
+    for mkey in applicable_keys:
+        val = max_d[mkey]
         tol = PARITY_TOLERANCES.get(mkey)
         if tol is not None and val > tol:
             failures.append(f"tolerance_exceeded:{mkey}:{val:.6f}>{tol}")
+
+    # Monomers lack a template coordinate frame, so Kabsch-aligned RMSD is the coordinate gate.
+    # Complexes gate both raw Cα RMSD and target-aligned binder RMSD on determined folds
+    # (and on all folds when strict_undetermined_coords=True).
+    if mode == "monomer":
+        tol = PARITY_TOLERANCES["kabsch_ca_rmsd"]
+        if max_d["kabsch_ca_rmsd"] > tol:
+            failures.append(f"tolerance_exceeded:kabsch_ca_rmsd:{max_d['kabsch_ca_rmsd']:.6f}>{tol}")
+    else:
+        coord_source = max_d if (strict_undetermined_coords or determined_checked == 0) else max_d_determined
+        for ckey in ("ca_rmsd", "target_aligned_binder_rmsd"):
+            if ckey in coord_source:
+                tol = PARITY_TOLERANCES[ckey]
+                if coord_source[ckey] > tol:
+                    failures.append(f"tolerance_exceeded:{ckey}:{coord_source[ckey]:.6f}>{tol}")
 
     gate_rate = round(gate_matches / checked, 4) if checked > 0 else 0.0
     if gate_rate != 1.0:
         failures.append(f"gate_match_rate:{gate_rate}")
 
-    return {
+    out: dict[str, Any] = {
         "passed": len(failures) == 0,
         "checked": checked,
+        "determined_checked": determined_checked,
         "gate_match_rate": gate_rate,
         **{f"max_abs_d_{k}": round(v, 6) for k, v in max_d.items()},
         "failures": failures[:20],
     }
+    if determined_checked > 0:
+        for ckey, cval in max_d_determined.items():
+            out[f"max_abs_d_determined_{ckey}"] = round(cval, 6)
+    return out
 
 
 # =============================================================================
@@ -263,13 +362,19 @@ def _run_val_worker(spec_path: str) -> int:
     passes = int(spec.get("passes", 3))
     warm_only = bool(spec.get("warm_only", False))
     model_indices = [int(m) for m in spec.get("model_indices", [0, 1])]
+    val_seed = int(spec.get("seed", 0))
 
     try:
         import jax
         import jax.numpy as jnp
         import numpy as np
         from functions import check_jax_gpu, load_af2_models, perform_advanced_settings_check
-        from functions.colabdesign_utils import ValidationModelRuntime
+        from functions.colabdesign_utils import (
+            ValidationModelRuntime,
+            _build_initial_recycle_state,
+            _normalize_carry_prev,
+            _normalize_device_inputs,
+        )
         from functions.ipsae_utils import calculate_ipsae
 
         active_kernels = check_jax_gpu() or {}
@@ -296,7 +401,15 @@ def _run_val_worker(spec_path: str) -> int:
             str(ROOT),
         )
         adv["num_recycles_validation"] = num_recycles
-        adv["af_params_dir"] = str(ROOT / "params")
+        params_dir = spec.get("af_params_dir") or os.environ.get("AF2_PARAMS_DIR")
+        if not params_dir:
+            if (ROOT / "params").is_dir():
+                params_dir = str(ROOT / "params")
+            elif (ROOT.parent.parent / "params").is_dir():
+                params_dir = str(ROOT.parent.parent / "params")
+            else:
+                params_dir = str(ROOT / "params")
+        adv["af_params_dir"] = str(params_dir)
         use_initial_guess = bool(adv.get("predict_initial_guess", False))
         use_bigbang = bool(adv.get("predict_bigbang", False))
         if use_initial_guess or use_bigbang:
@@ -319,30 +432,38 @@ def _run_val_worker(spec_path: str) -> int:
         L_total = int(model._inputs["residue_index"].shape[0])
         target_len = int(getattr(model, "_target_len", 0))
         binder_len = int(getattr(model, "_binder_len", L_b))
+        dev = jax.devices()[0]
 
         def _to_jnp(x):
             if isinstance(x, np.ndarray):
-                return jnp.asarray(x)
+                return jax.device_put(jnp.asarray(x), dev)
             return x
 
-        base_inputs = jax.tree_util.tree_map(_to_jnp, dict(model._inputs))
-        base_inputs["opt"] = jax.tree_util.tree_map(_to_jnp, dict(model.opt))
-        base_inputs.pop("prev", None)
-
+        # Populate sequence params first so model._inputs["bias"] reflects exact
+        # post-set_seq state matching model.predict(seq=s, bias=None).
         cand_seq_params_list = []
         for s in sequences:
             model.set_seq(s)
-            cand_seq_params_list.append(jax.tree_util.tree_map(lambda x: jnp.asarray(x), dict(model._params)))
+            _normalize_device_inputs(model, dev)
+            cand_seq_params_list.append(
+                jax.tree_util.tree_map(
+                    lambda x: jax.device_put(jnp.asarray(x, dtype=jnp.float32), dev),
+                    dict(model._params),
+                )
+            )
 
-        init_prev = {
-            "prev_msa_first_row": jnp.zeros((L_total, 256), dtype=jnp.float32),
-            "prev_pair": jnp.zeros((L_total, L_total, 128), dtype=jnp.float32),
-            "prev_pos": jnp.zeros((L_total, 37, 3), dtype=jnp.float32),
-        }
-        if model._args.get("use_dgram"):
-            init_prev["prev_dgram"] = jnp.zeros((L_total, L_total, 64), dtype=jnp.float32)
+        model._inputs["opt"] = model.opt
+        _normalize_device_inputs(model, dev)
+        base_inputs = jax.tree_util.tree_map(_to_jnp, dict(model._inputs))
+        base_inputs["opt"] = jax.tree_util.tree_map(_to_jnp, dict(model._inputs["opt"]))
+        base_inputs.pop("prev", None)
+
+        init_prev, init_atom_pos = _build_initial_recycle_state(model, dev)
+        if model._args.get("use_initial_atom_pos") and init_atom_pos is not None:
+            base_inputs["initial_atom_pos"] = init_atom_pos
 
         raw_fn = model._model["fn"]
+        prev_fn = model._model.get("prev_fn")
 
         def _extract_from_stock_aux(aux_obj: dict[str, Any], cand_id: int, model_idx: int) -> dict[str, Any]:
             log = aux_obj["log"]
@@ -385,8 +506,12 @@ def _run_val_worker(spec_path: str) -> int:
             def _step_prev(i, prev_carry):
                 inp = dict(shared_inp)
                 inp["prev"] = prev_carry
-                _, aux = raw_fn(seq_params, model_params, inp, keys_arr[i])
-                return jax.tree_util.tree_map(lambda a, ref: a.astype(ref.dtype), aux["prev"], prev_carry)
+                if prev_fn is not None:
+                    next_prev = prev_fn(seq_params, model_params, inp, keys_arr[i])
+                else:
+                    _, aux = raw_fn(seq_params, model_params, inp, keys_arr[i])
+                    next_prev = aux["prev"]
+                return _normalize_carry_prev(next_prev, prev_carry)
 
             final_prev = jax.lax.fori_loop(0, num_recycles, _step_prev, init_prev)
             inp_last = dict(shared_inp)
@@ -404,8 +529,29 @@ def _run_val_worker(spec_path: str) -> int:
                 out["log_i_pae"] = aux_last["losses"]["i_pae"]
             return out
 
-        base_keys = jax.random.split(jax.random.PRNGKey(0), len(sequences) * (num_recycles + 1)).reshape(
-            (len(sequences), num_recycles + 1, 2)
+        # Draw exact sequential model.key() streams matching stock pyloop model.predict().
+        cycles = num_recycles + 1
+        model.set_seed(val_seed)
+        base_keys = jax.device_put(
+            jnp.stack(
+                [jnp.stack([model.key() for _ in range(cycles)], axis=0) for _ in range(len(sequences))],
+                axis=0,
+            ),
+            dev,
+        )
+        model.set_seed(val_seed + 1000)
+        m2_keys = jax.device_put(
+            jnp.stack(
+                [
+                    jnp.stack(
+                        [jnp.stack([model.key() for _ in range(cycles)], axis=0) for _ in range(2)],
+                        axis=0,
+                    )
+                    for _ in range(len(sequences))
+                ],
+                axis=0,
+            ),
+            dev,
         )
         m0_params = model._model_params[model_indices[0]]
 
@@ -452,6 +598,7 @@ def _run_val_worker(spec_path: str) -> int:
             if not warm_only:
                 n_par = min(8, len(sequences))
                 ref_m0 = []
+                model.set_seed(val_seed)
                 for idx_p in range(n_par):
                     model.predict(seq=sequences[idx_p], models=[model_indices[0]], num_recycles=num_recycles, verbose=False)
                     jax.block_until_ready(model.aux["plddt"])
@@ -478,6 +625,7 @@ def _run_val_worker(spec_path: str) -> int:
                 if mode == "monomer" and len(model_indices) >= 2:
                     n_m2_par = min(6, len(sequences))
                     ref_2m = []
+                    model.set_seed(val_seed + 1000)
                     for idx_p in range(n_m2_par):
                         for mi in model_indices[:2]:
                             model.predict(seq=sequences[idx_p], models=[mi], num_recycles=num_recycles, verbose=False)
@@ -604,9 +752,9 @@ def _run_val_worker(spec_path: str) -> int:
                 model._model_params[model_indices[0]],
                 model._model_params[model_indices[1]],
             )
-            vmap_m = jax.jit(jax.vmap(_single_fori, in_axes=(None, 0, None, None)))
+            vmap_m = jax.jit(jax.vmap(_single_fori, in_axes=(None, 0, None, 0)))
             t_c0 = time.monotonic()
-            out0 = vmap_m(cand_seq_params_list[0], stacked_m_params, base_inputs, base_keys[0])
+            out0 = vmap_m(cand_seq_params_list[0], stacked_m_params, base_inputs, m2_keys[0])
             jax.block_until_ready(out0["log_plddt"])
             first_call_s = time.monotonic() - t_c0
 
@@ -627,7 +775,7 @@ def _run_val_worker(spec_path: str) -> int:
                 n_eval = min(6, len(sequences))
                 parity_outputs = []
                 for idx_p in range(n_eval):
-                    o = vmap_m(cand_seq_params_list[idx_p], stacked_m_params, base_inputs, base_keys[idx_p])
+                    o = vmap_m(cand_seq_params_list[idx_p], stacked_m_params, base_inputs, m2_keys[idx_p])
                     jax.block_until_ready(o["log_plddt"])
                     for lane, mi in enumerate(model_indices[:2]):
                         lane_aux = {k: v[lane] for k, v in o.items()}
@@ -637,7 +785,7 @@ def _run_val_worker(spec_path: str) -> int:
                 for _ in range(passes):
                     t0 = time.monotonic()
                     for idx_e in range(n_eval):
-                        o = vmap_m(cand_seq_params_list[idx_e], stacked_m_params, base_inputs, base_keys[idx_e])
+                        o = vmap_m(cand_seq_params_list[idx_e], stacked_m_params, base_inputs, m2_keys[idx_e])
                         jax.block_until_ready(o["log_plddt"])
                     pass_times.append((time.monotonic() - t0) / n_eval)
 
@@ -771,10 +919,13 @@ def _run_coordinator(args: argparse.Namespace) -> int:
         L_t, L_b = int(sh["L_t"]), int(sh["L_b"])
         N = L_t + L_b
         target_pdb = None
-        if mode == "complex":
-            pdb_p, _ = _scaling.ensure_target_fixture(fixtures_dir, L_t)
-            target_pdb = str(pdb_p)
-        seqs = _deterministic_sequences(L_b, 16)
+        if sh.get("real_fixture") == "pdl1_103":
+            target_pdb, seqs = _load_real_pdl1_fixture(L_b)
+        else:
+            if mode == "complex":
+                pdb_p, _ = _scaling.ensure_target_fixture(fixtures_dir, L_t)
+                target_pdb = str(pdb_p)
+            seqs = _deterministic_sequences(L_b, 16)
 
         admitted, envs, plan_meta = _scaling._plan_worker_envs(
             platform_mode=platform_mode,
@@ -813,6 +964,10 @@ def _run_coordinator(args: argparse.Namespace) -> int:
         elif mode == "complex" and args.max_b >= 2:
             variants.append(("tail_2to1", "tail_2to1", 2, True))
 
+        if args.variants:
+            wanted_v = {x.strip() for x in args.variants.split(",") if x.strip()}
+            variants = [v for v in variants if v[0] in wanted_v or v[1] in wanted_v]
+
         ref_raw: dict[str, Any] | None = None
         for vtag, variant, b_val, is_required in variants:
             cell_id = f"{sid}_{vtag}"
@@ -827,6 +982,7 @@ def _run_coordinator(args: argparse.Namespace) -> int:
             worker_env = dict(base_worker_env)
             worker_env["JAX_COMPILATION_CACHE_DIR"] = str(cell_cache_dir)
             worker_env["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] = "0"
+            worker_env["FREEBINDCRAFT_VAL_FORILOOP"] = "0"
 
             cold_spec = {
                 "out_json": str(raw_cold_path),
@@ -840,6 +996,7 @@ def _run_coordinator(args: argparse.Namespace) -> int:
                 "target_pdb": target_pdb,
                 "passes": int(args.passes),
                 "warm_only": False,
+                "af_params_dir": args.params_dir,
             }
             cold_spec_p = work_dir / f"{cell_id}_cold_spec.json"
             _scaling._atomic_write_json(cold_spec_p, cold_spec)
@@ -920,6 +1077,7 @@ def _run_coordinator(args: argparse.Namespace) -> int:
                     mode=mode,
                     expected_N=N,
                     filters=default_filters,
+                    target_len=L_t,
                 )
             elif variant == "vmap_models":
                 if ref_raw is not None:
@@ -929,6 +1087,7 @@ def _run_coordinator(args: argparse.Namespace) -> int:
                         mode=mode,
                         expected_N=N,
                         filters=default_filters,
+                        target_len=L_t,
                     )
                     if ref_raw.get("median_serial_2model_s") and raw.get("median_2model_s"):
                         speedup_vs_py = round(ref_raw["median_serial_2model_s"] / raw["median_2model_s"], 4)
@@ -940,10 +1099,12 @@ def _run_coordinator(args: argparse.Namespace) -> int:
                         mode=mode,
                         expected_N=N,
                         filters=default_filters,
+                        target_len=L_t,
                     )
                     if ref_raw.get("median_per_cand_s") and raw.get("median_per_cand_s"):
                         speedup_vs_py = round(ref_raw["median_per_cand_s"] / raw["median_per_cand_s"], 4)
 
+            uncompared = variant not in ("pyloop", "tail_2to1") and parity is None
             parity_ok = True if parity is None else bool(parity.get("passed", False))
             # Any completed variant that fails parity or warm-cache load fails the benchmark run!
             if not parity_ok or not warm_cache_ok:
@@ -954,6 +1115,8 @@ def _run_coordinator(args: argparse.Namespace) -> int:
                 cell_status = "parity_failed"
             elif not warm_cache_ok:
                 cell_status = "warm_cache_failed"
+            elif uncompared:
+                cell_status = "uncompared"
 
             clean = _strip_coords(raw)
             clean.update({
@@ -988,8 +1151,13 @@ def _run_coordinator(args: argparse.Namespace) -> int:
                 par_str = (
                     f"pass={parity['passed']} d_plddt={parity['max_abs_d_pLDDT']:.4f} "
                     f"d_pae={parity['max_abs_d_pAE']:.4f} d_rmsd={parity['max_abs_d_ca_rmsd']:.3f}A "
-                    f"gate={parity['gate_match_rate']}"
-                    if parity else "ref"
+                    + (
+                        f"d_tb_rmsd={parity['max_abs_d_target_aligned_binder_rmsd']:.3f}A "
+                        if "max_abs_d_target_aligned_binder_rmsd" in parity
+                        else f"d_k_rmsd={parity['max_abs_d_kabsch_ca_rmsd']:.3f}A "
+                    )
+                    + f"det={parity['determined_checked']}/{parity['checked']} gate={parity['gate_match_rate']}"
+                    if parity else ("uncompared" if uncompared else "ref")
                 )
                 print(
                     f"[DONE]  {cell_id}: cold={raw.get('cold_first_call_s', 0):.1f}s{warm_str} "
@@ -1026,6 +1194,8 @@ def main() -> int:
     parser.add_argument("--gpu-id", default=None, help="Specific GPU index or UUID to pin")
     parser.add_argument("--gpu-memory-cap", type=float, default=None)
     parser.add_argument("--shapes", default="", help="Comma-separated shape IDs")
+    parser.add_argument("--variants", default="", help="Optional comma-separated variant tags or names (e.g. 1_pyloop,1_foriloop)")
+    parser.add_argument("--params-dir", default=None, help="Path to AlphaFold2 params directory (defaults to <repo>/params)")
     parser.add_argument("--max-n", type=int, default=None)
     parser.add_argument("--max-b", type=int, default=8)
     parser.add_argument("--num-recycles", type=int, default=3)

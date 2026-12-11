@@ -1625,10 +1625,10 @@ try:
                                                                             use_multimer=multimer_validation, use_initial_guess=advanced_settings["predict_initial_guess"], use_initial_atom_pos=advanced_settings["predict_bigbang"])
                                 if advanced_settings["predict_initial_guess"] or advanced_settings["predict_bigbang"]:
                                     complex_prediction_model.prep_inputs(pdb_filename=trajectory_pdb, chain='A', binder_chain='B', binder_len=length, use_binder_template=True, rm_target_seq=advanced_settings["rm_template_seq_predict"],
-                                                                        rm_target_sc=advanced_settings["rm_template_sc_predict"], rm_template_ic=True)
+                                                                        rm_target_sc=advanced_settings["rm_template_sc_predict"], rm_template_ic=True, validation_only=True)
                                 else:
                                     complex_prediction_model.prep_inputs(pdb_filename=target_settings["starting_pdb"], chain=target_settings["chains"], binder_len=length, rm_target_seq=advanced_settings["rm_template_seq_predict"],
-                                                                        rm_target_sc=advanced_settings["rm_template_sc_predict"])
+                                                                        rm_target_sc=advanced_settings["rm_template_sc_predict"], validation_only=True)
 
                             if _traj_tel is not None:
                                 _traj_tel.val_complex_cache_hit = bool(
@@ -1684,13 +1684,61 @@ try:
                                     _pbc_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
                                     if _traj_tel is not None:
                                         _pbc_kwargs["telemetry"] = _traj_tel
-                                    mpnn_complex_statistics, pass_af2_filters, early_filter_details = predict_binder_complex(complex_prediction_model,
-                                                                                                    mpnn_sequence['seq'], mpnn_design_name,
-                                                                                                    target_settings["starting_pdb"], target_settings["chains"],
-                                                                                                    length, trajectory_pdb, prediction_models, prediction_settings,
-                                                                                                    filters, design_paths, failure_csv, **_pbc_kwargs)
+
+                                    _async_scope_fn = globals().get("async_tmol_relax_scope")
+                                    _async_enabled_fn = globals().get("async_tmol_enabled")
+                                    _tmol_score_batch_fn = globals().get("tmol_score_interface_batch_subprocess")
+                                    _pyrosetta_mod = globals().get("pyrosetta_utils")
+                                    if _pyrosetta_mod is None:
+                                        _sys_mod = globals().get("sys")
+                                        if _sys_mod is not None:
+                                            _pyrosetta_mod = _sys_mod.modules.get("functions.pyrosetta_utils")
+                                    _canonical_score_interface = getattr(_pyrosetta_mod, "score_interface", None)
+                                    _use_tmol_batch_score = (
+                                        scoring_backend == "tmol"
+                                        and callable(_tmol_score_batch_fn)
+                                        and _canonical_score_interface is not None
+                                        and score_interface is _canonical_score_interface
+                                    )
+                                    _use_async_tmol = (
+                                        scoring_backend == "tmol"
+                                        and callable(_async_scope_fn)
+                                        and (bool(_async_enabled_fn()) if callable(_async_enabled_fn) else True)
+                                    )
+                                    _async_tmol_scope = (
+                                        _async_scope_fn(
+                                            enabled=True,
+                                            score_after_relax=(
+                                                {"binder_chain": binder_chain}
+                                                if _use_tmol_batch_score
+                                                else None
+                                            ),
+                                        )
+                                        if _use_async_tmol
+                                        else None
+                                    )
+
+                                    if _async_tmol_scope is not None:
+                                        with _async_tmol_scope:
+                                            mpnn_complex_statistics, pass_af2_filters, early_filter_details = predict_binder_complex(
+                                                complex_prediction_model,
+                                                mpnn_sequence['seq'], mpnn_design_name,
+                                                target_settings["starting_pdb"], target_settings["chains"],
+                                                length, trajectory_pdb, prediction_models, prediction_settings,
+                                                filters, design_paths, failure_csv, **_pbc_kwargs
+                                            )
+                                    else:
+                                        mpnn_complex_statistics, pass_af2_filters, early_filter_details = predict_binder_complex(
+                                            complex_prediction_model,
+                                            mpnn_sequence['seq'], mpnn_design_name,
+                                            target_settings["starting_pdb"], target_settings["chains"],
+                                            length, trajectory_pdb, prediction_models, prediction_settings,
+                                            filters, design_paths, failure_csv, **_pbc_kwargs
+                                        )
 
                                     if not pass_af2_filters:
+                                        if _async_tmol_scope is not None:
+                                            _async_tmol_scope.cleanup()
                                         print(f"Base AF2 filters not passed for {mpnn_design_name}, skipping full interface scoring.")
                                         failed_base = set()
                                         for key in (early_filter_details or {}).keys():
@@ -1702,121 +1750,195 @@ try:
                                         mpnn_n += 1
                                         continue
 
-                                    # calculate statistics for each model individually
-                                    _t_score_mono = time.monotonic() if _traj_tel is not None else 0.0
-                                    mpnn_interface_residues_by_model = {}
-                                    for model_num in prediction_models:
-                                        mpnn_design_pdb = os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb")
-                                        mpnn_design_relaxed = os.path.join(design_paths["MPNN/Relaxed"], f"{mpnn_design_name}_model{model_num+1}.pdb")
+                                    # When tmol relax (+ optional batched score) was dispatched asynchronously,
+                                    # overlap the independent predict_binder_alone pass (phase 0) before joining
+                                    # tmol and finalizing complex statistics (phase 1). Otherwise preserve exact
+                                    # legacy sequential order (phase 1 then phase 0) for pyrosetta/openmm/sync mode.
+                                    _async_tmol_job = _async_tmol_scope.job if _async_tmol_scope is not None else None
+                                    try:
+                                        for _post_phase in ((0, 1) if _async_tmol_job is not None else (1, 0)):
+                                            if _post_phase == 0:
+                                                ### Predict binder alone in single sequence mode (lazy model instantiation)
+                                                if binder_prediction_model is None:
+                                                    _t_mono_prep = time.monotonic() if _traj_tel is not None else 0.0
+                                                    _prev_val_mono_sig = getattr(validation_runtime, "binder_signature", None) if validation_runtime is not None else None
+                                                    if validation_runtime is not None:
+                                                        binder_prediction_model = validation_runtime.get_binder_model(
+                                                            length,
+                                                            prediction_settings,
+                                                            multimer_validation,
+                                                        )
+                                                    else:
+                                                        binder_prediction_model = mk_afdesign_model(protocol="hallucination", use_templates=False, initial_guess=False,
+                                                                                                    use_initial_atom_pos=False, num_recycles=prediction_settings["num_recycles_validation"],
+                                                                                                    data_dir=advanced_settings["af_params_dir"], use_multimer=multimer_validation)
+                                                        binder_prediction_model.prep_inputs(length=length, validation_only=True)
+                                                    if _traj_tel is not None:
+                                                        _traj_tel.add_sub("val_prep_monomer_s", time.monotonic() - _t_mono_prep)
+                                                        _traj_tel.val_monomer_cache_hit = bool(
+                                                            validation_runtime is not None
+                                                            and not getattr(validation_runtime, "last_binder_fresh", True)
+                                                        )
+                                                _pba_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
+                                                if _traj_tel is not None:
+                                                    _pba_kwargs["telemetry"] = _traj_tel
+                                                binder_statistics = predict_binder_alone(binder_prediction_model, mpnn_sequence['seq'], mpnn_design_name, length,
+                                                                                        trajectory_pdb, binder_chain, prediction_models, prediction_settings, design_paths,
+                                                                                        **_pba_kwargs)
 
-                                        if os.path.exists(mpnn_design_pdb):
-                                            # Calculate clashes before and after relaxation
-                                            num_clashes_mpnn = calculate_clash_score(mpnn_design_pdb)
-                                            num_clashes_mpnn_relaxed = calculate_clash_score(mpnn_design_relaxed)
+                                                # extract RMSDs of binder to the original trajectory
+                                                _t_mono_rmsd = time.monotonic() if _traj_tel is not None else 0.0
+                                                for model_num in prediction_models:
+                                                    mpnn_binder_pdb = os.path.join(design_paths["MPNN/Binder"], f"{mpnn_design_name}_model{model_num+1}.pdb")
+                                                    rmsd_binder = None
 
-                                            # analyze interface scores for relaxed af2 trajectory
-                                            mpnn_interface_scores, mpnn_interface_AA, mpnn_interface_residues = score_interface(mpnn_design_relaxed, binder_chain, use_pyrosetta=use_pyrosetta, backend=scoring_backend)
-                                            mpnn_interface_residues_by_model[model_num + 1] = mpnn_interface_residues
+                                                    if os.path.exists(mpnn_binder_pdb):
+                                                        rmsd_binder = unaligned_rmsd(trajectory_pdb, mpnn_binder_pdb, binder_chain, "A", use_pyrosetta=use_pyrosetta, backend=scoring_backend)
 
-                                            # secondary structure content of starting trajectory binder using matching relaxed interface residues
-                                            mpnn_alpha, mpnn_beta, mpnn_loops, mpnn_alpha_interface, mpnn_beta_interface, mpnn_loops_interface, mpnn_i_plddt, mpnn_ss_plddt = calc_ss_percentage(mpnn_design_pdb, advanced_settings, binder_chain, interface_residues=mpnn_interface_residues)
-                                            
-                                            # unaligned RMSD calculate to determine if binder is in the designed binding site
-                                            rmsd_site = unaligned_rmsd(trajectory_pdb, mpnn_design_pdb, binder_chain, binder_chain, use_pyrosetta=use_pyrosetta, backend=scoring_backend)
+                                                    # append to statistics
+                                                    binder_statistics.setdefault(model_num + 1, {}).update({
+                                                            'Binder_RMSD': rmsd_binder
+                                                        })
 
-                                            # calculate RMSD of target compared to input PDB
-                                            target_rmsd = target_pdb_rmsd(mpnn_design_pdb, target_settings["starting_pdb"], target_settings["chains"])
+                                                    # save space by removing binder monomer models?
+                                                    if advanced_settings["remove_binder_monomer"] and os.path.exists(mpnn_binder_pdb):
+                                                        os.remove(mpnn_binder_pdb)
 
-                                            # add the additional statistics to the mpnn_complex_statistics dictionary
-                                            mpnn_complex_statistics.setdefault(model_num + 1, {}).update({
-                                                'i_pLDDT': mpnn_i_plddt,
-                                                'ss_pLDDT': mpnn_ss_plddt,
-                                                'Unrelaxed_Clashes': num_clashes_mpnn,
-                                                'Relaxed_Clashes': num_clashes_mpnn_relaxed,
-                                                'Binder_Energy_Score': mpnn_interface_scores['binder_score'],
-                                                'Surface_Hydrophobicity': mpnn_interface_scores['surface_hydrophobicity'],
-                                                'ShapeComplementarity': mpnn_interface_scores['interface_sc'],
-                                                'PackStat': mpnn_interface_scores['interface_packstat'],
-                                                'dG': mpnn_interface_scores['interface_dG'],
-                                                'dSASA': mpnn_interface_scores['interface_dSASA'], 
-                                                'dG/dSASA': mpnn_interface_scores['interface_dG_SASA_ratio'],
-                                                'Interface_SASA_%': mpnn_interface_scores['interface_fraction'],
-                                                'Interface_Hydrophobicity': mpnn_interface_scores['interface_hydrophobicity'],
-                                                'n_InterfaceResidues': mpnn_interface_scores['interface_nres'],
-                                                'n_InterfaceHbonds': mpnn_interface_scores['interface_interface_hbonds'],
-                                                'InterfaceHbondsPercentage': mpnn_interface_scores['interface_hbond_percentage'],
-                                                'n_InterfaceUnsatHbonds': mpnn_interface_scores['interface_delta_unsat_hbonds'],
-                                                'InterfaceUnsatHbondsPercentage': mpnn_interface_scores['interface_delta_unsat_hbonds_percentage'],
-                                                'InterfaceAAs': mpnn_interface_AA,
-                                                'Interface_Helix%': mpnn_alpha_interface,
-                                                'Interface_BetaSheet%': mpnn_beta_interface,
-                                                'Interface_Loop%': mpnn_loops_interface,
-                                                'Binder_Helix%': mpnn_alpha,
-                                                'Binder_BetaSheet%': mpnn_beta,
-                                                'Binder_Loop%': mpnn_loops,
-                                                'Hotspot_RMSD': rmsd_site,
-                                                'Target_RMSD': target_rmsd
-                                            })
+                                                # calculate binder averages
+                                                binder_averages = calculate_averages(binder_statistics)
+                                                if _traj_tel is not None:
+                                                    _traj_tel.add_sub("monomer_align_rmsd_s", time.monotonic() - _t_mono_rmsd)
+                                            else:
+                                                # Precompute relax-independent unrelaxed complex metrics while async tmol finishes
+                                                _precomputed_unrelaxed = {}
+                                                _async_tmol_scores = None
+                                                if _async_tmol_job is not None:
+                                                    _t_pre = time.monotonic() if _traj_tel is not None else 0.0
+                                                    for model_num in prediction_models:
+                                                        mpnn_design_pdb = os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb")
+                                                        if os.path.exists(mpnn_design_pdb):
+                                                            _precomputed_unrelaxed[model_num] = (
+                                                                calculate_clash_score(mpnn_design_pdb),
+                                                                unaligned_rmsd(trajectory_pdb, mpnn_design_pdb, binder_chain, binder_chain, use_pyrosetta=use_pyrosetta, backend=scoring_backend),
+                                                                target_pdb_rmsd(mpnn_design_pdb, target_settings["starting_pdb"], target_settings["chains"]),
+                                                            )
+                                                    _pre_elapsed_s = (time.monotonic() - _t_pre) if _traj_tel is not None else 0.0
+                                                    _async_tmol_res = _async_tmol_job.result()
+                                                    _async_tmol_scores = _async_tmol_res.get("score_results") if isinstance(_async_tmol_res, dict) else None
+                                                    if _traj_tel is not None:
+                                                        # Record foreground critical-path stall wait separately from
+                                                        # overlapped background work so foreground sub-stages never double-count.
+                                                        _traj_tel.add_sub("mpnn_tmol_async_wait_s", _async_tmol_job.wait_seconds)
+                                                        _add_async_work = getattr(_traj_tel, "add_async_work", None)
+                                                        if callable(_add_async_work):
+                                                            _add_async_work("tmol_relax_bg_s", _async_tmol_job.relax_seconds)
+                                                            _add_async_work("tmol_score_bg_s", _async_tmol_job.score_seconds)
+                                                else:
+                                                    _pre_elapsed_s = 0.0
 
-                                            # save space by removing unrelaxed predicted mpnn complex pdb?
-                                            if advanced_settings["remove_unrelaxed_complex"]:
-                                                os.remove(mpnn_design_pdb)
+                                                # calculate statistics for each model individually
+                                                _t_score_mono = time.monotonic() if _traj_tel is not None else 0.0
+                                                _existing_models = [
+                                                    (
+                                                        model_num,
+                                                        os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb"),
+                                                        os.path.join(design_paths["MPNN/Relaxed"], f"{mpnn_design_name}_model{model_num+1}.pdb"),
+                                                    )
+                                                    for model_num in prediction_models
+                                                    if os.path.exists(os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb"))
+                                                ]
 
-                                    # calculate complex averages
-                                    mpnn_complex_averages = calculate_averages(mpnn_complex_statistics, handle_aa=True)
-                                    if _traj_tel is not None:
-                                        _traj_tel.add_sub("mpnn_score_s", time.monotonic() - _t_score_mono)
-                                    
-                                    ### Predict binder alone in single sequence mode (lazy model instantiation)
-                                    if binder_prediction_model is None:
-                                        _t_mono_prep = time.monotonic() if _traj_tel is not None else 0.0
-                                        _prev_val_mono_sig = getattr(validation_runtime, "binder_signature", None) if validation_runtime is not None else None
-                                        if validation_runtime is not None:
-                                            binder_prediction_model = validation_runtime.get_binder_model(
-                                                length,
-                                                prediction_settings,
-                                                multimer_validation,
-                                            )
-                                        else:
-                                            binder_prediction_model = mk_afdesign_model(protocol="hallucination", use_templates=False, initial_guess=False,
-                                                                                        use_initial_atom_pos=False, num_recycles=prediction_settings["num_recycles_validation"],
-                                                                                        data_dir=advanced_settings["af_params_dir"], use_multimer=multimer_validation)
-                                            binder_prediction_model.prep_inputs(length=length)
-                                        if _traj_tel is not None:
-                                            _traj_tel.add_sub("val_prep_monomer_s", time.monotonic() - _t_mono_prep)
-                                            _traj_tel.val_monomer_cache_hit = bool(
-                                                validation_runtime is not None
-                                                and not getattr(validation_runtime, "last_binder_fresh", True)
-                                            )
-                                    _pba_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
-                                    if _traj_tel is not None:
-                                        _pba_kwargs["telemetry"] = _traj_tel
-                                    binder_statistics = predict_binder_alone(binder_prediction_model, mpnn_sequence['seq'], mpnn_design_name, length,
-                                                                            trajectory_pdb, binder_chain, prediction_models, prediction_settings, design_paths,
-                                                                            **_pba_kwargs)
+                                                _batched_scores_by_model = {}
+                                                if _async_tmol_scores:
+                                                    for model_num, _mpnn_pdb, mpnn_rel in _existing_models:
+                                                        hit = _async_tmol_scores.get(os.path.abspath(mpnn_rel))
+                                                        if hit is not None:
+                                                            _batched_scores_by_model[model_num] = hit
+                                                if _use_tmol_batch_score and len(_existing_models) >= 2:
+                                                    _missing_for_batch = [
+                                                        (model_num, mpnn_rel)
+                                                        for model_num, _mpnn_pdb, mpnn_rel in _existing_models
+                                                        if model_num not in _batched_scores_by_model
+                                                    ]
+                                                    if len(_missing_for_batch) >= 2:
+                                                        _batch_out = _tmol_score_batch_fn(
+                                                            [p for _m, p in _missing_for_batch],
+                                                            binder_chain=binder_chain,
+                                                        )
+                                                        for (model_num, _p), score_tuple in zip(_missing_for_batch, _batch_out):
+                                                            _batched_scores_by_model[model_num] = score_tuple
 
-                                    # extract RMSDs of binder to the original trajectory
-                                    _t_mono_rmsd = time.monotonic() if _traj_tel is not None else 0.0
-                                    for model_num in prediction_models:
-                                        mpnn_binder_pdb = os.path.join(design_paths["MPNN/Binder"], f"{mpnn_design_name}_model{model_num+1}.pdb")
-                                        rmsd_binder = None
+                                                mpnn_interface_residues_by_model = {}
+                                                for model_num, mpnn_design_pdb, mpnn_design_relaxed in _existing_models:
+                                                    # Calculate clashes before and after relaxation
+                                                    if model_num in _precomputed_unrelaxed:
+                                                        num_clashes_mpnn, rmsd_site, target_rmsd = _precomputed_unrelaxed[model_num]
+                                                    else:
+                                                        num_clashes_mpnn = calculate_clash_score(mpnn_design_pdb)
+                                                        rmsd_site = None
+                                                        target_rmsd = None
+                                                    num_clashes_mpnn_relaxed = calculate_clash_score(mpnn_design_relaxed)
 
-                                        if os.path.exists(mpnn_binder_pdb):
-                                            rmsd_binder = unaligned_rmsd(trajectory_pdb, mpnn_binder_pdb, binder_chain, "A", use_pyrosetta=use_pyrosetta, backend=scoring_backend)
+                                                    # analyze interface scores for relaxed af2 trajectory
+                                                    if model_num in _batched_scores_by_model:
+                                                        mpnn_interface_scores, mpnn_interface_AA, mpnn_interface_residues = _batched_scores_by_model[model_num]
+                                                    else:
+                                                        mpnn_interface_scores, mpnn_interface_AA, mpnn_interface_residues = score_interface(mpnn_design_relaxed, binder_chain, use_pyrosetta=use_pyrosetta, backend=scoring_backend)
+                                                    mpnn_interface_residues_by_model[model_num + 1] = mpnn_interface_residues
 
-                                        # append to statistics
-                                        binder_statistics.setdefault(model_num + 1, {}).update({
-                                                'Binder_RMSD': rmsd_binder
-                                            })
+                                                    # secondary structure content of starting trajectory binder using matching relaxed interface residues
+                                                    mpnn_alpha, mpnn_beta, mpnn_loops, mpnn_alpha_interface, mpnn_beta_interface, mpnn_loops_interface, mpnn_i_plddt, mpnn_ss_plddt = calc_ss_percentage(mpnn_design_pdb, advanced_settings, binder_chain, interface_residues=mpnn_interface_residues)
 
-                                        # save space by removing binder monomer models?
-                                        if advanced_settings["remove_binder_monomer"] and os.path.exists(mpnn_binder_pdb):
-                                            os.remove(mpnn_binder_pdb)
+                                                    # unaligned RMSD calculate to determine if binder is in the designed binding site
+                                                    if rmsd_site is None:
+                                                        rmsd_site = unaligned_rmsd(trajectory_pdb, mpnn_design_pdb, binder_chain, binder_chain, use_pyrosetta=use_pyrosetta, backend=scoring_backend)
 
-                                    # calculate binder averages
-                                    binder_averages = calculate_averages(binder_statistics)
-                                    if _traj_tel is not None:
-                                        _traj_tel.add_sub("monomer_align_rmsd_s", time.monotonic() - _t_mono_rmsd)
+                                                    # calculate RMSD of target compared to input PDB
+                                                    if target_rmsd is None:
+                                                        target_rmsd = target_pdb_rmsd(mpnn_design_pdb, target_settings["starting_pdb"], target_settings["chains"])
+
+                                                    # add the additional statistics to the mpnn_complex_statistics dictionary
+                                                    mpnn_complex_statistics.setdefault(model_num + 1, {}).update({
+                                                        'i_pLDDT': mpnn_i_plddt,
+                                                        'ss_pLDDT': mpnn_ss_plddt,
+                                                        'Unrelaxed_Clashes': num_clashes_mpnn,
+                                                        'Relaxed_Clashes': num_clashes_mpnn_relaxed,
+                                                        'Binder_Energy_Score': mpnn_interface_scores['binder_score'],
+                                                        'Surface_Hydrophobicity': mpnn_interface_scores['surface_hydrophobicity'],
+                                                        'ShapeComplementarity': mpnn_interface_scores['interface_sc'],
+                                                        'PackStat': mpnn_interface_scores['interface_packstat'],
+                                                        'dG': mpnn_interface_scores['interface_dG'],
+                                                        'dSASA': mpnn_interface_scores['interface_dSASA'],
+                                                        'dG/dSASA': mpnn_interface_scores['interface_dG_SASA_ratio'],
+                                                        'Interface_SASA_%': mpnn_interface_scores['interface_fraction'],
+                                                        'Interface_Hydrophobicity': mpnn_interface_scores['interface_hydrophobicity'],
+                                                        'n_InterfaceResidues': mpnn_interface_scores['interface_nres'],
+                                                        'n_InterfaceHbonds': mpnn_interface_scores['interface_interface_hbonds'],
+                                                        'InterfaceHbondsPercentage': mpnn_interface_scores['interface_hbond_percentage'],
+                                                        'n_InterfaceUnsatHbonds': mpnn_interface_scores['interface_delta_unsat_hbonds'],
+                                                        'InterfaceUnsatHbondsPercentage': mpnn_interface_scores['interface_delta_unsat_hbonds_percentage'],
+                                                        'InterfaceAAs': mpnn_interface_AA,
+                                                        'Interface_Helix%': mpnn_alpha_interface,
+                                                        'Interface_BetaSheet%': mpnn_beta_interface,
+                                                        'Interface_Loop%': mpnn_loops_interface,
+                                                        'Binder_Helix%': mpnn_alpha,
+                                                        'Binder_BetaSheet%': mpnn_beta,
+                                                        'Binder_Loop%': mpnn_loops,
+                                                        'Hotspot_RMSD': rmsd_site,
+                                                        'Target_RMSD': target_rmsd
+                                                    })
+
+                                                    # save space by removing unrelaxed predicted mpnn complex pdb?
+                                                    if advanced_settings["remove_unrelaxed_complex"]:
+                                                        os.remove(mpnn_design_pdb)
+
+                                                # calculate complex averages
+                                                mpnn_complex_averages = calculate_averages(mpnn_complex_statistics, handle_aa=True)
+                                                if _traj_tel is not None:
+                                                    _traj_tel.add_sub("mpnn_score_s", (time.monotonic() - _t_score_mono) + _pre_elapsed_s)
+                                    finally:
+                                        if _async_tmol_scope is not None:
+                                            _async_tmol_scope.cleanup()
                                     _t_csv_io = time.monotonic() if _traj_tel is not None else 0.0
 
                                     # analyze sequence to make sure there are no cysteins and it contains residues that absorb UV for detection

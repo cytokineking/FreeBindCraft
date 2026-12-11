@@ -93,6 +93,10 @@ _OPENMM_FORCEFIELD_SINGLETON = None
 try:
     import freesasa  # type: ignore
     _HAS_FREESASA = True
+    try:
+        freesasa.setVerbosity(freesasa.nowarnings)
+    except Exception:
+        pass
 except Exception:
     freesasa = None  # type: ignore
     _HAS_FREESASA = False
@@ -234,37 +238,13 @@ def _calculate_shape_complementarity(pdb_file_path, binder_chain="B", target_cha
 
 @contextlib.contextmanager
 def _suppress_freesasa_warnings():
-    """Temporarily redirect OS-level stderr (fd=2) to suppress FreeSASA warnings."""
-    devnull_fd = None
-    saved_stderr_fd = None
-    try:
-        devnull_fd = os.open(os.devnull, os.O_WRONLY)
-        saved_stderr_fd = os.dup(2)
-        os.dup2(devnull_fd, 2)
-        os.close(devnull_fd)
-        devnull_fd = None
-    except Exception:
-        if devnull_fd is not None:
-            try:
-                os.close(devnull_fd)
-            except Exception:
-                pass
-            devnull_fd = None
-        if saved_stderr_fd is not None:
-            try:
-                os.close(saved_stderr_fd)
-            except Exception:
-                pass
-            saved_stderr_fd = None
-    try:
-        yield
-    finally:
-        if saved_stderr_fd is not None:
-            try:
-                os.dup2(saved_stderr_fd, 2)
-                os.close(saved_stderr_fd)
-            except Exception:
-                pass
+    """Thread-safe no-op context manager retained for compatibility.
+
+    FreeSASA warning suppression is configured once at module import time via
+    ``freesasa.setVerbosity(freesasa.nowarnings)`` so concurrent scoring threads
+    never mutate process-global ``stderr`` (fd 2).
+    """
+    yield
 
 def _chain_total_sasa(chain_entity):
     return sum(getattr(atom, "sasa", 0.0) for atom in chain_entity.get_atoms())
@@ -358,6 +338,87 @@ def _compute_sasa_metrics(pdb_file_path, binder_chain="B", target_chain=None):
         target_sasa_monomer,
     )
 
+def _read_first_model_pdb_chains(pdb_file_path):
+    """Scan model 0 of ``pdb_file_path`` once and group ATOM/HETATM/TER lines by chain ID.
+
+    Preserves exact file-order chain discovery and original PDB record formatting
+    without Bio.PDB ``copy.deepcopy`` / ``PDBIO`` overhead (thread-safe and ~3.5x faster).
+    Always normalizes kept lines to terminate with ``\\n``.
+
+    Returns ``(chain_order, chain_lines, needs_biopython)`` where ``needs_biopython``
+    is ``True`` if any kept ``ATOM``/``HETATM`` record has a non-space altloc
+    (column 17 / index 16) or a duplicate ``(chain_id, resseq, icode, atom_name)`` key,
+    signaling fallback to legacy Bio.PDB chain normalization for disordered or
+    ambiguous structures.
+    """
+    chain_order = []
+    chain_lines = {}
+    seen_atom_keys = set()
+    needs_biopython = False
+    last_chain = None
+    seen_atom = False
+    with open(pdb_file_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for ln in fh:
+            if ln.startswith("ENDMDL"):
+                if seen_atom:
+                    break
+                continue
+            if ln.startswith(("ATOM  ", "HETATM")) and len(ln) >= 22:
+                seen_atom = True
+                norm_ln = ln if ln.endswith("\n") else ln + "\n"
+                ch = norm_ln[21:22]
+                if ch not in chain_lines:
+                    chain_order.append(ch)
+                    chain_lines[ch] = []
+                chain_lines[ch].append(norm_ln)
+                last_chain = ch
+                if not needs_biopython:
+                    if len(norm_ln) < 27 or norm_ln[16] != " ":
+                        needs_biopython = True
+                    else:
+                        atom_key = (
+                            ch,
+                            norm_ln[22:26].strip(),
+                            norm_ln[26:27],
+                            norm_ln[12:16].strip(),
+                        )
+                        if atom_key in seen_atom_keys:
+                            needs_biopython = True
+                        else:
+                            seen_atom_keys.add(atom_key)
+            elif ln.startswith("TER"):
+                norm_ln = ln if ln.endswith("\n") else ln + "\n"
+                ch = norm_ln[21:22] if len(norm_ln) >= 22 and norm_ln[21:22].strip() else last_chain
+                if ch is not None and ch in chain_lines:
+                    chain_lines[ch].append(norm_ln)
+    return chain_order, chain_lines, needs_biopython
+
+
+def _write_biopython_chains_tmp_pdb(model_bp, chain_ids, structure_id="subset"):
+    """Write selected chains via legacy Bio.PDB ``copy.deepcopy`` + ``PDBIO`` normalization."""
+    sub_structure = Structure.Structure(structure_id)
+    sub_model = Model.Model(0)
+    for cid in chain_ids:
+        sub_model.add(copy.deepcopy(model_bp[cid]))
+    sub_structure.add(sub_model)
+
+    io_obj = PDBIO()
+    io_obj.set_structure(sub_structure)
+    tmp_f = tempfile.NamedTemporaryFile(suffix=".pdb", delete=False)
+    tmp_path = tmp_f.name
+    tmp_f.close()
+    try:
+        io_obj.save(tmp_path)
+    except BaseException:
+        try:
+            if os.path.isfile(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
+    return tmp_path
+
+
 def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_chain=None):
     """
     Compute SASA-derived metrics using FreeSASA with fallback to Biopython on failure.
@@ -373,11 +434,21 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
         if not _HAS_FREESASA:
             raise RuntimeError("FreeSASA not available")
 
-        # Parse chains via Bio.PDB first so target_chains matches hotspot_residues / Biopython SASA / tmol
-        parser = PDBParser(QUIET=True)
-        complex_structure_bp = parser.get_structure('complex_for_freesasa', pdb_file_path)
-        complex_model_bp = complex_structure_bp[0]
-        target_chains = resolve_target_chains(complex_model_bp, binder_chain=binder_chain, target_chain=target_chain)
+        # Single-pass chain discovery & line partitioning (avoids GIL-heavy Bio.PDB deepcopy/PDBIO).
+        # Fall back to legacy Bio.PDB chain normalization if any altloc or duplicate atom key is present.
+        avail_chains, chain_lines, needs_biopython = _read_first_model_pdb_chains(pdb_file_path)
+        complex_model_bp = None
+        if needs_biopython:
+            parser = PDBParser(QUIET=True)
+            complex_structure_bp = parser.get_structure('complex_for_freesasa', pdb_file_path)
+            complex_model_bp = complex_structure_bp[0]
+            target_chains = resolve_target_chains(
+                complex_model_bp, binder_chain=binder_chain, target_chain=target_chain
+            )
+        else:
+            target_chains = resolve_target_chains(
+                avail_chains, binder_chain=binder_chain, target_chain=target_chain
+            )
 
         # Optional classifier (e.g., NACCESS) via repo file or env var FREESASA_CONFIG
         classifier_obj = None
@@ -420,19 +491,23 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
         tmp_binder_path = None
         tmp_target_path = None
         try:
-            if binder_chain in complex_model_bp:
-                binder_only_structure = Structure.Structure('binder_only')
-                binder_only_model = Model.Model(0)
-                binder_only_chain = copy.deepcopy(complex_model_bp[binder_chain])
-                binder_only_model.add(binder_only_chain)
-                binder_only_structure.add(binder_only_model)
-
-                io_b = PDBIO()
-                io_b.set_structure(binder_only_structure)
-                tmp_b = tempfile.NamedTemporaryFile(suffix='.pdb', delete=False)
-                tmp_b.close()
-                tmp_binder_path = tmp_b.name
-                io_b.save(tmp_binder_path)
+            has_binder = (
+                (binder_chain in complex_model_bp)
+                if complex_model_bp is not None
+                else (binder_chain in chain_lines)
+            )
+            if has_binder:
+                if complex_model_bp is not None:
+                    tmp_binder_path = _write_biopython_chains_tmp_pdb(
+                        complex_model_bp, [binder_chain], structure_id="binder_only"
+                    )
+                else:
+                    with tempfile.NamedTemporaryFile(
+                        "w", suffix=".pdb", encoding="utf-8", delete=False
+                    ) as tmp_b:
+                        tmp_binder_path = tmp_b.name
+                        tmp_b.writelines(chain_lines[binder_chain])
+                        tmp_b.write("END\n")
 
                 if classifier_obj is not None:
                     structure_binder_only = freesasa.Structure(tmp_binder_path, classifier=classifier_obj)  # type: ignore[name-defined]
@@ -450,8 +525,7 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
                 sel_defs = [
                     "hydro, resn ala+val+leu+ile+met+phe+pro+trp+tyr+cys+gly"
                 ]
-                with _suppress_freesasa_warnings():
-                    hydro_sel_area = freesasa.selectArea(sel_defs, structure_binder_only, result_binder_only)  # type: ignore[name-defined]
+                hydro_sel_area = freesasa.selectArea(sel_defs, structure_binder_only, result_binder_only)  # type: ignore[name-defined]
                 if not isinstance(hydro_sel_area, dict) or 'hydro' not in hydro_sel_area:
                     raise RuntimeError(f"FreeSASA hydrophobic residue selection returned incomplete result: {hydro_sel_area!r}")
                 hydro_area = float(hydro_sel_area['hydro'])
@@ -461,18 +535,18 @@ def _compute_sasa_metrics_with_freesasa(pdb_file_path, binder_chain="B", target_
                     surface_hydrophobicity_fraction = hydro_area / binder_sasa_monomer
 
             if target_chains:
-                target_only_structure = Structure.Structure('target_only')
-                target_only_model = Model.Model(0)
-                for cid in target_chains:
-                    target_only_model.add(copy.deepcopy(complex_model_bp[cid]))
-                target_only_structure.add(target_only_model)
-
-                io_t = PDBIO()
-                io_t.set_structure(target_only_structure)
-                tmp_t = tempfile.NamedTemporaryFile(suffix='.pdb', delete=False)
-                tmp_t.close()
-                tmp_target_path = tmp_t.name
-                io_t.save(tmp_target_path)
+                if complex_model_bp is not None:
+                    tmp_target_path = _write_biopython_chains_tmp_pdb(
+                        complex_model_bp, target_chains, structure_id="target_only"
+                    )
+                else:
+                    with tempfile.NamedTemporaryFile(
+                        "w", suffix=".pdb", encoding="utf-8", delete=False
+                    ) as tmp_t:
+                        tmp_target_path = tmp_t.name
+                        for cid in target_chains:
+                            tmp_t.writelines(chain_lines.get(cid, ()))
+                        tmp_t.write("END\n")
 
                 if classifier_obj is not None:
                     structure_target_only = freesasa.Structure(tmp_target_path, classifier=classifier_obj)  # type: ignore[name-defined]
