@@ -2623,6 +2623,402 @@ for i in range(25):
         self.assertTrue(ov_msgs)
         self.assertIn("subbatch_size=128 via FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE override", ov_msgs[0])
 
+    def test_cuda_mps_flagship_tmol_recalibration_and_liveness_probe(self):
+        auto_cfg = design_workers.resolve_multi_gpu_config(
+            _parse_cli("--workers-per-gpu", "auto"), {}
+        )
+        rtx_pro_6000 = {"uuid": "GPU-96", "cc_major": 12, "cc_minor": 0, "sm_count": 188, "compute_mode": 0, "has_cueq_pkg": True}
+        h200 = {"uuid": "GPU-141", "cc_major": 9, "cc_minor": 0, "sm_count": 132, "compute_mode": 0, "has_cueq_pkg": True}
+        l40s = {"uuid": "GPU-48", "cc_major": 8, "cc_minor": 9, "sm_count": 142, "compute_mode": 0, "has_cueq_pkg": True}
+        rtx_5090 = {"uuid": "GPU-32", "cc_major": 12, "cc_minor": 0, "sm_count": 170, "compute_mode": 0, "has_cueq_pkg": True}
+        low_sm_hopper = {"uuid": "GPU-H", "cc_major": 9, "cc_minor": 0, "sm_count": 96, "compute_mode": 0, "has_cueq_pkg": True}
+
+        # Flagship >= 70 GiB Hopper/Blackwell (>= 120 SMs) under tmol + MPS:
+        # N <= 160 -> k=3 (never k=4); 160 < N <= 224 -> k=2; N >= 225 -> k=1.
+        for meta, free_gb, tot_gb in ((rtx_pro_6000, 95.0, 95.0), (h200, 140.0, 140.0)):
+            k146_mps, _ = design_workers.choose_cuda_workers_for_card(
+                auto_cfg, free_gb, 146, backend="tmol", total_gb=tot_gb, card_meta=meta, mps_active=True, environ={},
+            )
+            k220_mps, _ = design_workers.choose_cuda_workers_for_card(
+                auto_cfg, free_gb, 220, backend="tmol", total_gb=tot_gb, card_meta=meta, mps_active=True, environ={},
+            )
+            k225_mps, _ = design_workers.choose_cuda_workers_for_card(
+                auto_cfg, free_gb, 225, backend="tmol", total_gb=tot_gb, card_meta=meta, mps_active=True, environ={},
+            )
+            k406_mps, _ = design_workers.choose_cuda_workers_for_card(
+                auto_cfg, free_gb, 406, backend="tmol", total_gb=tot_gb, card_meta=meta, mps_active=True, environ={},
+            )
+            self.assertEqual((k146_mps, k220_mps, k225_mps, k406_mps), (3, 2, 1, 1))
+
+            # Without MPS: unchanged conservative rules (k=2 at N<=160, k=1 at N=220 and N=406)
+            k146_no, _ = design_workers.choose_cuda_workers_for_card(
+                auto_cfg, free_gb, 146, backend="tmol", total_gb=tot_gb, card_meta=meta, mps_active=False, environ={},
+            )
+            k220_no, _ = design_workers.choose_cuda_workers_for_card(
+                auto_cfg, free_gb, 220, backend="tmol", total_gb=tot_gb, card_meta=meta, mps_active=False, environ={},
+            )
+            self.assertEqual((k146_no, k220_no), (2, 1))
+
+        # Non-flagship GPUs, non-tmol backends, omm-cuda relax overrides, --no-fast-kernels,
+        # and capped flagships (24/32 GiB logical cap) stay strictly on baseline decisions!
+        k_l40s, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 47.0, 220, backend="tmol", total_gb=47.5, card_meta=l40s, mps_active=True, environ={},
+        )
+        k_5090, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 31.0, 146, backend="tmol", total_gb=31.5, card_meta=rtx_5090, mps_active=True, environ={},
+        )
+        k_lowsm, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 95.0, 220, backend="tmol", total_gb=95.0, card_meta=low_sm_hopper, mps_active=True, environ={},
+        )
+        k_omm, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 95.0, 220, backend="openmm", total_gb=95.0, card_meta=rtx_pro_6000, mps_active=True, environ={},
+        )
+        k_omm_relax, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 140.0, 146, backend="tmol", total_gb=140.0, card_meta=h200,
+            mps_active=True, relax_backend="omm-cuda", environ={},
+        )
+        k_omm_traj, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 140.0, 146, backend="tmol", total_gb=140.0, card_meta=h200,
+            mps_active=True, trajectory_relax_backend="omm-cuda", environ={},
+        )
+        k_no_fast, _ = design_workers.choose_cuda_workers_for_card(
+            auto_cfg, 140.0, 146, backend="tmol", total_gb=140.0, card_meta=h200,
+            mps_active=True, fast_kernels_enabled=False, environ={},
+        )
+        cap32_cfg = design_workers.resolve_multi_gpu_config(
+            _parse_cli("--workers-per-gpu", "auto", "--gpu-memory-cap", "0.335"), {}
+        )
+        k_cap32, _ = design_workers.choose_cuda_workers_for_card(
+            cap32_cfg, 95.593, 220, backend="tmol", total_gb=95.593, card_meta=rtx_pro_6000,
+            mps_active=True, environ={},
+        )
+        self.assertEqual(
+            (k_l40s, k_5090, k_lowsm, k_omm, k_omm_relax, k_omm_traj, k_no_fast, k_cap32),
+            (1, 1, 1, 1, 2, 2, 2, 1),
+        )
+
+        # Unmeasured k>=4 throughput estimates stay strictly identical between MPS and non-MPS
+        for n_check in (146, 220):
+            t_k4_mps = design_workers.estimate_relative_throughput(
+                4, n_check, "tmol", sm_count=132, mps_active=True, total_gb=140.0, cc_major=9,
+                kernel_mode="cueq_o2", effective_logical_total_gb=140.0, environ={},
+            )
+            t_k4_no = design_workers.estimate_relative_throughput(
+                4, n_check, "tmol", sm_count=132, mps_active=False, total_gb=140.0, cc_major=9,
+                kernel_mode="cueq_o2", effective_logical_total_gb=140.0, environ={},
+            )
+            self.assertEqual(t_k4_mps, t_k4_no)
+
+        # _nvidia_mps_active is fail-closed: rejects missing binary, stale pipe, timeout,
+        # non-numeric diagnostic output, and out-of-range values; accepts only valid (0, 100].
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "control").write_text("")
+            with patch.dict(os.environ, {"CUDA_MPS_PIPE_DIRECTORY": tmp}):
+                with patch.object(
+                    design_workers.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["nvidia-cuda-mps-control"], 1, "", "no daemon"),
+                ):
+                    self.assertFalse(design_workers._nvidia_mps_active())
+                with patch.object(
+                    design_workers.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["nvidia-cuda-mps-control"], 0, "warning: disconnected\n", ""),
+                ):
+                    self.assertFalse(design_workers._nvidia_mps_active())
+                with patch.object(
+                    design_workers.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["nvidia-cuda-mps-control"], 0, "0.0\n", ""),
+                ):
+                    self.assertFalse(design_workers._nvidia_mps_active())
+                with patch.object(
+                    design_workers.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["nvidia-cuda-mps-control"], 0, "nan\n", ""),
+                ):
+                    self.assertFalse(design_workers._nvidia_mps_active())
+                with patch.object(
+                    design_workers.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(["nvidia-cuda-mps-control"], 1.5),
+                ):
+                    self.assertFalse(design_workers._nvidia_mps_active())
+                with patch.object(design_workers.subprocess, "run", side_effect=FileNotFoundError()):
+                    self.assertFalse(design_workers._nvidia_mps_active())
+                with patch.object(
+                    design_workers.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["nvidia-cuda-mps-control"], 0, "100.0\n", ""),
+                ):
+                    self.assertTrue(design_workers._nvidia_mps_active())
+
+        # Per-GPU MPS coverage in plan_design_workers:
+        # 1) Two exclusive-mode H200s where MPS daemon is alive but covers ONLY GPU-0 ->
+        #    GPU-0 gets k=3, GPU-1 (uncovered exclusive) gets k=1!
+        # 2) Two exclusive-mode H200s with unknown per-GPU coverage (no server listed) ->
+        #    BOTH fail closed to k=1!
+        # 3) Single-GPU Default-mode H200 with live control daemon (lazy server) -> k=3;
+        #    single-GPU Exclusive-mode H200 with unknown coverage (no server listed) -> k=1!
+        h200_excl_0 = {"uuid": "GPU-H200-0", "cc_major": 9, "cc_minor": 0, "sm_count": 132, "compute_mode": 3, "has_cueq_pkg": True}
+        h200_excl_1 = {"uuid": "GPU-H200-1", "cc_major": 9, "cc_minor": 0, "sm_count": 132, "compute_mode": 3, "has_cueq_pkg": True}
+        h200_def_0 = {"uuid": "GPU-H200-0", "cc_major": 9, "cc_minor": 0, "sm_count": 132, "compute_mode": 0, "has_cueq_pkg": True}
+
+        def _fake_smi_factory(uuids_out: str, apps_out: str):
+            def _fake_run(cmd, **kw):
+                if "--query-gpu=uuid" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, uuids_out, "")
+                if "--query-compute-apps=gpu_uuid,process_name" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, apps_out, "")
+                return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
+            return _fake_run
+
+        with patch.object(design_workers, "_nvidia_mps_active", return_value=True), \
+             patch.object(design_workers, "selected_design_gpus", return_value=["GPU-H200-0", "GPU-H200-1"]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-H200-0": (140.0, 140.4), "GPU-H200-1": (140.0, 140.4)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-H200-0": h200_excl_0, "GPU-H200-1": h200_excl_1}), \
+             patch.object(design_workers, "host_memory_worker_ceiling", return_value=8), \
+             patch.object(design_workers, "cpu_core_worker_ceiling", return_value=8):
+            # Only GPU-H200-0 has an active nvidia-cuda-mps-server (GPU-H200-1 has uppercase lookalike)
+            with patch.object(
+                design_workers.subprocess,
+                "run",
+                side_effect=_fake_smi_factory(
+                    "GPU-H200-0\nGPU-H200-1\n",
+                    "GPU-H200-0, /usr/bin/nvidia-cuda-mps-server\nGPU-H200-1, /bin/NVIDIA-CUDA-MPS-SERVER\n",
+                ),
+            ):
+                plan_partial = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            counts_partial = {"GPU-H200-0": 0, "GPU-H200-1": 0}
+            for item in plan_partial:
+                counts_partial[item["gpu"]] += 1
+            self.assertEqual(counts_partial, {"GPU-H200-0": 3, "GPU-H200-1": 1})
+
+            # Unknown coverage (no nvidia-cuda-mps-server listed) on 2 exclusive H200s -> both k=1
+            with patch.object(
+                design_workers.subprocess,
+                "run",
+                side_effect=_fake_smi_factory("GPU-H200-0\nGPU-H200-1\n", ""),
+            ):
+                plan_unknown = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            counts_unknown = {"GPU-H200-0": 0, "GPU-H200-1": 0}
+            for item in plan_unknown:
+                counts_unknown[item["gpu"]] += 1
+            self.assertEqual(counts_unknown, {"GPU-H200-0": 1, "GPU-H200-1": 1})
+
+        # Single-GPU host: Default mode with live daemon -> k=3; Exclusive/unknown/malformed -> fail closed
+        with patch.object(design_workers, "_nvidia_mps_active", return_value=True), \
+             patch.object(design_workers, "selected_design_gpus", return_value=["GPU-H200-0"]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-H200-0": (140.0, 140.4)}), \
+             patch.object(design_workers, "host_memory_worker_ceiling", return_value=8), \
+             patch.object(design_workers, "cpu_core_worker_ceiling", return_value=8), \
+             patch.object(design_workers.subprocess, "run", side_effect=_fake_smi_factory("GPU-H200-0\n", "")):
+            with patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-H200-0": h200_def_0}):
+                plan_1gpu_def = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(plan_1gpu_def), 3)
+            with patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-H200-0": h200_excl_0}):
+                plan_1gpu_excl = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(plan_1gpu_excl), 1)
+            for bad_mode in (None, False, 0.5, float("inf"), "0"):
+                bad_meta = dict(h200_def_0, compute_mode=bad_mode)
+                self.assertEqual(
+                    design_workers._nvidia_mps_active_gpus(["GPU-H200-0"], gpu_caps={"GPU-H200-0": bad_meta}),
+                    set(),
+                )
+                with patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-H200-0": bad_meta}):
+                    plan_bad = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+                # Falls back to baseline non-MPS k=2 (no MPS uplift, no OverflowError)
+                self.assertEqual(len(plan_bad), 2)
+
+        # Discovery preserves unknown/bool/null compute_mode as None (never coerces to 0)
+        for raw_json_mode in ("null", "false", "0.5"):
+            payload = (
+                f'[{{"uuid": "GPU-H200-0", "cc_major": 9, "cc_minor": 0, "sm_count": 132, '
+                f'"compute_mode": {raw_json_mode}, "total_gb": 140.4, "has_cueq_pkg": true}}]'
+            )
+            with patch.object(
+                design_workers.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["py"], 0, payload, ""),
+            ):
+                caps = design_workers.design_gpu_capabilities()
+            self.assertIsNone(caps["GPU-H200-0"]["compute_mode"])
+
+    def test_mps_packing_startup_hint_ux(self):
+        """Verify non-intrusive CUDA MPS startup hint fires only when flagship MPS unlocks higher k."""
+        auto_cfg = {
+            "auto_multi_gpu": True,
+            "gpu_ids": None,
+            "design_workers": None,
+            "workers_per_gpu": "auto",
+            "max_workers_per_gpu": 8,
+            "gpu_memory_cap": "auto",
+        }
+        h200_def = {"uuid": "GPU-H200-0", "cc_major": 9, "cc_minor": 0, "sm_count": 132, "compute_mode": 0, "has_cueq_pkg": True}
+        h200_excl = dict(h200_def, compute_mode=3)
+        l40s = {"uuid": "GPU-L40S", "cc_major": 8, "cc_minor": 9, "sm_count": 142, "compute_mode": 0, "has_cueq_pkg": True}
+
+        with patch.object(design_workers, "_nvidia_mps_active", return_value=False), \
+             patch.object(design_workers, "selected_design_gpus", return_value=["GPU-H200-0"]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-H200-0": (140.0, 140.4)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-H200-0": h200_def}), \
+             patch.object(design_workers, "host_memory_worker_ceiling", return_value=8), \
+             patch.object(design_workers, "cpu_core_worker_ceiling", return_value=8):
+            # Default flagship auto without MPS: N=146 -> k=2 granted, hint recommends k=3
+            plan_146 = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(plan_146), 2)
+            hints_146 = design_workers.format_mps_packing_hints(plan_146)
+            self.assertEqual(len(hints_146), 1)
+            self.assertIn("k=3", hints_146[0])
+            self.assertIn("docs/platforms.md#nvidia-cuda-mps", hints_146[0])
+
+            # N=220 -> k=1 granted, hint recommends k=2
+            plan_220 = design_workers.plan_design_workers(auto_cfg, residue_count=220, backend="tmol")
+            self.assertEqual(len(plan_220), 1)
+            hints_220 = design_workers.format_mps_packing_hints(plan_220)
+            self.assertEqual(len(hints_220), 1)
+            self.assertIn("k=2", hints_220[0])
+
+            # Both omm-cuda relax overrides stay withheld from auto MPS uplift -> NO MPS hint
+            self.assertEqual(
+                design_workers.format_mps_packing_hints(
+                    design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol", trajectory_relax_backend="omm-cuda")
+                ),
+                [],
+            )
+            self.assertEqual(
+                design_workers.format_mps_packing_hints(
+                    design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol", relax_backend="omm-cuda")
+                ),
+                [],
+            )
+
+            # Suppressed when N>224, --workers-per-gpu 1, --no-fast-kernels, budget=1, design_workers=2, or low free VRAM
+            self.assertEqual(design_workers.format_mps_packing_hints(design_workers.plan_design_workers(auto_cfg, residue_count=406, backend="tmol")), [])
+            self.assertEqual(design_workers.format_mps_packing_hints(design_workers.plan_design_workers(dict(auto_cfg, workers_per_gpu=1), residue_count=146, backend="tmol")), [])
+            self.assertEqual(design_workers.format_mps_packing_hints(design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol", fast_kernels_enabled=False)), [])
+            self.assertEqual(design_workers.format_mps_packing_hints(design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol", trajectory_budget=1)), [])
+            self.assertEqual(design_workers.format_mps_packing_hints(design_workers.plan_design_workers(dict(auto_cfg, design_workers=2), residue_count=146, backend="tmol")), [])
+            self.assertEqual(design_workers.format_mps_packing_hints(design_workers.plan_design_workers(dict(auto_cfg, gpu_memory_cap=0.20), residue_count=146, backend="tmol")), [])
+
+        # Low free VRAM (only 29 GiB free on 140.4 GiB H200 -> ~7.9 GiB under 0.85 cap): k=1 fits, k=2/3 do not -> NO false hint!
+        with patch.object(design_workers, "_nvidia_mps_active", return_value=False), \
+             patch.object(design_workers, "selected_design_gpus", return_value=["GPU-H200-0"]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-H200-0": (29.0, 140.4)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-H200-0": h200_def}), \
+             patch.object(design_workers, "host_memory_worker_ceiling", return_value=8), \
+             patch.object(design_workers, "cpu_core_worker_ceiling", return_value=8):
+            plan_low_free = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(plan_low_free), 1)
+            self.assertEqual(design_workers.format_mps_packing_hints(plan_low_free), [])
+
+        # Exclusive-mode flagship without MPS: granted k=1, hint recommends k=3 with server attachment note
+        with patch.object(design_workers, "_nvidia_mps_active", return_value=False), \
+             patch.object(design_workers, "selected_design_gpus", return_value=["GPU-H200-0"]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-H200-0": (140.0, 140.4)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-H200-0": h200_excl}), \
+             patch.object(design_workers, "host_memory_worker_ceiling", return_value=8), \
+             patch.object(design_workers, "cpu_core_worker_ceiling", return_value=8):
+            plan_excl = design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            self.assertEqual(len(plan_excl), 1)
+            hints_excl = design_workers.format_mps_packing_hints(plan_excl)
+            self.assertEqual(len(hints_excl), 1)
+            self.assertIn("k=3", hints_excl[0])
+            self.assertIn("nvidia-cuda-mps-server", hints_excl[0])
+
+        # Multi-GPU global-cap hint allocation: never double-spend shared worker slots!
+        h200_def_1 = dict(h200_def, uuid="GPU-H200-1")
+        h200_excl_1 = dict(h200_excl, uuid="GPU-H200-1")
+        with patch.object(design_workers, "_nvidia_mps_active", return_value=False), \
+             patch.object(design_workers, "selected_design_gpus", return_value=["GPU-H200-0", "GPU-H200-1"]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-H200-0": (140.0, 140.4), "GPU-H200-1": (140.0, 140.4)}), \
+             patch.object(design_workers, "host_memory_worker_ceiling", return_value=8), \
+             patch.object(design_workers, "cpu_core_worker_ceiling", return_value=8):
+            with patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-H200-0": h200_def, "GPU-H200-1": h200_def_1}):
+                # --design-workers 5: non-MPS grants (2, 2); MPS grants (3, 2) -> ONLY gpu 0 gets k=3 hint!
+                hints_dw5 = design_workers.format_mps_packing_hints(
+                    design_workers.plan_design_workers(dict(auto_cfg, design_workers=5), residue_count=146, backend="tmol")
+                )
+                self.assertEqual(len(hints_dw5), 1)
+                self.assertIn("gpu 0", hints_dw5[0])
+                self.assertIn("k=3", hints_dw5[0])
+                self.assertIn("nvidia-cuda-mps-server", hints_dw5[0])
+
+                # --max-attempts 5: same global cap -> ONLY gpu 0 gets k=3 hint!
+                hints_b5 = design_workers.format_mps_packing_hints(
+                    design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol", trajectory_budget=5)
+                )
+                self.assertEqual(len(hints_b5), 1)
+                self.assertIn("gpu 0", hints_b5[0])
+                self.assertIn("k=3", hints_b5[0])
+
+            with patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-H200-0": h200_excl, "GPU-H200-1": h200_excl_1}):
+                # Two Exclusive-mode H200s capped at --design-workers 4: non-MPS (1, 1); MPS grants (2, 2) -> both hint k=2!
+                hints_excl4 = design_workers.format_mps_packing_hints(
+                    design_workers.plan_design_workers(dict(auto_cfg, design_workers=4), residue_count=146, backend="tmol")
+                )
+                self.assertEqual(len(hints_excl4), 2)
+                self.assertIn("gpu 0", hints_excl4[0])
+                self.assertIn("k=2", hints_excl4[0])
+                self.assertIn("nvidia-cuda-mps-server", hints_excl4[0])
+                self.assertIn("gpu 1", hints_excl4[1])
+                self.assertIn("k=2", hints_excl4[1])
+                self.assertIn("nvidia-cuda-mps-server", hints_excl4[1])
+
+        # Mixed-GPU Exclusive A100 + Default H200 with --design-workers 4:
+        # Full MPS grants (2, 2), so H200 (already at 2) must NOT emit a false k=3 hint!
+        a100_excl = {"uuid": "GPU-A100", "cc_major": 8, "cc_minor": 0, "sm_count": 108, "compute_mode": 3, "has_cueq_pkg": True}
+        with patch.object(design_workers, "_nvidia_mps_active", return_value=False), \
+             patch.object(design_workers, "selected_design_gpus", return_value=["GPU-A100", "GPU-H200-0"]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-A100": (79.0, 80.0), "GPU-H200-0": (140.0, 140.4)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-A100": a100_excl, "GPU-H200-0": h200_def}), \
+             patch.object(design_workers, "host_memory_worker_ceiling", return_value=8), \
+             patch.object(design_workers, "cpu_core_worker_ceiling", return_value=8):
+            plan_mixed_4 = design_workers.plan_design_workers(dict(auto_cfg, design_workers=4), residue_count=146, backend="tmol")
+            self.assertEqual([w["gpu"] for w in plan_mixed_4].count("GPU-H200-0"), 2)
+            self.assertEqual(design_workers.format_mps_packing_hints(plan_mixed_4), [])
+            # With --design-workers 5, full MPS grants (2, 3), so H200 legitimately hints k=3
+            hints_mixed_5 = design_workers.format_mps_packing_hints(
+                design_workers.plan_design_workers(dict(auto_cfg, design_workers=5), residue_count=146, backend="tmol")
+            )
+            self.assertEqual(len(hints_mixed_5), 1)
+            self.assertIn("k=3", hints_mixed_5[0])
+
+        # Multi-GPU host with ONLY 1 Default H200 selected (daemon already up, zero server attachments):
+        # Coverage checks host GPU count (>1) and requires nvidia-cuda-mps-server attachment -> hint must say so!
+        with patch.object(design_workers, "_nvidia_mps_active", return_value=True), \
+             patch.object(design_workers, "_nvidia_mps_active_gpus", return_value=set()), \
+             patch.object(design_workers, "selected_design_gpus", return_value=["GPU-H200-0"]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-A100": (79.0, 80.0), "GPU-H200-0": (140.0, 140.4)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-A100": a100_excl, "GPU-H200-0": h200_def}), \
+             patch.object(design_workers, "host_memory_worker_ceiling", return_value=8), \
+             patch.object(design_workers, "cpu_core_worker_ceiling", return_value=8):
+            hints_sel1 = design_workers.format_mps_packing_hints(
+                design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")
+            )
+            self.assertEqual(len(hints_sel1), 1)
+            self.assertIn("k=3", hints_sel1[0])
+            self.assertIn("nvidia-cuda-mps-server", hints_sel1[0])
+
+        # Explicit non-OMM stage value MUST override inherited BINDCRAFT_RELAX_BACKEND=omm-cuda
+        with patch.dict(os.environ, {"BINDCRAFT_RELAX_BACKEND": "omm-cuda"}, clear=False):
+            self.assertFalse(design_workers._omm_cuda_relax_active("backend", None))
+            self.assertFalse(design_workers._omm_cuda_relax_active("auto", None))
+            self.assertTrue(design_workers._omm_cuda_relax_active(None, None))
+            self.assertTrue(design_workers._omm_cuda_relax_active("backend", "omm-cuda"))
+        with patch.dict(os.environ, {"BINDCRAFT_TRAJECTORY_RELAX_BACKEND": "omm-cuda"}, clear=False):
+            self.assertTrue(design_workers._omm_cuda_relax_active("backend", None))
+            self.assertFalse(design_workers._omm_cuda_relax_active("backend", "backend"))
+
+        # Non-flagship 48 GiB Ada card -> NO hint
+        with patch.object(design_workers, "_nvidia_mps_active", return_value=False), \
+             patch.object(design_workers, "selected_design_gpus", return_value=["GPU-L40S"]), \
+             patch.object(design_workers, "design_gpu_memory_gb", return_value={"GPU-L40S": (47.5, 48.0)}), \
+             patch.object(design_workers, "design_gpu_capabilities", return_value={"GPU-L40S": l40s}), \
+             patch.object(design_workers, "host_memory_worker_ceiling", return_value=8), \
+             patch.object(design_workers, "cpu_core_worker_ceiling", return_value=8):
+            self.assertEqual(design_workers.format_mps_packing_hints(design_workers.plan_design_workers(auto_cfg, residue_count=146, backend="tmol")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

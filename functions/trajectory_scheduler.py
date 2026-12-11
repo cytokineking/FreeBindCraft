@@ -18,7 +18,11 @@ import warnings
 
 DEFAULT_TRAJECTORY_REPEATS = 5
 DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS = 1
-_OPERATIONAL_ADVANCED_KEYS = frozenset({
+_PRESENTATION_ADVANCED_KEYS = frozenset({
+    'save_design_trajectory_plots',
+    'save_design_animations',
+})
+_BASE_OPERATIONAL_ADVANCED_KEYS = frozenset({
     'auto_multi_gpu',
     'gpu_ids',
     'design_workers',
@@ -30,6 +34,7 @@ _OPERATIONAL_ADVANCED_KEYS = frozenset({
     'dssp_path',
     'dalphaball_path',
 })
+_OPERATIONAL_ADVANCED_KEYS = _BASE_OPERATIONAL_ADVANCED_KEYS | _PRESENTATION_ADVANCED_KEYS
 
 
 def _worker_bin_indices(bin_count, worker_id=None, worker_count=1):
@@ -268,9 +273,16 @@ def legacy_scheduling_identity(target_settings, advanced_settings, filters):
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
-def scheduling_identity(target_settings, advanced_settings, filters, *,
-                        worker_id=None, worker_count=None, bin_count=None):
-    """Fingerprint portable scientific settings and target contents that define a campaign."""
+def _scheduling_identity_with_excluded_keys(
+    target_settings,
+    advanced_settings,
+    filters,
+    *,
+    excluded_advanced_keys,
+    worker_id=None,
+    worker_count=None,
+    bin_count=None,
+):
     target = dict(target_settings)
     target.pop('design_path', None)
     pdb = target.get('starting_pdb')
@@ -285,7 +297,7 @@ def scheduling_identity(target_settings, advanced_settings, filters, *,
             # The normal input checks still report an unusable target path.
             target['starting_pdb_sha256'] = None
     advanced = {k: v for k, v in dict(advanced_settings).items()
-                if k not in _OPERATIONAL_ADVANCED_KEYS}
+                if k not in excluded_advanced_keys}
     items = [target, advanced, filters]
     if worker_count is not None and int(worker_count) > 1:
         worker_meta = {'worker_id': int(worker_id), 'worker_count': int(worker_count)}
@@ -295,6 +307,60 @@ def scheduling_identity(target_settings, advanced_settings, filters, *,
     payload = json.dumps(items, sort_keys=True,
                          separators=(',', ':'), ensure_ascii=True)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def scheduling_identity(target_settings, advanced_settings, filters, *,
+                        worker_id=None, worker_count=None, bin_count=None):
+    """Fingerprint portable scientific settings and target contents that define a campaign."""
+    return _scheduling_identity_with_excluded_keys(
+        target_settings,
+        advanced_settings,
+        filters,
+        excluded_advanced_keys=_OPERATIONAL_ADVANCED_KEYS,
+        worker_id=worker_id,
+        worker_count=worker_count,
+        bin_count=bin_count,
+    )
+
+
+def legacy_scheduling_identities(target_settings, advanced_settings, filters, *,
+                                 worker_id=None, worker_count=None, bin_count=None):
+    """Return prior checkpoint identities accepted for seamless resume across presentation-flag changes."""
+    current = scheduling_identity(
+        target_settings, advanced_settings, filters,
+        worker_id=worker_id, worker_count=worker_count, bin_count=bin_count,
+    )
+    base_adv = dict(advanced_settings)
+    variants = [base_adv]
+    for plots_val in (True, False):
+        for anim_val in (True, False):
+            v = dict(base_adv)
+            v['save_design_trajectory_plots'] = plots_val
+            v['save_design_animations'] = anim_val
+            variants.append(v)
+
+    is_single_worker = worker_count is None or int(worker_count) <= 1
+    out = []
+    seen = {current}
+    for adv_variant in variants:
+        pre_media_id = _scheduling_identity_with_excluded_keys(
+            target_settings,
+            adv_variant,
+            filters,
+            excluded_advanced_keys=_BASE_OPERATIONAL_ADVANCED_KEYS,
+            worker_id=worker_id,
+            worker_count=worker_count,
+            bin_count=bin_count,
+        )
+        if pre_media_id not in seen:
+            seen.add(pre_media_id)
+            out.append(pre_media_id)
+        if is_single_worker:
+            old_id = legacy_scheduling_identity(target_settings, adv_variant, filters)
+            if old_id not in seen:
+                seen.add(old_id)
+                out.append(old_id)
+    return out
 
 
 class TrajectoryScheduleCheckpoint:

@@ -1,0 +1,22 @@
+----------------------------------------------------------------------------
+"THE BEER-WARE LICENSE" (Revision 42):
+
+Sergey Ovchinnikov <https://github.com/sokrypton> wrote this. As long as you
+retain this notice you can do whatever you want with this stuff. If we meet
+some day, and you think this stuff is worth it, you can buy me a beer in
+return.
+----------------------------------------------------------------------------
+
+This covers this repository's own code. Third-party code keeps its own licence:
+
+- omm/relax/lbfgs/: liblbfgs, MIT (Copyright (c) 1990 Jorge Nocedal, (c) 2007-2010
+  Naoaki Okazaki); the notice is in each file.
+- cpp/featurise/jsmath.h: derived from fdlibm 5.3 by way of V8; Sun Microsystems'
+  fdlibm notice is reproduced in the file.
+- fixtures/af3-jobs/: AlphaFold 3's example jobs, Apache 2.0 (Google DeepMind);
+  see fixtures/af3-jobs/LICENSE.
+
+The model parameters this software downloads and runs are not covered by any of
+this and keep their authors' terms: AlphaFold 3's are for non-commercial use under
+DeepMind's terms of use, AlphaFold 2's are CC BY 4.0, and every other model's
+follow its own release. See README.md, "Weights and their terms".

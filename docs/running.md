@@ -60,9 +60,9 @@ python -u bindcraft.py --settings settings_target/my_target.json \
 
 Use `--max-attempts N` to bound **new** trajectories in this invocation, including rejections.
 The advanced preset's `max_trajectories` applies across the campaign.
-Use `--trajectory-cache` to reuse compiled design runtime within exact-length blocks.
-Set `--attempts-per-length` and `--accepted-per-length` to control when to visit another length.
-The accepted count is checked after each trajectory. Cache reuse is opt-in.
+Trajectory length-block caching (`--trajectory-cache`) is enabled by default to reuse compiled design and validation runtimes across exact-length blocks.
+Set `--attempts-per-length` and `--accepted-per-length` to control when to visit another length (the accepted count is checked after each trajectory).
+Pass `--no-trajectory-cache` to opt out into random-length sampling per trajectory (shared AF2 parameter, optimizer, and MPNN caches still stay resident across trajectories), or run `--warmup-only` once with persistent XLA caching enabled to pre-compile configured design, validation, and base target-fixed MPNN shapes before launching workers (with `mpnn_fix_interface=true`, trajectories with distinct interface-residue counts still compile lazily unless static-mask MPNN is enabled).
 
 ## Interpret the filters and rank
 

@@ -56,6 +56,7 @@ DEFAULT_TRAJECTORY_REPEATS = _trajectory_scheduler_mod.DEFAULT_TRAJECTORY_REPEAT
 TrajectoryScheduleCheckpoint = _trajectory_scheduler_mod.TrajectoryScheduleCheckpoint
 scheduling_identity = _trajectory_scheduler_mod.scheduling_identity
 legacy_scheduling_identity = _trajectory_scheduler_mod.legacy_scheduling_identity
+legacy_scheduling_identities = _trajectory_scheduler_mod.legacy_scheduling_identities
 
 def _bump_open_files_limit(min_soft=65536):
     """Attempt to raise the soft RLIMIT_NOFILE up to min_soft (not above hard)."""
@@ -120,10 +121,18 @@ parser.add_argument('--no-pyrosetta', action='store_true',
 parser.add_argument('--backend', type=str, default=None,
                     choices=['pyrosetta', 'openmm', 'tmol'],
                     help='Relaxation and scoring backend (pyrosetta, openmm, or tmol; default: pyrosetta if installed, else tmol if installed, else openmm)')
+parser.add_argument('--relax-backend', type=str, default=None,
+                    choices=['auto', 'backend', 'omm-cuda'],
+                    help='Orthogonal relaxation engine (auto, backend, or omm-cuda; default: auto -> active scoring backend; env: BINDCRAFT_RELAX_BACKEND)')
+parser.add_argument('--trajectory-relax-backend', type=str, default=None,
+                    choices=['backend', 'omm-cuda'],
+                    help='Orthogonal pre-MPNN trajectory relaxation engine (backend or omm-cuda; defaults to --relax-backend; env: BINDCRAFT_TRAJECTORY_RELAX_BACKEND)')
+parser.add_argument('--early-filter-prune', action='store_true',
+                    help='Opt in to mathematically provable early pruning of unreachable multi-model validation averages (env: BINDCRAFT_EARLY_FILTER_PRUNE=1; default off to preserve full CSV rows)')
 parser.add_argument('--max-attempts', type=int, default=None,
                     help='Stop after this many new trajectories, including rejected ones')
 parser.add_argument('--trajectory-cache', action=argparse.BooleanOptionalAction, default=None,
-                    help='Reuse a compiled design runtime within exact-length blocks (default off)')
+                    help='Reuse a compiled design runtime within exact-length blocks (default on; --no-trajectory-cache disables)')
 parser.add_argument('--attempts-per-length', type=int, default=DEFAULT_TRAJECTORY_REPEATS,
                     help='Maximum trajectory attempts per cached length visit, including the first (default: 5)')
 parser.add_argument('--accepted-per-length', type=int, default=DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS,
@@ -134,10 +143,14 @@ parser.add_argument('--verbose', action='store_true',
                     help='Enable detailed timing/progress logs')
 parser.add_argument('--debug-pdbs', action='store_true',
                     help='Write intermediate debug PDBs during OpenMM relax (deconcat, PDBFixer, post-initial-relax, post-FASPR)')
+parser.add_argument('--plots', action='store_true',
+                    help='Enable saving design trajectory plots (default: off; overrides advanced settings)')
 parser.add_argument('--no-plots', action='store_true',
-                    help='Disable saving design trajectory plots (overrides advanced settings)')
+                    help='Disable saving design trajectory plots (default; overrides advanced settings)')
+parser.add_argument('--animations', action='store_true',
+                    help='Enable saving design animations (default: off; overrides advanced settings)')
 parser.add_argument('--no-animations', action='store_true',
-                    help='Disable saving design animations (overrides advanced settings)')
+                    help='Disable saving design animations (default; overrides advanced settings)')
 parser.add_argument('--interactive', action='store_true',
                     help='Force interactive mode to collect target settings and options')
 parser.add_argument('--rank-by', type=str, default='i_pTM',
@@ -159,12 +172,20 @@ parser.add_argument('--gpu-memory-cap', type=str, default=None,
                     help='Total device memory occupancy cap per GPU: "auto" (0.85 CUDA, 0.75 Apple Silicon) or float in (0, 1] (env: BINDCRAFT_GPU_MEMORY_CAP)')
 parser.add_argument('--finalize-only', action='store_true',
                     help='Run single-owner ranking and update .campaign_state.json for an existing output directory without launching GPU design')
+parser.add_argument('--warmup-only', action='store_true',
+                    help='Pre-compile design, validation, and base MPNN XLA shapes into the persistent compilation cache and exit without running a campaign')
 parser.add_argument('--no-fast-kernels', action='store_true',
                     help='Disable accelerated CUDA/Metal AF2 kernels and use stock ColabDesign ops')
 
 args = parser.parse_args()
 if args.backend == 'pyrosetta' and args.no_pyrosetta:
     parser.error('--backend pyrosetta cannot be combined with --no-pyrosetta')
+if args.plots and args.no_plots:
+    parser.error('--plots cannot be combined with --no-plots')
+if args.animations and args.no_animations:
+    parser.error('--animations cannot be combined with --no-animations')
+if args.finalize_only and args.warmup_only:
+    parser.error('--finalize-only cannot be combined with --warmup-only')
 if args.max_attempts is not None and args.max_attempts < 1:
     parser.error('--max-attempts must be positive')
 if args.attempts_per_length < 1:
@@ -432,8 +453,8 @@ def _prompt_interactive_and_prepare_args(args):
 
         # Toggles
         verbose = _yes_no("Enable verbose output?", default_yes=False)
-        plots_on = _yes_no("Enable saving plots?", default_yes=True)
-        animations_on = _yes_no("Enable saving animations?", default_yes=True)
+        plots_on = _yes_no("Enable saving plots?", default_yes=False)
+        animations_on = _yes_no("Enable saving animations?", default_yes=False)
         print("\nScoring/relaxation backend:")
         if not args.no_pyrosetta:
             print("1. pyrosetta (Rosetta FastRelax & InterfaceAnalyzer)")
@@ -524,7 +545,9 @@ def _prompt_interactive_and_prepare_args(args):
     args.advanced = selected_advanced
     args.verbose = verbose
     args.debug_pdbs = debug_pdbs
+    args.plots = bool(plots_on)
     args.no_plots = (not plots_on)
+    args.animations = bool(animations_on)
     args.no_animations = (not animations_on)
     args.no_pyrosetta = (not run_with_pyrosetta)
     args.backend = selected_backend
@@ -567,19 +590,23 @@ with open(settings_path, 'r') as _f:
 with open(advanced_path, 'r') as _f:
     advanced_settings = json.load(_f)
 filters = None
-if not args.finalize_only:
+if not args.finalize_only and not args.warmup_only:
     with open(filters_path, 'r') as _f:
         filters = json.load(_f)
 
 cache_enabled = args.trajectory_cache
 if cache_enabled is None:
-    cache_enabled = advanced_settings.get("trajectory_cache", False)
+    cache_enabled = advanced_settings.get("trajectory_cache", True)
 if type(cache_enabled) is not bool:
     parser.error('trajectory_cache must be true or false')
 
-if args.no_plots:
+if getattr(args, "plots", False):
+    advanced_settings["save_design_trajectory_plots"] = True
+elif getattr(args, "no_plots", False):
     advanced_settings["save_design_trajectory_plots"] = False
-if args.no_animations:
+if getattr(args, "animations", False):
+    advanced_settings["save_design_animations"] = True
+elif getattr(args, "no_animations", False):
     advanced_settings["save_design_animations"] = False
 
 rank_by_column = f"Average_{args.rank_by}"
@@ -675,6 +702,14 @@ def _build_worker_command(cli_args, s_path, f_path, a_path):
         cmd.append("--no-pyrosetta")
     if cli_args.backend:
         cmd.extend(["--backend", cli_args.backend])
+    _relax_backend_arg = getattr(cli_args, "relax_backend", None)
+    if _relax_backend_arg:
+        cmd.extend(["--relax-backend", _relax_backend_arg])
+    _traj_relax_backend_arg = getattr(cli_args, "trajectory_relax_backend", None)
+    if _traj_relax_backend_arg:
+        cmd.extend(["--trajectory-relax-backend", _traj_relax_backend_arg])
+    if getattr(cli_args, "early_filter_prune", False):
+        cmd.append("--early-filter-prune")
     if cli_args.max_attempts is not None:
         cmd.extend(["--max-attempts", str(cli_args.max_attempts)])
     if cli_args.trajectory_cache is True:
@@ -687,9 +722,13 @@ def _build_worker_command(cli_args, s_path, f_path, a_path):
         cmd.append("--verbose")
     if cli_args.debug_pdbs:
         cmd.append("--debug-pdbs")
-    if cli_args.no_plots:
+    if getattr(cli_args, "plots", False):
+        cmd.append("--plots")
+    elif getattr(cli_args, "no_plots", False):
         cmd.append("--no-plots")
-    if cli_args.no_animations:
+    if getattr(cli_args, "animations", False):
+        cmd.append("--animations")
+    elif getattr(cli_args, "no_animations", False):
         cmd.append("--no-animations")
     if getattr(cli_args, "no_fast_kernels", False):
         cmd.append("--no-fast-kernels")
@@ -709,7 +748,30 @@ _single_worker_gpu = None
 _planned_single_worker = None
 _single_worker_mem_info = None
 
-if _design_workers_mod.running_as_design_worker():
+if args.warmup_only:
+    try:
+        multi_gpu_config = _design_workers_mod.resolve_multi_gpu_config(args, advanced_settings)
+    except ValueError as _cfg_err:
+        parser.error(str(_cfg_err))
+    # Warmup runs strictly single-process (never coordinator fan-out or ledger mutation).
+    multi_gpu_config["auto_multi_gpu"] = False
+    multi_gpu_config["workers_per_gpu"] = 1
+    if multi_gpu_config.get("gpu_ids") is not None:
+        try:
+            _selected = _design_workers_mod.selected_design_gpus(multi_gpu_config["gpu_ids"])
+        except ValueError as _gpu_err:
+            print(f"Error: {_gpu_err}", file=sys.stderr)
+            sys.exit(2)
+        if _selected:
+            _single_worker_gpu = str(_selected[0])
+            if not _design_workers_mod._is_metal_gpu_id(_single_worker_gpu):
+                os.environ["CUDA_VISIBLE_DEVICES"] = _single_worker_gpu
+    if _single_worker_gpu is None:
+        _vis_gpus = _design_workers_mod.visible_design_gpus()
+        if _vis_gpus:
+            _single_worker_gpu = str(_vis_gpus[0])
+    _backend_hint = "openmm"
+elif _design_workers_mod.running_as_design_worker():
     _campaign_ledger = _campaign_state_mod.CampaignState(_out_root, create_dir=False)
     try:
         worker_id, worker_count, invocation_id = _design_workers_mod.validate_managed_worker_env(_campaign_ledger)
@@ -803,8 +865,35 @@ else:
     _max_binder_len = int(max(_lengths_cfg))
     _total_res = (_target_res + _max_binder_len) if _target_res else None
     _min_total_res = (_target_res + _min_binder_len) if _target_res else None
-    _cache_slots_raw = (os.environ.get("FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS") or "1").strip()
-    _cache_slots = int(_cache_slots_raw) if (_cache_slots_raw.isdigit() and int(_cache_slots_raw) >= 1) else 1
+    if cache_enabled:
+        _coord_rl_mod = None
+        try:
+            _coord_rl_mod = _load_stdlib_module(
+                "_bindcraft_runtime_lifecycle_coord", os.path.join("functions", "runtime_lifecycle.py")
+            )
+        except Exception:
+            _coord_rl_mod = None
+        _coord_platform = "metal" if sys.platform == "darwin" else "cuda"
+        _coord_mem_cap = _design_workers_mod.resolve_effective_gpu_memory_cap(
+            multi_gpu_config.get("gpu_memory_cap", "auto"), platform_name=_coord_platform
+        )
+        _coord_env = dict(os.environ)
+        _coord_wpg = multi_gpu_config.get("workers_per_gpu")
+        if isinstance(_coord_wpg, int) and _coord_wpg > 1 and not _coord_env.get("BINDCRAFT_GPU_CO_TENANTS"):
+            _coord_env["BINDCRAFT_GPU_CO_TENANTS"] = str(_coord_wpg)
+        if _coord_rl_mod is not None and hasattr(_coord_rl_mod, "recommended_runtime_lru_slots"):
+            _cache_slots = int(
+                _coord_rl_mod.recommended_runtime_lru_slots(memory_cap=_coord_mem_cap, env=_coord_env)
+            )
+        else:
+            _cache_slots_raw = (
+                os.environ.get("BINDCRAFT_RUNTIME_LRU_SLOTS")
+                or os.environ.get("FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS")
+                or ""
+            ).strip()
+            _cache_slots = int(_cache_slots_raw) if (_cache_slots_raw.isdigit() and int(_cache_slots_raw) >= 1) else 2
+    else:
+        _cache_slots = 1
     _trajectory_budget = _campaign_ledger.remaining_trajectory_budget()
     _single_worker_gpu = None
     _planned_single_worker = None
@@ -824,6 +913,8 @@ else:
                 trajectory_cache=bool(cache_enabled),
                 cache_slots=_cache_slots,
                 return_unbounded_count=True,
+                relax_backend=getattr(args, "relax_backend", None),
+                trajectory_relax_backend=getattr(args, "trajectory_relax_backend", None),
             )
         except ValueError as _gpu_err:
             _campaign_ledger.mark_failed(
@@ -835,6 +926,8 @@ else:
 
         for _plan_line in _design_workers_mod.format_plan_summary(_worker_plan):
             print(_plan_line, flush=True)
+        for _hint_line in _design_workers_mod.format_mps_packing_hints(_worker_plan):
+            print(_hint_line, flush=True)
 
         if len(_worker_plan) >= 2:
             _campaign_ledger.set_workers_planned(len(_worker_plan), expected_invocation_id=invocation_id)
@@ -931,12 +1024,15 @@ if not is_coordinator_worker:
             gpu_id=_single_worker_gpu,
             planned_worker=_planned_single_worker,
             explicit_cap_requested=_explicit_cap_req,
+            relax_backend=getattr(args, "relax_backend", None),
+            trajectory_relax_backend=getattr(args, "trajectory_relax_backend", None),
         )
     except ValueError as _mem_err:
-        _campaign_ledger.mark_failed(
-            stop_reason="error", workers_failed=0,
-            design_paths=design_paths, expected_invocation_id=invocation_id,
-        )
+        if _campaign_ledger is not None:
+            _campaign_ledger.mark_failed(
+                stop_reason="error", workers_failed=0,
+                design_paths=design_paths, expected_invocation_id=invocation_id,
+            )
         print(f"Error: {_mem_err}", file=sys.stderr)
         sys.exit(2)
 
@@ -944,6 +1040,10 @@ if not is_coordinator_worker:
 from functions import *
 from functions.generic_utils import insert_data
 from functions.biopython_utils import clear_dssp_cache
+try:
+    from functions import runtime_lifecycle as _runtime_lifecycle_mod
+except Exception:
+    _runtime_lifecycle_mod = None
 
 if _requested_seed is not None:
     if worker_id is not None:
@@ -973,6 +1073,26 @@ design_models, prediction_models, multimer_validation = load_af2_models(advanced
 ### perform checks on advanced_settings (preserves CLI --no-plots/--no-animations already applied)
 bindcraft_folder = os.path.dirname(os.path.realpath(__file__))
 advanced_settings = perform_advanced_settings_check(advanced_settings, bindcraft_folder)
+
+if args.warmup_only:
+    if _runtime_lifecycle_mod is None or not hasattr(_runtime_lifecycle_mod, "warmup_campaign_shapes"):
+        print("Error: warmup_campaign_shapes helper is unavailable.", file=sys.stderr)
+        sys.exit(1)
+    _warmup_summary = _runtime_lifecycle_mod.warmup_campaign_shapes(
+        target_settings=target_settings,
+        advanced_settings=advanced_settings,
+        design_models=design_models,
+        prediction_models=prediction_models,
+        multimer_validation=multimer_validation,
+    )
+    if isinstance(_warmup_summary, dict) and _warmup_summary.get("ok") is False:
+        _missing_roles = ", ".join(_warmup_summary.get("incomplete_roles") or ["unknown"])
+        print(
+            f"Error: --warmup-only did not complete all requested roles ({_missing_roles}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    sys.exit(0)
 
 ### Read failure_csv headers under lock for rejected_mpnn_full_stats.csv
 filter_column_names_for_rejected_log = _campaign_state_mod.locked_read_csv_header(failure_csv)
@@ -1025,6 +1145,25 @@ scoring_backend = _resolve_cli_backend(
     requested_backend, args.no_pyrosetta, pyrosetta_avail=use_pyrosetta, tmol_avail=_tmol_avail,
 )
 print(f"Running with {scoring_backend} relaxation/scoring backend.")
+
+from functions import relax_backends as _relax_backends_mod
+try:
+    relax_backend = _relax_backends_mod.resolve_relax_backend(getattr(args, "relax_backend", None))
+    trajectory_relax_backend = _relax_backends_mod.resolve_trajectory_relax_backend(
+        getattr(args, "trajectory_relax_backend", None),
+        relax_backend=getattr(args, "relax_backend", None),
+    )
+    if relax_backend == "omm-cuda" or trajectory_relax_backend == "omm-cuda":
+        _omm_relax_bin = _relax_backends_mod.require_omm_relax_binary()
+        print(
+            f"Running with orthogonal relax_backend={relax_backend}, "
+            f"trajectory_relax_backend={trajectory_relax_backend} (omm-relax: {_omm_relax_bin})."
+        )
+    if getattr(args, "early_filter_prune", False):
+        os.environ["BINDCRAFT_EARLY_FILTER_PRUNE"] = "1"
+except (ValueError, _relax_backends_mod.OmmRelaxUnavailableError) as _relax_cfg_err:
+    print(f"Error: {_relax_cfg_err}", file=sys.stderr)
+    sys.exit(1)
 
 # Ensure binaries are executable with correct PyRosetta mode
 ensure_binaries_executable(use_pyrosetta=use_pyrosetta)
@@ -1095,6 +1234,8 @@ if _telemetry_mod is not None and _telemetry_mod.telemetry_enabled():
                     "is_coordinator_worker": bool(is_coordinator_worker),
                     "worker_gpu_card": os.environ.get("BINDCRAFT_WORKER_GPU"),
                     "active_fast_kernels": _activated_kernels,
+                    "relax_backend": relax_backend,
+                    "trajectory_relax_backend": trajectory_relax_backend,
                 },
             ),
         )
@@ -1169,6 +1310,7 @@ _state_worker_id = 0 if _worker_id is None else int(_worker_id)
 _coordinator_worker = bool(globals().get("is_coordinator_worker", False))
 _invocation_id = globals().get("invocation_id")
 _legacy_identity_fn = globals().get("legacy_scheduling_identity")
+_legacy_identities_fn = globals().get("legacy_scheduling_identities")
 _scheduler_bin_count = (
     _dw_mod.compute_scheduler_bin_count(
         min(target_settings["lengths"]),
@@ -1180,11 +1322,68 @@ _scheduler_bin_count = (
     else None
 )
 _driver_stop_reason = None
+_tmol_prewarm_triggered = False
 trajectory_n = 1
 accepted_designs = 0
 attempted_trajectories = 0
-trajectory_runtime = TrajectoryDesignRuntime() if cache_enabled else None
-validation_runtime = ValidationModelRuntime() if (cache_enabled and "ValidationModelRuntime" in globals()) else None
+_rl_mod = globals().get("_runtime_lifecycle_mod")
+
+class _NoopCtx:
+    def __enter__(self):
+        return None
+    def __exit__(self, *args):
+        return False
+_worker_mem_cap = globals().get("_tel_memory_cap")
+if _worker_mem_cap is None:
+    _env_wcap = os.environ.get("BINDCRAFT_WORKER_MEMORY_CAP")
+    if _env_wcap:
+        try:
+            _worker_mem_cap = float(_env_wcap)
+        except ValueError:
+            _worker_mem_cap = None
+if _worker_mem_cap is None:
+    _sw_info = globals().get("_single_worker_mem_info")
+    if isinstance(_sw_info, dict) and _sw_info.get("cap") is not None:
+        _worker_mem_cap = float(_sw_info["cap"])
+if _worker_mem_cap is None and _dw_mod is not None and hasattr(_dw_mod, "resolve_effective_gpu_memory_cap"):
+    _mgc = globals().get("multi_gpu_config")
+    if isinstance(_mgc, dict):
+        _wplat = "metal" if sys.platform == "darwin" else "cuda"
+        _worker_mem_cap = _dw_mod.resolve_effective_gpu_memory_cap(
+            _mgc.get("gpu_memory_cap", "auto"), platform_name=_wplat
+        )
+
+if cache_enabled and _rl_mod is not None and hasattr(_rl_mod, "recommended_runtime_lru_slots"):
+    try:
+        _runtime_lru_slots = _rl_mod.recommended_runtime_lru_slots(memory_cap=_worker_mem_cap)
+    except TypeError:
+        _runtime_lru_slots = _rl_mod.recommended_runtime_lru_slots()
+else:
+    _runtime_lru_slots = None
+
+def _instantiate_cached_runtime(runtime_cls, lru_slots):
+    if lru_slots is not None:
+        try:
+            return runtime_cls(max_cached_lengths=lru_slots)
+        except TypeError:
+            return runtime_cls()
+    return runtime_cls()
+
+trajectory_runtime = _instantiate_cached_runtime(TrajectoryDesignRuntime, _runtime_lru_slots) if cache_enabled else None
+validation_runtime = (
+    _instantiate_cached_runtime(ValidationModelRuntime, _runtime_lru_slots)
+    if (cache_enabled and "ValidationModelRuntime" in globals())
+    else None
+)
+if _rl_mod is not None and hasattr(_rl_mod, "BackgroundRuntimeCompiler"):
+    try:
+        _bg_compiler = _rl_mod.BackgroundRuntimeCompiler(
+            in_campaign_loop=True, memory_cap=_worker_mem_cap
+        )
+    except TypeError:
+        _bg_compiler = _rl_mod.BackgroundRuntimeCompiler(in_campaign_loop=True)
+else:
+    _bg_compiler = None
 length_scheduler = None
 schedule_checkpoint = None
 _legacy_schedule_identities = None
@@ -1195,12 +1394,22 @@ if cache_enabled:
             worker_id=_worker_id, worker_count=_worker_count,
             bin_count=_scheduler_bin_count,
         )
+        if _legacy_identities_fn is not None:
+            _legacy_schedule_identities = _legacy_identities_fn(
+                target_settings, advanced_settings, filters,
+                worker_id=_worker_id, worker_count=_worker_count,
+                bin_count=_scheduler_bin_count,
+            )
         schedule_path = os.path.join(
             target_settings["design_path"], f'.trajectory-schedule.worker{_worker_id}.json'
         )
     else:
         schedule_identity = scheduling_identity(target_settings, advanced_settings, filters)
-        if _legacy_identity_fn is not None:
+        if _legacy_identities_fn is not None:
+            _legacy_schedule_identities = _legacy_identities_fn(
+                target_settings, advanced_settings, filters
+            )
+        elif _legacy_identity_fn is not None:
             _legacy_schedule_identities = [_legacy_identity_fn(target_settings, advanced_settings, filters)]
         schedule_path = os.path.join(target_settings["design_path"], '.trajectory-schedule.json')
 else:
@@ -1400,7 +1609,7 @@ try:
                             worker_count=_worker_count,
                             bin_count=_scheduler_bin_count,
                         )
-                    elif _legacy_schedule_identities:
+                    if _legacy_schedule_identities:
                         checkpoint_kwargs["legacy_identities"] = _legacy_schedule_identities
                     schedule_checkpoint = TrajectoryScheduleCheckpoint(
                         schedule_path, schedule_identity,
@@ -1443,9 +1652,21 @@ try:
                         _traj_skip_reason = "checkpoint_conflict"
                         continue
                 attempted_trajectories += 1
+                complex_prediction_model = None
+                binder_prediction_model = None
                 print("Starting trajectory: "+design_name)
+                # Ensure any background task left over from a prior early-exit trajectory
+                # finishes/cancels before touching validation_runtime or entering Step-1 compile.
+                if _bg_compiler is not None:
+                    if hasattr(_bg_compiler, "drain_and_cancel"):
+                        _bg_compiler.drain_and_cancel()
+                    elif hasattr(_bg_compiler, "wait_all"):
+                        _bg_compiler.wait_all()
                 if validation_runtime is not None and validation_runtime.length not in (None, length):
-                    validation_runtime.invalidate()
+                    if getattr(validation_runtime, "max_cached_lengths", 1) <= 1:
+                        validation_runtime.invalidate()
+                    else:
+                        validation_runtime.release_outputs()
 
                 if _traj_tel is not None:
                     _traj_tel_started = True
@@ -1456,9 +1677,112 @@ try:
                     _traj_tel.mark_stage("claim_sched_s", next_stage="af2_design_total_s")
 
                 ### Begin binder hallucination
+                # When tmol handles interface scoring while an orthogonal relax backend
+                # (e.g. omm-cuda) handles trajectory relaxation, pre-warm the singleton
+                # persistent tmol worker asynchronously during Trajectory 1 AF2 design so
+                # traj_score_s does not pay a synchronous cold worker startup.
+                if (
+                    not _tmol_prewarm_triggered
+                    and scoring_backend == "tmol"
+                    and globals().get("trajectory_relax_backend") not in (None, "backend", "auto")
+                ):
+                    _tmol_prewarm_triggered = True
+                    _prewarm_tmol_fn = globals().get("start_tmol_worker_prewarm_async")
+                    if callable(_prewarm_tmol_fn):
+                        try:
+                            _prewarm_tmol_fn(relax_backend=globals().get("trajectory_relax_backend"))
+                        except TypeError:
+                            _prewarm_tmol_fn()
+
                 _bh_kwargs = {"runtime": trajectory_runtime}
                 if _traj_tel is not None:
                     _bh_kwargs["telemetry"] = _traj_tel
+                _val_bg_key = None
+                if (
+                    _bg_compiler is not None
+                    and _bg_compiler.enabled
+                    and _rl_mod is not None
+                    and advanced_settings.get("enable_mpnn", True)
+                    and not (advanced_settings.get("predict_initial_guess") or advanced_settings.get("predict_bigbang"))
+                ):
+                    _val_bg_len = int(length)
+                    _val_bg_key = _rl_mod.build_val_complex_shape_key(
+                        target_settings["starting_pdb"],
+                        target_settings["chains"],
+                        _val_bg_len,
+                        advanced_settings,
+                        bool(multimer_validation),
+                    )
+                    _can_bg_val = (
+                        validation_runtime is not None
+                        or _rl_mod.resolve_xla_cache_dir() is not None
+                    )
+                    _bg_inflight = (
+                        _bg_compiler.is_inflight(_val_bg_key)
+                        if hasattr(_bg_compiler, "is_inflight")
+                        else _bg_compiler.is_known(_val_bg_key)
+                    )
+                    if validation_runtime is not None:
+                        # Under --trajectory-cache, still overlap in-memory prep + XLA cache
+                        # deserialization whenever the shape is not resident (including after LRU eviction).
+                        _already_warm = (
+                            _bg_inflight
+                            or (_val_bg_len in getattr(validation_runtime, "complex_lengths", set()))
+                        )
+                    else:
+                        _already_warm = (
+                            _bg_inflight
+                            or _rl_mod.has_disk_cached_shape(_val_bg_key)
+                        )
+                    if _can_bg_val and not _already_warm:
+                        if hasattr(_rl_mod, "preload_validation_af_params"):
+                            _rl_mod.preload_validation_af_params(
+                                advanced_settings, bool(multimer_validation)
+                            )
+                        if trajectory_runtime is None or _val_bg_len not in getattr(trajectory_runtime, "lengths", set()):
+                            _bg_compiler.reset_step1_gate()
+                        _val_bg_adv = dict(advanced_settings)
+                        _val_bg_pdb = target_settings["starting_pdb"]
+                        _val_bg_chains = target_settings["chains"]
+                        _val_bg_multimer = bool(multimer_validation)
+
+                        def _bg_precompile_val_complex(
+                            _vr=validation_runtime,
+                            _pdb=_val_bg_pdb,
+                            _ch=_val_bg_chains,
+                            _ln=_val_bg_len,
+                            _adv=_val_bg_adv,
+                            _mv=_val_bg_multimer,
+                            _key=_val_bg_key,
+                        ):
+                            return _rl_mod.precompile_val_complex_background(
+                                _pdb,
+                                _ch,
+                                _ln,
+                                _adv,
+                                _mv,
+                                validation_runtime=_vr,
+                                shape_key=_key,
+                            )
+
+                        try:
+                            _bg_submitted = _bg_compiler.submit_after_step1(
+                                _val_bg_key,
+                                _bg_precompile_val_complex,
+                                use_compile_lock=False,
+                                force_resubmit=True,
+                            )
+                        except TypeError:
+                            try:
+                                _bg_submitted = _bg_compiler.submit_after_step1(
+                                    _val_bg_key, _bg_precompile_val_complex, use_compile_lock=False
+                                )
+                            except TypeError:
+                                _bg_submitted = _bg_compiler.submit_after_step1(
+                                    _val_bg_key, _bg_precompile_val_complex
+                                )
+                        if _bg_submitted:
+                            _bh_kwargs["bg_compiler"] = _bg_compiler
                 trajectory = binder_hallucination(design_name, target_settings["starting_pdb"], target_settings["chains"],
                                                     target_settings["target_hotspot_residues"], length, seed, helicity_value,
                                                     design_models, advanced_settings, design_paths, failure_csv, **_bh_kwargs)
@@ -1480,8 +1804,37 @@ try:
                 terminated = trajectory.aux["log"]["terminate"]
                 if not terminated:
                     trajectory_sequence = trajectory.get_seq(get_best=True)[0]
+                elif _bg_compiler is not None and _val_bg_key is not None:
+                    _bg_compiler.cancel_pending(_val_bg_key)
+                _protected_val_runtimes = (validation_runtime,) if validation_runtime is not None else ()
+                _has_unpromoted_val = bool(
+                    _rl_mod is not None
+                    and _protected_val_runtimes
+                    and hasattr(_rl_mod, "has_unpromoted_precompiled_models")
+                    and _rl_mod.has_unpromoted_precompiled_models(*_protected_val_runtimes)
+                )
+                _prune_after_design = (
+                    bool(terminated)
+                    and (_bg_compiler is None or not _bg_compiler.has_active_or_pending())
+                    and not _has_unpromoted_val
+                )
                 if trajectory_runtime is not None:
-                    trajectory_runtime.release_outputs()
+                    try:
+                        trajectory_runtime.release_outputs(
+                            prune_staging_caches=_prune_after_design,
+                            protected_runtimes=_protected_val_runtimes,
+                        )
+                    except TypeError:
+                        try:
+                            trajectory_runtime.release_outputs(prune_staging_caches=_prune_after_design)
+                        except TypeError:
+                            trajectory_runtime.release_outputs()
+                elif _rl_mod is not None:
+                    _rl_mod.release_transient_buffers(
+                        trajectory,
+                        prune_staging_caches=_prune_after_design,
+                        protected_runtimes=_protected_val_runtimes,
+                    )
                 del trajectory
                 if _traj_tel is not None:
                     _traj_tel.mark_stage(
@@ -1493,7 +1846,11 @@ try:
                 if not terminated:
                     # Relax binder to calculate statistics
                     trajectory_relaxed = os.path.join(design_paths["Trajectory/Relaxed"], design_name + ".pdb")
-                    pr_relax(trajectory_pdb, trajectory_relaxed, use_pyrosetta=use_pyrosetta, backend=scoring_backend)
+                    _traj_relax_backend = globals().get("trajectory_relax_backend")
+                    _traj_pr_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
+                    if _traj_relax_backend is not None:
+                        _traj_pr_kwargs["relax_backend"] = _traj_relax_backend
+                    pr_relax(trajectory_pdb, trajectory_relaxed, **_traj_pr_kwargs)
                     if _traj_tel is not None:
                         _traj_tel.mark_stage("traj_relax_s", next_stage="traj_score_s")
 
@@ -1540,6 +1897,8 @@ try:
 
                     # Skip MPNN optimization if no interface residues (no hotspot contact)
                     if not trajectory_interface_residues:
+                        if _bg_compiler is not None and _val_bg_key is not None:
+                            _bg_compiler.cancel_pending(_val_bg_key)
                         print(f"No interface residues found for {design_name}, skipping MPNN optimization")
                         if _traj_tel is not None:
                             _traj_tel.exit_gate = "NO_INTERFACE"
@@ -1554,7 +1913,7 @@ try:
 
                         ### MPNN redesign of starting binder
                         mpnn_trajectories = mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residues, advanced_settings,
-                                                              clear_gpu_memory=trajectory_runtime is None)
+                                                              clear_gpu_memory=False)
 
                         # create set of MPNN sequences with allowed amino acid composition
                         restricted_AAs = set(aa.strip().upper() for aa in advanced_settings["omit_AAs"].split(',')) if advanced_settings["force_reject_AA"] else set()
@@ -1603,6 +1962,10 @@ try:
                                 prediction_settings = dict(advanced_settings, num_recycles_validation=advanced_settings["optimise_beta_recycles_valid"])
 
                             ### Compile prediction models once per length for faster prediction of MPNN sequences
+                            # Join any in-flight background val_complex compile before validation/MPNN scoring
+                            # so XLA cache writes finish cleanly and zero bg CPU threads overlap mpnn_loop.
+                            if _bg_compiler is not None and _val_bg_key is not None:
+                                _bg_compiler.wait_for_task(_val_bg_key)
                             _prev_val_complex_sig = getattr(validation_runtime, "complex_signature", None) if validation_runtime is not None else None
                             if validation_runtime is not None:
                                 gc.collect()
@@ -1615,20 +1978,40 @@ try:
                                     multimer_validation,
                                 )
                             else:
-                                if trajectory_runtime is None:
-                                    clear_mem()
+                                # Release transient buffers from trajectory/MPNN without evicting
+                                # shared AF2/MPNN/optimizer caches or wiping JAX executables.
+                                if _rl_mod is not None:
+                                    _rl_mod.release_transient_buffers()
                                 else:
-                                    # Collect the finished MPNN model's self-referential JIT callables.
                                     gc.collect()
                                 # compile complex prediction model
                                 complex_prediction_model = mk_afdesign_model(protocol="binder", num_recycles=prediction_settings["num_recycles_validation"], data_dir=advanced_settings["af_params_dir"],
                                                                             use_multimer=multimer_validation, use_initial_guess=advanced_settings["predict_initial_guess"], use_initial_atom_pos=advanced_settings["predict_bigbang"])
-                                if advanced_settings["predict_initial_guess"] or advanced_settings["predict_bigbang"]:
-                                    complex_prediction_model.prep_inputs(pdb_filename=trajectory_pdb, chain='A', binder_chain='B', binder_len=length, use_binder_template=True, rm_target_seq=advanced_settings["rm_template_seq_predict"],
-                                                                        rm_target_sc=advanced_settings["rm_template_sc_predict"], rm_template_ic=True, validation_only=True)
-                                else:
-                                    complex_prediction_model.prep_inputs(pdb_filename=target_settings["starting_pdb"], chain=target_settings["chains"], binder_len=length, rm_target_seq=advanced_settings["rm_template_seq_predict"],
-                                                                        rm_target_sc=advanced_settings["rm_template_sc_predict"], validation_only=True)
+                                _uncached_prep_ctx = (
+                                    _rl_mod.isolated_model_prep_rng(complex_prediction_model)
+                                    if (_rl_mod is not None and hasattr(_rl_mod, "isolated_model_prep_rng"))
+                                    else _NoopCtx()
+                                )
+                                with _uncached_prep_ctx:
+                                    if advanced_settings["predict_initial_guess"] or advanced_settings["predict_bigbang"]:
+                                        complex_prediction_model.prep_inputs(pdb_filename=trajectory_pdb, chain='A', binder_chain='B', binder_len=length, use_binder_template=True, rm_target_seq=advanced_settings["rm_template_seq_predict"],
+                                                                            rm_target_sc=advanced_settings["rm_template_sc_predict"], rm_template_ic=True, validation_only=True)
+                                    else:
+                                        complex_prediction_model.prep_inputs(pdb_filename=target_settings["starting_pdb"], chain=target_settings["chains"], binder_len=length, rm_target_seq=advanced_settings["rm_template_seq_predict"],
+                                                                            rm_target_sc=advanced_settings["rm_template_sc_predict"], validation_only=True)
+                                from functions import val_scan as _vs_mod
+                                _vs_mod.configure_validation_scan(complex_prediction_model, prediction_settings)
+                                if _rl_mod is not None and hasattr(_rl_mod, "wrap_model_first_compile_lock"):
+                                    _uncached_complex_shape = _rl_mod.build_val_complex_shape_key(
+                                        target_settings["starting_pdb"],
+                                        target_settings["chains"],
+                                        int(length),
+                                        prediction_settings,
+                                        bool(multimer_validation),
+                                    )
+                                    _rl_mod.wrap_model_first_compile_lock(
+                                        complex_prediction_model, role="fn", shape_key=_uncached_complex_shape
+                                    )
 
                             if _traj_tel is not None:
                                 _traj_tel.val_complex_cache_hit = bool(
@@ -1639,6 +2022,7 @@ try:
 
                             # Instantiate binder monomer prediction model lazily only when an MPNN sequence passes complex AF2 filters
                             binder_prediction_model = None
+                            _staging_pruned_this_traj = False
 
                             # Reserve each candidate right before evaluation and release after the CSV row is written.
                             for mpnn_sequence in mpnn_sequences:
@@ -1681,7 +2065,10 @@ try:
                                     ### Predict mpnn redesigned binder complex using masked templates
                                     if _traj_tel is not None:
                                         _traj_tel.counts["n_mpnn_attempted"] += 1
-                                    _pbc_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
+                                    _mpnn_relax_backend = globals().get("relax_backend")
+                                    _pbc_kwargs = {"seed": int(seed), "use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
+                                    if _mpnn_relax_backend is not None:
+                                        _pbc_kwargs["relax_backend"] = _mpnn_relax_backend
                                     if _traj_tel is not None:
                                         _pbc_kwargs["telemetry"] = _traj_tel
 
@@ -1700,10 +2087,17 @@ try:
                                         and _canonical_score_interface is not None
                                         and score_interface is _canonical_score_interface
                                     )
+                                    if callable(_async_enabled_fn):
+                                        try:
+                                            _async_tmol_ok = bool(_async_enabled_fn(relax_backend=_mpnn_relax_backend))
+                                        except TypeError:
+                                            _async_tmol_ok = bool(_async_enabled_fn())
+                                    else:
+                                        _async_tmol_ok = True
                                     _use_async_tmol = (
                                         scoring_backend == "tmol"
                                         and callable(_async_scope_fn)
-                                        and (bool(_async_enabled_fn()) if callable(_async_enabled_fn) else True)
+                                        and _async_tmol_ok
                                     )
                                     _async_tmol_scope = (
                                         _async_scope_fn(
@@ -1742,8 +2136,11 @@ try:
                                         print(f"Base AF2 filters not passed for {mpnn_design_name}, skipping full interface scoring.")
                                         failed_base = set()
                                         for key in (early_filter_details or {}).keys():
-                                            parts = key.split('_')
-                                            failed_base.add('_'.join(parts[1:]) if (len(parts) > 1 and parts[0].isdigit()) else key)
+                                            if key.startswith("Average_") and len(key) > len("Average_"):
+                                                failed_base.add(key[len("Average_"):])
+                                            else:
+                                                parts = key.split('_')
+                                                failed_base.add('_'.join(parts[1:]) if (len(parts) > 1 and parts[0].isdigit()) else key)
                                         _log_rejected_mpnn(mpnn_design_name, mpnn_sequence['seq'], failed_base)
                                         if _traj_tel is not None:
                                             _traj_tel.counts["n_mpnn_rejected"] += 1
@@ -1772,14 +2169,31 @@ try:
                                                         binder_prediction_model = mk_afdesign_model(protocol="hallucination", use_templates=False, initial_guess=False,
                                                                                                     use_initial_atom_pos=False, num_recycles=prediction_settings["num_recycles_validation"],
                                                                                                     data_dir=advanced_settings["af_params_dir"], use_multimer=multimer_validation)
-                                                        binder_prediction_model.prep_inputs(length=length, validation_only=True)
+                                                        _uncached_mono_ctx = (
+                                                            _rl_mod.isolated_model_prep_rng(binder_prediction_model)
+                                                            if (_rl_mod is not None and hasattr(_rl_mod, "isolated_model_prep_rng"))
+                                                            else _NoopCtx()
+                                                        )
+                                                        with _uncached_mono_ctx:
+                                                            binder_prediction_model.prep_inputs(length=length, validation_only=True)
+                                                        from functions import val_scan as _vs_mod
+                                                        _vs_mod.configure_validation_scan(binder_prediction_model, prediction_settings)
+                                                        if _rl_mod is not None and hasattr(_rl_mod, "wrap_model_first_compile_lock"):
+                                                            _uncached_binder_shape = _rl_mod.build_val_binder_shape_key(
+                                                                int(length),
+                                                                prediction_settings,
+                                                                bool(multimer_validation),
+                                                            )
+                                                            _rl_mod.wrap_model_first_compile_lock(
+                                                                binder_prediction_model, role="fn", shape_key=_uncached_binder_shape
+                                                            )
                                                     if _traj_tel is not None:
                                                         _traj_tel.add_sub("val_prep_monomer_s", time.monotonic() - _t_mono_prep)
                                                         _traj_tel.val_monomer_cache_hit = bool(
                                                             validation_runtime is not None
                                                             and not getattr(validation_runtime, "last_binder_fresh", True)
                                                         )
-                                                _pba_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
+                                                _pba_kwargs = {"seed": int(seed), "use_pyrosetta": use_pyrosetta, "backend": scoring_backend, "filters": filters}
                                                 if _traj_tel is not None:
                                                     _pba_kwargs["telemetry"] = _traj_tel
                                                 binder_statistics = predict_binder_alone(binder_prediction_model, mpnn_sequence['seq'], mpnn_design_name, length,
@@ -1809,11 +2223,32 @@ try:
                                                 if _traj_tel is not None:
                                                     _traj_tel.add_sub("monomer_align_rmsd_s", time.monotonic() - _t_mono_rmsd)
                                             else:
+                                                if not _staging_pruned_this_traj and _rl_mod is not None:
+                                                    # Design, MPNN, val_complex (and in async-tmol mode val_binder) have
+                                                    # already executed and promoted into C++ PjitFunctionCache; prune dead
+                                                    # Python Jaxpr staging ASTs once while async tmol runs in subprocess.
+                                                    _rl_mod.clear_jax_staging_caches(
+                                                        protected_runtimes=(validation_runtime,) if validation_runtime is not None else (),
+                                                    )
+                                                    _staging_pruned_this_traj = True
                                                 # Precompute relax-independent unrelaxed complex metrics while async tmol finishes
                                                 _precomputed_unrelaxed = {}
                                                 _async_tmol_scores = None
                                                 if _async_tmol_job is not None:
                                                     _t_pre = time.monotonic() if _traj_tel is not None else 0.0
+                                                    _bio_mod = globals().get("biopython_utils")
+                                                    if _bio_mod is None:
+                                                        _sys_mod_bp = globals().get("sys")
+                                                        if _sys_mod_bp is not None:
+                                                            _bio_mod = _sys_mod_bp.modules.get("functions.biopython_utils")
+                                                    _dssp_path_pre = advanced_settings.get("dssp_path") if isinstance(advanced_settings, dict) else None
+                                                    _can_prewarm_dssp = (
+                                                        bool(_dssp_path_pre)
+                                                        and _bio_mod is not None
+                                                        and calc_ss_percentage is getattr(_bio_mod, "calc_ss_percentage", None)
+                                                        and callable(getattr(_bio_mod, "safe_dssp_calculation", None))
+                                                        and getattr(_bio_mod, "PDBParser", None) is not None
+                                                    )
                                                     for model_num in prediction_models:
                                                         mpnn_design_pdb = os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb")
                                                         if os.path.exists(mpnn_design_pdb):
@@ -1822,6 +2257,18 @@ try:
                                                                 unaligned_rmsd(trajectory_pdb, mpnn_design_pdb, binder_chain, binder_chain, use_pyrosetta=use_pyrosetta, backend=scoring_backend),
                                                                 target_pdb_rmsd(mpnn_design_pdb, target_settings["starting_pdb"], target_settings["chains"]),
                                                             )
+                                                            if _can_prewarm_dssp and not _async_tmol_job.done:
+                                                                try:
+                                                                    _st_pre = _bio_mod.PDBParser(QUIET=True).get_structure("protein", mpnn_design_pdb)
+                                                                    _bio_mod.safe_dssp_calculation(
+                                                                        _st_pre[0],
+                                                                        mpnn_design_pdb,
+                                                                        _dssp_path_pre,
+                                                                        max_retries=1,
+                                                                        cache_failure=False,
+                                                                    )
+                                                                except Exception:
+                                                                    pass
                                                     _pre_elapsed_s = (time.monotonic() - _t_pre) if _traj_tel is not None else 0.0
                                                     _async_tmol_res = _async_tmol_job.result()
                                                     _async_tmol_scores = _async_tmol_res.get("score_results") if isinstance(_async_tmol_res, dict) else None
@@ -2032,13 +2479,14 @@ try:
                                                 _copy_output_file(os.path.join(design_paths["Trajectory/Animation"], f"{design_name}.html"), accepted_animation)
 
                                         # copy plots of accepted trajectory
-                                        plot_files = os.listdir(design_paths["Trajectory/Plots"])
-                                        plots_to_copy = [f for f in plot_files if f.startswith(design_name) and f.endswith('.png')]
-                                        for accepted_plot in plots_to_copy:
-                                            source_plot = os.path.join(design_paths["Trajectory/Plots"], accepted_plot)
-                                            target_plot = os.path.join(design_paths["Accepted/Plots"], accepted_plot)
-                                            if not os.path.exists(target_plot):
-                                                _copy_output_file(source_plot, target_plot)
+                                        if advanced_settings.get("save_design_trajectory_plots", False):
+                                            plot_files = os.listdir(design_paths["Trajectory/Plots"])
+                                            plots_to_copy = [f for f in plot_files if f.startswith(design_name) and f.endswith('.png')]
+                                            for accepted_plot in plots_to_copy:
+                                                source_plot = os.path.join(design_paths["Trajectory/Plots"], accepted_plot)
+                                                target_plot = os.path.join(design_paths["Accepted/Plots"], accepted_plot)
+                                                if not os.path.exists(target_plot):
+                                                    _copy_output_file(source_plot, target_plot)
 
                                     else:
                                         print(f"Unmet filter conditions for {mpnn_design_name}")
@@ -2086,11 +2534,19 @@ try:
                                         )
 
                             if validation_runtime is not None:
-                                validation_runtime.release_outputs()
+                                complex_prediction_model = None
+                                binder_prediction_model = None
+                                try:
+                                    validation_runtime.release_outputs(prune_staging_caches=True)
+                                except TypeError:
+                                    validation_runtime.release_outputs()
                             else:
-                                del complex_prediction_model
-                                if binder_prediction_model is not None:
-                                    del binder_prediction_model
+                                if _rl_mod is not None:
+                                    _rl_mod.release_transient_buffers(complex_prediction_model, binder_prediction_model)
+                                complex_prediction_model = None
+                                binder_prediction_model = None
+                                if _rl_mod is not None:
+                                    _rl_mod.release_transient_buffers(prune_staging_caches=True)
                             if _traj_tel is not None:
                                 _traj_tel.mark_stage("mpnn_loop_total_s", next_stage="traj_cleanup_s")
                                 _traj_tel.memory["after_validation"] = _tel_mod.sample_worker_memory()
@@ -2102,6 +2558,8 @@ try:
                                 print("")
 
                         else:
+                            if _bg_compiler is not None and _val_bg_key is not None:
+                                _bg_compiler.cancel_pending(_val_bg_key)
                             print('Duplicate MPNN designs sampled with different trajectory, skipping current trajectory optimisation')
                             print("")
                             if _traj_tel is not None:
@@ -2138,6 +2596,10 @@ try:
             else:
                 _traj_skip_reason = "trajectory_exists"
         finally:
+            # Never retain driver-local references to validation models across trajectories
+            # so ValidationModelRuntime's bounded LRU cache is the sole strong owner.
+            complex_prediction_model = None
+            binder_prediction_model = None
             _cleanup_start_ns = time.monotonic_ns()
             if _traj_tel is not None and _traj_tel_started and not attempt_completed:
                 _traj_tel.mark_stage(
@@ -2199,13 +2661,28 @@ except BaseException as _loop_exc:
         except Exception:
             pass
     raise
+finally:
+    _bg_still_active = False
+    if _bg_compiler is not None:
+        _bg_compiler.close(wait=False)
+        _bg_still_active = bool(
+            hasattr(_bg_compiler, "has_active_task") and _bg_compiler.has_active_task()
+        )
+    if trajectory_runtime is not None and trajectory_runtime.model is not None:
+        try:
+            trajectory_runtime.invalidate(hard_reset=False)
+        except TypeError:
+            trajectory_runtime.invalidate()
+    # Keep exclusive ownership of validation_runtime while an active background daemon task
+    # is still touching it during interrupt/early-exit shutdown.
+    if validation_runtime is not None and not _bg_still_active:
+        try:
+            validation_runtime.invalidate(hard_reset=False)
+        except TypeError:
+            validation_runtime.invalidate()
 
 if schedule_checkpoint is not None and schedule_checkpoint.inflight is not None:
     schedule_checkpoint.finish_attempt(accepted_output_names())
-if trajectory_runtime is not None and trajectory_runtime.model is not None:
-    trajectory_runtime.invalidate()
-if validation_runtime is not None:
-    validation_runtime.invalidate()
 
 if _ledger is not None and not _coordinator_worker:
     _rc, _ = _ledger.finalize_campaign(

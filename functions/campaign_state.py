@@ -1075,6 +1075,8 @@ def locked_update_failure_csv(
     def _norm(name: str) -> str:
         if not strip_numeric_prefix:
             return name
+        if name.startswith("Average_") and len(name) > len("Average_"):
+            return name[len("Average_"):]
         parts = name.split("_")
         return "_".join(parts[1:]) if (parts and parts[0].isdigit() and len(parts) > 1) else name
 

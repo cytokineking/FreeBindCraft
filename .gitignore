@@ -16,3 +16,5 @@ BindCraft-main-v1.5.code-workspace
 /inputs/
 bindcraft_*.log
 .pytest_cache/
+/third_party/omm_relax/bin/
+

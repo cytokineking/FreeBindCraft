@@ -10,18 +10,21 @@
 | `--filters FILE`, `-f` | `settings_filters/default_filters.json` | Thresholds for acceptance. |
 | `--interactive` | Off | Prompt for campaign settings. |
 | `--backend ENGINE` | pyrosetta → tmol → openmm | Explicit tmol requires tmol. Unavailable PyRosetta falls back unless strict. |
+| `--relax-backend ENGINE` | Same as `--backend` | Optional orthogonal relaxation override (`omm-cuda` AMBER GPU relax is strictly opt-in; shifts Rosetta `beta_nov16` MPNN energy filters). |
+| `--trajectory-relax-backend ENGINE` | Same as `--relax-backend` | Optional trajectory-stage-only relaxation override (`omm-cuda` accelerates trajectory clash-relaxation 25–58× while preserving `tmol` `beta_nov16` MPNN scoring). |
 | `--no-pyrosetta` | Off | Exclude PyRosetta. Conflicts with explicit pyrosetta. |
 | `--max-attempts N` | Unbounded per invocation | Positive number of new trajectories, subject to campaign limits. |
-| `--trajectory-cache`, `--no-trajectory-cache` | Advanced `trajectory_cache`, default false | Reuse exact-length compiled runtime. |
+| `--trajectory-cache`, `--no-trajectory-cache` | Advanced `trajectory_cache`, default true | Reuse exact-length compiled runtimes across length blocks; `--no-trajectory-cache` selects random-length sampling while shared AF2 parameter, optimizer, and MPNN caches remain active. |
 | `--attempts-per-length N` | 5 | Attempt limit per cached length visit. |
 | `--accepted-per-length N` | 1 | Accepted-design target per visit. |
 | `--seed N` | Unset | Seed trajectory sampling. |
 | `--verbose` | Off | Detailed timing and progress. |
 | `--debug-pdbs` | Off | Save OpenMM intermediate structures. |
-| `--no-plots` | Preset | Override `save_design_trajectory_plots` to false. |
-| `--no-animations` | Preset | Override `save_design_animations` to false. |
+| `--plots`, `--no-plots` | Off (preset default false) | Enable or disable `save_design_trajectory_plots`. |
+| `--animations`, `--no-animations` | Off (preset default false) | Enable or disable `save_design_animations`. |
 | `--rank-by METRIC` | `i_pTM` | Alternative `ipSAE`. Uses the corresponding average column. |
 | `--finalize-only` | Off | Rank existing accepted designs on CPU. |
+| `--warmup-only` | Off | Single-process persistent XLA cache warmup for configured design, validation, and base target-fixed MPNN shapes; requires persistent caching enabled and exits non-zero if any requested role fails to persist (when `mpnn_fix_interface=true` without static-mask MPNN, trajectories with distinct interface-residue counts still compile lazily). |
 | `--no-fast-kernels` | Off | Select stock CUDA/Metal operations. |
 
 ## Worker options
@@ -75,9 +78,11 @@
 | `FREEBINDCRAFT_FAST_OPM`, `FREEBINDCRAFT_FAST_OPM_MAX_NSEQ` | 1, 8 | Shared shallow-MSA bilinear outer product mean and sequence-count cap. |
 | `FREEBINDCRAFT_LEAN_STOPPED_RECYCLE` | `on` on Metal, `off` on CUDA | Lean `prev`-only non-final stopped recycles (`0`/`off`, `1`/`on`, or `always`). |
 | `FREEBINDCRAFT_VAL_FORILOOP` | 0 (opt-in) | Single-XLA `fori_loop` validation recycles for long same-length campaigns (`1` to enable). |
+| `FREEBINDCRAFT_ASYNC_STEP_PIPELINE` | 1 | Overlap single-model AF2 design and semigreedy GPU steps with host scalar log drains (`1`/`0`). |
 | `TMOL_PYTHON` | Conda worker if present, else running Python | Interpreter override. |
 | `OPENMM_PLATFORM_ORDER` | Activated Linux/Docker: CUDA. Apple launcher: OpenCL | Ordered platforms. Unconfigured GPU path tries Metal/OpenCL/CUDA on Darwin and OpenCL/CUDA elsewhere. |
-| `FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS` | 1 | Number of cached length runtimes. |
+| `BINDCRAFT_RUNTIME_LRU_SLOTS` | `3` on `>= 44 GiB` effective GPU VRAM, `2` otherwise | Bounded LRU slot count for cached AF2 design/validation runtimes (`FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS` accepted as legacy alias). |
+| `BINDCRAFT_DISABLE_BG_COMPILE` | Off | Set to `1` to disable post-Step-1 background validation precompilation. |
 
 ## CUDA environment
 
@@ -89,9 +94,12 @@
 | `FREEBINDCRAFT_CUDA_TRI_MUL` | On | Triangle multiplication. |
 | `FREEBINDCRAFT_CUDA_FAST_OPM` | On | Shallow-MSA outer product mean. |
 | `FREEBINDCRAFT_CUDA_UNCHUNKED_PREP` | On when eligible | VRAM-gated unchunked preparation. |
-| `FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN` | Tier-dependent: 384/512/768/1024 | Override maximum unchunked length (effective BFC tiers `< 14.5 / 14.5 / 22 / 42 GiB`). |
+| `FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN` | Tier-dependent: 384/512/768/1024/1280 | Override maximum gradient unchunked length (effective BFC tiers `< 14.5 / 14.5 / 22 / 42 / 68 GiB`). Also caps forward when set alone without a forward override. |
+| `BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN` | Tier-dependent: 384/640/1024/1280/1536/2048 | Override maximum forward/validation-only unchunked length (effective BFC tiers `< 10 / 10 / 15 / 28 / 48 / 68 GiB`; also accepts `FREEBINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN` as fallback alias). |
 | `FREEBINDCRAFT_CUDA_FLASH_CHUNKS` | On | Keep `cueq_tri_attn` Flash active above the unchunked cap using `{32, 64, 128}` chunks instead of `subbatch_size=4`. |
 | `FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE` | VRAM-tiered auto in `{32, 64, 128}` | Explicit Flash-safe chunk override (`32`, `64`, or `128`; invalid values warn and fall back to auto). |
+| `BINDCRAFT_CUDA_VAL_KERNEL` | `off` | Optional validation kernel override (`val_cueq` opts into cuEquivariance Triton triangle multiplication on Blackwell `sm_120+`; default `val_scan` stays on across all CUDA GPUs). |
+| `CUDA_MPS_PIPE_DIRECTORY` | `/tmp/nvidia-mps` | Control pipe directory probed fail-closed for NVIDIA CUDA MPS flagship worker packing (`docs/platforms.md#nvidia-cuda-mps`). |
 | `FREEBINDCRAFT_CUDA_COMPILATION_CACHE` | On | Persistent XLA cache (4 GiB LRU bounded when managed). |
 | `FREEBINDCRAFT_CUDA_CACHE_THRESHOLDS` | On (`0` s / `-1` B) | Persist fast-compiling and small XLA executables (`FREEBINDCRAFT_CUDA_CACHE_MIN_COMPILE_SECS`, `FREEBINDCRAFT_CUDA_CACHE_MIN_ENTRY_SIZE_BYTES`). |
 | `FREEBINDCRAFT_CUDA_SELFTEST_CACHE` | On when caches enabled | Reuse self-test results. |

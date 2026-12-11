@@ -246,8 +246,8 @@ def main() -> None:
 
         # Toggles
         verbose = yes_no("Enable verbose output?", default_yes=False)
-        plots_on = yes_no("Enable saving plots?", default_yes=True)
-        animations_on = yes_no("Enable saving animations?", default_yes=True)
+        plots_on = yes_no("Enable saving plots?", default_yes=False)
+        animations_on = yes_no("Enable saving animations?", default_yes=False)
         print("\nScoring/relaxation backend:")
         print("1. pyrosetta (Rosetta FastRelax & InterfaceAnalyzer)")
         print("2. openmm (OpenMM + FASPR + Biopython/FreeSASA/sc-rs)")
@@ -334,10 +334,8 @@ def main() -> None:
             cmd.extend(["--backend", selected_backend])
             if verbose:
                 cmd.append("--verbose")
-            if not plots_on:
-                cmd.append("--no-plots")
-            if not animations_on:
-                cmd.append("--no-animations")
+            cmd.append("--plots" if plots_on else "--no-plots")
+            cmd.append("--animations" if animations_on else "--no-animations")
             if rank_by_metric != 'i_pTM':
                 cmd.extend(["--rank-by", rank_by_metric])
 

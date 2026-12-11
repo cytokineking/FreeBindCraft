@@ -18,6 +18,7 @@ import math
 import os
 import platform
 import sys
+import tempfile
 import time
 import traceback
 import warnings
@@ -2182,6 +2183,61 @@ def run_tmol_score_batch(
         }
 
 
+_WARMUP_DIPEPTIDE_PDB = (
+    "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 90.00           N  \n"
+    "ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 90.00           C  \n"
+    "ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 90.00           C  \n"
+    "ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 90.00           O  \n"
+    "ATOM      5  CB  ALA A   1       1.986  -0.760  -1.217  1.00 90.00           C  \n"
+    "ATOM      6  N   SER A   2       3.330   1.510   0.000  1.00 90.00           N  \n"
+    "ATOM      7  CA  SER A   2       4.000   2.800   0.000  1.00 90.00           C  \n"
+    "ATOM      8  C   SER A   2       5.510   2.650   0.000  1.00 90.00           C  \n"
+    "ATOM      9  O   SER A   2       6.050   1.540   0.000  1.00 90.00           O  \n"
+    "ATOM     10  CB  SER A   2       3.550   3.600   1.220  1.00 90.00           C  \n"
+    "ATOM     11  OG  SER A   2       2.150   3.800   1.220  1.00 90.00           O  \n"
+    "TER      12      SER A   2\n"
+    "END\n"
+)
+
+
+def run_tmol_warmup(device=None, mps_offload=None, seed=0):
+    """Pre-initialize tmol device context, beta2016 tables, PDB parser, and packer kernels.
+
+    Uses a tiny 2-residue dipeptide (<10 MiB transient memory) and releases device
+    allocator caches immediately so subsequent trajectory/MPNN scoring hits a hot
+    worker without paying one-time cold-start latency.
+    """
+    with _mps_offload_override(mps_offload):
+        t0 = time.perf_counter()
+        torch_device = select_tmol_device(device)
+        sfxn = _get_clean_beta2016_score_function(torch_device)
+        mps_flag = torch_device.type == "cpu" and mps_offload_active()
+        with tempfile.TemporaryDirectory(prefix="tmol_warmup_") as tmp_dir:
+            warm_pdb = os.path.join(tmp_dir, "warm.pdb")
+            with open(warm_pdb, "w", encoding="utf-8") as fh:
+                fh.write(_WARMUP_DIPEPTIDE_PDB)
+            ps = tmol.pose_stack_from_file(
+                warm_pdb,
+                torch_device,
+                no_optH=True,
+                packer_seed=int(seed),
+            )
+            batch_ps = PoseStackBuilder.from_poses([ps, ps], torch_device)
+            bpm = sfxn.render_block_pair_scoring_module(batch_ps)
+            _ = bpm(batch_ps.coords, sum_terms=False, apply_weights=True)
+            repacked = _repack_pose(batch_ps, sfxn, seed=int(seed))
+            _ = _score_pose_stack_total_energies(repacked, sfxn)
+            del ps, batch_ps, bpm, repacked
+        elapsed = time.perf_counter() - t0
+        return {
+            "pid": os.getpid(),
+            "device": torch_device.type,
+            "mps_offload": mps_flag,
+            "warmup_seconds": elapsed,
+            "status": "warm",
+        }
+
+
 def run_tmol_check(pdb_file=None, device=None):
     """Return environment details and optional finite energy smoke test for tmol."""
     torch_device = select_tmol_device(device)
@@ -2253,6 +2309,16 @@ def _handle_serve_request(req):
     cmd = req.get("cmd")
     if cmd == "ping":
         return {"ok": True, "result": {"pid": os.getpid(), "status": "ready"}}
+    if cmd == "warmup":
+        try:
+            res = run_tmol_warmup(
+                device=req.get("device"),
+                mps_offload=req.get("mps_offload"),
+                seed=req.get("seed", 0),
+            )
+            return {"ok": True, "result": res}
+        finally:
+            _release_device_cache()
     if cmd == "check":
         return {
             "ok": True,

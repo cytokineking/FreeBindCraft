@@ -67,6 +67,37 @@ def calc_d0_array(L_array, pair_type='protein'):
     return np.maximum(min_value, 1.24 * (L - 15) ** (1.0 / 3.0) - 1.8)
 
 
+def _max_directional_ipsae(sub_pae, valid_mask):
+    """Vectorized max per-residue ipSAE_d0res matching baseline float32/float64 reduction bitwise."""
+    if sub_pae.shape[0] == 0 or sub_pae.shape[1] == 0:
+        return 0.0
+    n0res = valid_mask.sum(axis=1)
+    active_n0 = n0res[n0res > 0]
+    if active_n0.size == 0:
+        return 0.0
+    work_dtype = np.dtype(np.result_type(sub_pae.dtype, 1.0))
+    if work_dtype.kind != 'f':
+        work_dtype = np.dtype(np.float64)
+    one = work_dtype.type(1.0)
+    two = work_dtype.type(2.0)
+    d0res = calc_d0_array(active_n0).astype(work_dtype)
+    # Compress only valid entries in row-major order so NaN/Inf outside valid_mask are excluded
+    # and per-row `.mean()` reduces the exact same contiguous 1D slice as baseline `sub_pae[i][valid]`.
+    valid_pae = np.asarray(sub_pae[valid_mask], dtype=work_dtype)
+    d0_flat = np.repeat(d0res, active_n0)
+    ptm_flat = one / (one + (valid_pae / d0_flat) ** two)
+    ends = np.cumsum(active_n0)
+    starts = np.empty_like(ends)
+    starts[0] = 0
+    starts[1:] = ends[:-1]
+    best = 0.0
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        val = float(ptm_flat[s:e].mean())
+        if val > best:
+            best = val
+    return best
+
+
 def calculate_ipsae(pae_matrix, target_len, binder_len, pae_cutoff=10.0):
     """
     Calculate ipSAE score from ColabDesign PAE matrix.
@@ -91,10 +122,11 @@ def calculate_ipsae(pae_matrix, target_len, binder_len, pae_cutoff=10.0):
             - 'ipSAE_target': max per-residue score from target → binder
             - 'n0dom': number of residues with good PAE values
     """
+    pae_matrix = np.asarray(pae_matrix)
     total_len = target_len + binder_len
     
     # Validate input
-    if pae_matrix.shape[0] != total_len or pae_matrix.shape[1] != total_len:
+    if pae_matrix.ndim != 2 or pae_matrix.shape[0] != total_len or pae_matrix.shape[1] != total_len:
         raise ValueError(f"PAE matrix shape {pae_matrix.shape} does not match "
                         f"target_len ({target_len}) + binder_len ({binder_len}) = {total_len}")
     
@@ -109,39 +141,12 @@ def calculate_ipsae(pae_matrix, target_len, binder_len, pae_cutoff=10.0):
     target_good_residues = np.any(valid_mask, axis=0).sum()
     n0dom = int(binder_good_residues + target_good_residues)
     
-    # Calculate per-binder-residue ipSAE scores (ipSAE_d0res)
-    # For each binder residue, d0 is based on number of target residues with good PAE
-    ipsae_byres = []
-    for i in range(binder_len):
-        valid = valid_mask[i]
-        if valid.any():
-            n0res = valid.sum()
-            d0res = calc_d0(n0res)
-            ptm_vals = ptm_func(interface_pae[i][valid], d0res)
-            ipsae_byres.append(ptm_vals.mean())
-        else:
-            ipsae_byres.append(0.0)
+    # Vectorized per-residue ipSAE scores (binder → target and target → binder)
+    ipsae_binder_max = _max_directional_ipsae(interface_pae, valid_mask)
     
-    ipsae_byres = np.array(ipsae_byres)
-    ipsae_binder_max = float(ipsae_byres.max()) if len(ipsae_byres) > 0 else 0.0
-    
-    # Calculate reverse direction: target rows → binder columns
     interface_pae_rev = pae_matrix[:target_len, target_len:]
     valid_mask_rev = interface_pae_rev < pae_cutoff
-    
-    ipsae_byres_rev = []
-    for i in range(target_len):
-        valid = valid_mask_rev[i]
-        if valid.any():
-            n0res = valid.sum()
-            d0res = calc_d0(n0res)
-            ptm_vals = ptm_func(interface_pae_rev[i][valid], d0res)
-            ipsae_byres_rev.append(ptm_vals.mean())
-        else:
-            ipsae_byres_rev.append(0.0)
-    
-    ipsae_byres_rev = np.array(ipsae_byres_rev)
-    ipsae_target_max = float(ipsae_byres_rev.max()) if len(ipsae_byres_rev) > 0 else 0.0
+    ipsae_target_max = _max_directional_ipsae(interface_pae_rev, valid_mask_rev)
     
     # Take max of both directions (as in original ipSAE paper)
     ipsae = max(ipsae_binder_max, ipsae_target_max)

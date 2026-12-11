@@ -326,11 +326,16 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
         # 48 GB (40.0 GiB): cap=768; N=1025 -> 128
         self.assertEqual(contracts.recommended_cuda_unchunked_max_len(40.0), 768)
         self.assertEqual(contracts.recommended_cuda_flash_chunk_size(1025, 40.0), 128)
-        # 80-96 GB: cap=1024; N=1025 -> 128
-        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(80.0), 1024)
-        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(96.0), 1024)
-        self.assertEqual(contracts.recommended_cuda_flash_chunk_size(1025, 80.0), 128)
-        self.assertEqual(contracts.recommended_cuda_flash_chunk_size(1025, 96.0), 128)
+        # 80 GB (effective BFC 55-67.7 GiB): cap=1024; N=1025 -> 128
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(60.0), 1024)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(67.5), 1024)
+        self.assertEqual(contracts.recommended_cuda_flash_chunk_size(1025, 60.0), 128)
+        # 96 GB+ (effective BFC >= 68 GiB): cap=1280 (fixes N=1280 inversion); N=1281 -> 128
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(68.0), 1280)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(80.0), 1280)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(96.0), 1280)
+        self.assertEqual(contracts.recommended_cuda_flash_chunk_size(1281, 80.0), 128)
+        self.assertEqual(contracts.recommended_cuda_flash_chunk_size(1281, 96.0), 128)
 
     def test_cap384_installs_cuda_prep_model_selects_flash_chunks_and_syncs_prev_fn(self):
         from colabdesign.af import prep as af_prep
@@ -392,16 +397,28 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             self.assertEqual(d384._model["prev_fn"], ("prev_fn", None))
             self.assertEqual(d384.build_calls, [None])
 
+            # N=385 is in the 16 GB split band (grad_cap=384 < 385 <= val_cap=640):
+            # grad_fn uses Flash chunk 64 while forward fn/prev_fn stay unchunked (None).
             d385 = _Dummy([235, 150], _Cfg(bf16=True))
             d385._prep_model()
             self.assertEqual(d385._cfg.model.global_config.subbatch_size, 64)
-            self.assertEqual(d385._model["fn"], ("fn", 64))
             self.assertEqual(d385._model["grad_fn"], ("grad_fn", 64))
-            self.assertEqual(d385._model["prev_fn"], ("prev_fn", 64))
+            self.assertEqual(d385._model["fn"], ("fn", None))
+            self.assertEqual(d385._model["prev_fn"], ("prev_fn", None))
             self.assertIs(d385._model["_fbc_prev_fn_compiled"], False)
             self.assertNotIn("_fbc_fori_predict_cache", d385._model)
-            # Built once cleanly from the final private config (no double build / in-place mutation)
-            self.assertEqual(d385.build_calls, [64])
+            self.assertEqual(d385.build_calls, [64, None])
+
+            # Above val_cap=640 (N=641): single clean build chunks grad_fn, fn, and prev_fn together
+            d641 = _Dummy([441, 200], _Cfg(bf16=True))
+            d641._prep_model()
+            self.assertEqual(d641._cfg.model.global_config.subbatch_size, 32)
+            self.assertEqual(d641._model["fn"], ("fn", 32))
+            self.assertEqual(d641._model["grad_fn"], ("grad_fn", 32))
+            self.assertEqual(d641._model["prev_fn"], ("prev_fn", 32))
+            self.assertIs(d641._model["_fbc_prev_fn_compiled"], False)
+            self.assertNotIn("_fbc_fori_predict_cache", d641._model)
+            self.assertEqual(d641.build_calls, [32])
 
             # Explicit FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE override (declared {32, 64, 128} only)
             for override in (32, 64, 128):
@@ -410,7 +427,11 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
                     d_ov._prep_model()
                     self.assertEqual(d_ov._cfg.model.global_config.subbatch_size, override)
                     self.assertEqual(d_ov._model["grad_fn"], ("grad_fn", override))
-                    self.assertEqual(d_ov._model["prev_fn"], ("prev_fn", override))
+                    self.assertEqual(d_ov._model["prev_fn"], ("prev_fn", None))
+                    d_ov_hi = _Dummy([441, 200], _Cfg(bf16=True))
+                    d_ov_hi._prep_model()
+                    self.assertEqual(d_ov_hi._model["grad_fn"], ("grad_fn", override))
+                    self.assertEqual(d_ov_hi._model["prev_fn"], ("prev_fn", override))
 
             # Invalid overrides outside {32, 64, 128} warn and fall back to VRAM-tiered chunk size
             for bad_val in ("16", "48", "256", "1000", "abc"):
@@ -436,12 +457,20 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             d385_cudnn._prep_model()
             self.assertEqual(d385_cudnn._cfg.model.global_config.subbatch_size, 4)
 
-        # With FREEBINDCRAFT_CUDA_FLASH_CHUNKS=0, cap-384 returns early without installing
+        # With FREEBINDCRAFT_CUDA_FLASH_CHUNKS=0 and both grad+val caps at 384 (<10 GiB or explicit 384),
+        # enable_cuda_unchunked_prep returns early without installing; at 12 GiB (val_cap=640 > 384), it installs.
+        _restore_cuda_patch_state(self._snap)
+        with patch.object(cuda_utils, "_effective_gpu_vram_gib", return_value=8.0), patch.dict(
+            os.environ, {"FREEBINDCRAFT_CUDA_FLASH_CHUNKS": "0"}, clear=False
+        ):
+            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(require_cuda=False), 384)
+            self.assertFalse(getattr(cls, "_fbc_cuda_unchunked_patched", False))
+
         _restore_cuda_patch_state(self._snap)
         with patch.object(cuda_utils, "_effective_gpu_vram_gib", return_value=12.0), patch.dict(
             os.environ, {"FREEBINDCRAFT_CUDA_FLASH_CHUNKS": "0"}, clear=False
         ):
-            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(require_cuda=False), 384)
+            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(max_len=384, require_cuda=False), 384)
             self.assertFalse(getattr(cls, "_fbc_cuda_unchunked_patched", False))
 
     def test_reused_model_object_rebuilds_cleanly_across_below_above_below_cliff(self):
@@ -514,39 +543,52 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             self.assertEqual(obj.build_history, [None])
             self.assertIn("_fbc_fori_predict_cache", obj._model)
 
-            # 2. Cross above cliff (N=385 > 384) -> flash chunk 64 on 12 GiB
+            # 2. Cross into split band (384 < N=385 <= 640) -> grad chunk 64, fwd unchunked None on 12 GiB
             obj._lengths = [235, 150]
             obj._prep_model()
             self.assertEqual(obj._cfg.model.global_config.subbatch_size, 64)
             self.assertEqual(obj._model["runner"].config.model.global_config.subbatch_size, 64)
-            self.assertEqual(obj._model["fn"], ("fn", 64, 2))
             self.assertEqual(obj._model["grad_fn"], ("grad_fn", 64, 2))
-            self.assertEqual(obj._model["prev_fn"], ("prev_fn", 64, 2))
+            self.assertEqual(obj._model["fn"], ("fn", None, 3))
+            self.assertEqual(obj._model["prev_fn"], ("prev_fn", None, 3))
             self.assertIs(obj._model["_fbc_prev_fn_compiled"], False)
             self.assertNotIn("_fbc_fori_predict_cache", obj._model)
             self.assertEqual(obj._fbc_cuda_subbatch_size, 64)
+            self.assertIsNone(obj._fbc_cuda_fwd_subbatch_size)
 
-            # 3. Step down chunk size above cliff (N=513 on 12 GiB -> chunk 32)
+            # 3. Step down grad chunk size within split band (N=513 on 12 GiB -> grad 32, fwd None)
             obj._lengths = [313, 200]
             obj._prep_model()
             self.assertEqual(obj._cfg.model.global_config.subbatch_size, 32)
-            self.assertEqual(obj._model["fn"], ("fn", 32, 3))
-            self.assertEqual(obj._model["grad_fn"], ("grad_fn", 32, 3))
-            self.assertEqual(obj._model["prev_fn"], ("prev_fn", 32, 3))
+            self.assertEqual(obj._model["grad_fn"], ("grad_fn", 32, 4))
+            self.assertEqual(obj._model["fn"], ("fn", None, 5))
+            self.assertEqual(obj._model["prev_fn"], ("prev_fn", None, 5))
             self.assertEqual(obj._fbc_cuda_subbatch_size, 32)
+            self.assertIsNone(obj._fbc_cuda_fwd_subbatch_size)
 
-            # 4. Cross back below cliff (N=360 <= 384) -> back to unchunked (None)
+            # 4. Cross above val_cap (N=641 > 640) -> both grad and fwd chunked (32) in one build
+            obj._lengths = [441, 200]
+            obj._prep_model()
+            self.assertEqual(obj._cfg.model.global_config.subbatch_size, 32)
+            self.assertEqual(obj._model["grad_fn"], ("grad_fn", 32, 6))
+            self.assertEqual(obj._model["fn"], ("fn", 32, 6))
+            self.assertEqual(obj._model["prev_fn"], ("prev_fn", 32, 6))
+            self.assertEqual(obj._fbc_cuda_subbatch_size, 32)
+            self.assertEqual(obj._fbc_cuda_fwd_subbatch_size, 32)
+
+            # 5. Cross back below cliff (N=360 <= 384) -> back to unchunked (None)
             obj._lengths = [210, 150]
             obj._prep_model()
             self.assertIsNone(obj._cfg.model.global_config.subbatch_size)
             self.assertEqual(obj._model["runner"].config.model.global_config.subbatch_size, None)
-            self.assertEqual(obj._model["fn"], ("fn", None, 4))
-            self.assertEqual(obj._model["grad_fn"], ("grad_fn", None, 4))
-            self.assertEqual(obj._model["prev_fn"], ("prev_fn", None, 4))
+            self.assertEqual(obj._model["fn"], ("fn", None, 7))
+            self.assertEqual(obj._model["grad_fn"], ("grad_fn", None, 7))
+            self.assertEqual(obj._model["prev_fn"], ("prev_fn", None, 7))
             self.assertIs(obj._model["_fbc_prev_fn_compiled"], False)
             self.assertNotIn("_fbc_fori_predict_cache", obj._model)
             self.assertEqual(obj._fbc_cuda_subbatch_size, None)
-            self.assertEqual(obj.build_history, [None, 64, 32, None])
+            self.assertEqual(obj._fbc_cuda_fwd_subbatch_size, None)
+            self.assertEqual(obj.build_history, [None, 64, None, 32, None, 32, None])
 
     def test_remainder_shard_dispatch_and_parity_on_odd_lengths_and_msa_exclusion(self):
         from colabdesign.af.alphafold.model import config, modules
@@ -788,7 +830,7 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             self.assertTrue(enabled.get("flash_chunks"))
             self.assertNotIn("unchunked_prep", enabled)
             self.assertTrue(
-                set(enabled.keys()).issubset({"xla_cache", "flash_attn", "tri_mul", "fast_opm", "extra_msa_skip", "flash_chunks"}),
+                set(enabled.keys()).issubset({"xla_cache", "flash_attn", "tri_mul", "fast_opm", "extra_msa_skip", "flash_chunks", "val_scan"}),
                 f"Unexpected extra kernel flags reported: {sorted(enabled.keys())}",
             )
 
@@ -810,7 +852,7 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             self.assertEqual(enabled.get("unchunked_prep"), 1024)
             self.assertNotIn("flash_chunks", enabled)
             self.assertTrue(
-                set(enabled.keys()).issubset({"xla_cache", "flash_attn", "tri_mul", "fast_opm", "extra_msa_skip", "unchunked_prep"}),
+                set(enabled.keys()).issubset({"xla_cache", "flash_attn", "tri_mul", "fast_opm", "extra_msa_skip", "unchunked_prep", "val_scan"}),
                 f"Unexpected extra kernel flags reported: {sorted(enabled.keys())}",
             )
 

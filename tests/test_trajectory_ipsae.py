@@ -135,6 +135,25 @@ class TestTrajectoryIpsaePropagation(unittest.TestCase):
         self.assertEqual(ns["trajectory_metrics"]["plddt"], 0.92)
         self.assertEqual(ns["trajectory_metrics"]["i_ptm"], 0.87)
 
+    def test_calculate_ipsae_preserves_exact_float32_reduction_order_and_rounding(self):
+        import numpy as np
+        from functions.ipsae_utils import calculate_ipsae
+
+        # Edge case 1: (1, 1) float32 rounding boundary (must match baseline 0.2127, not 0.2128)
+        pae_1x1 = np.array([[0.0, 12.0], [1.99844253, 0.0]], dtype=np.float32)
+        res_1x1 = calculate_ipsae(pae_1x1, 1, 1)
+        self.assertEqual(res_1x1["ipSAE"], 0.2127)
+        self.assertEqual(res_1x1["ipSAE_binder"], 0.2127)
+
+        # Edge case 2: 9x9 float32 (8, 1) with masked entry mid-row (must match baseline 0.1576, not 0.1577)
+        pae_9x9 = np.full((9, 9), 12.0, dtype=np.float32)
+        pae_9x9[8, :8] = np.array([1.8, 6.4, 12.0, 3.3, 3.9, 7.4, 0.9, 3.5], dtype=np.float32)
+        res_9x9 = calculate_ipsae(pae_9x9, 8, 1)
+        self.assertEqual(res_9x9["ipSAE"], 0.1576)
+        self.assertEqual(res_9x9["ipSAE_binder"], 0.1576)
+        self.assertEqual(res_9x9["ipSAE_target"], 0.0)
+        self.assertEqual(res_9x9["n0dom"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,12 +48,15 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import re
 import site
 import subprocess
+import sys
 import sysconfig
 import tempfile
+import threading
 import warnings
 
 import jax
@@ -65,6 +68,9 @@ _CUEQ_SELFTEST_OK: bool | None = None
 _CUDNN_SELFTEST_OK: bool | None = None
 _CUDA_ACTIVE_FLASH_BACKEND: str | None = None
 _CUDA_UNCHUNKED_MAX_LEN: int = 384
+_CUDA_VAL_UNCHUNKED_MAX_LEN: int | None = None
+_CUDA_GRAD_UNCHUNKED_EXPLICIT: bool = False
+_CUDA_VAL_UNCHUNKED_EXPLICIT: bool = False
 _SELFTEST_SCHEMA_VERSION = "v3"
 _DEFAULT_XLA_CACHE_MAX_BYTES = 4 * 1024 ** 3  # 4 GiB bounded LRU (engages filelock)
 
@@ -169,9 +175,28 @@ def _nvidia_driver_version() -> str | None:
         return None
 
 
+def _parse_valid_xla_mem_fraction() -> float | None:
+    """Parse XLA_*_MEM_FRACTION strictly in (0.0, 1.0], rejecting NaN/Inf/invalid values."""
+    frac_raw = (
+        os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION")
+        or os.environ.get("XLA_CLIENT_MEM_FRACTION")
+        or ""
+    ).strip()
+    if not frac_raw:
+        return None
+    try:
+        frac = float(frac_raw)
+    except ValueError:
+        return None
+    if not math.isfinite(frac) or not (0.0 < frac <= 1.0):
+        return None
+    return frac
+
+
 def _effective_gpu_vram_gib() -> float:
     """Estimate effective per-worker VRAM budget in allocator-capped GiB for device 0 (0.0 if unknown)."""
     total_gib = 0.0
+    free_gib: float | None = None
     from_jax_limit = False
     if _is_cuda_backend():
         try:
@@ -183,7 +208,7 @@ def _effective_gpu_vram_gib() -> float:
         except Exception:
             pass
     if total_gib <= 0.0:
-        cmd = ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
+        cmd = ["nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"]
         cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
         if cvd:
             first_dev = cvd.split(",", 1)[0].strip()
@@ -197,64 +222,77 @@ def _effective_gpu_vram_gib() -> float:
                 stderr=subprocess.DEVNULL,
             ).strip()
             if out:
-                total_gib = float(out.splitlines()[0].strip()) / 1024.0
+                first_line = out.splitlines()[0].strip()
+                parts = [p.strip() for p in first_line.split(",") if p.strip()]
+                if parts:
+                    parsed_total = float(parts[0]) / 1024.0
+                    if math.isfinite(parsed_total) and parsed_total > 0.0:
+                        total_gib = parsed_total
+                if len(parts) >= 2:
+                    parsed_free = float(parts[1]) / 1024.0
+                    if math.isfinite(parsed_free) and parsed_free >= 0.0:
+                        free_gib = parsed_free
         except Exception:
             total_gib = 0.0
-    if total_gib <= 0.0:
+    if not math.isfinite(total_gib) or total_gib <= 0.0:
         return 0.0
 
     # JAX's bytes_limit already reflects XLA_PYTHON_CLIENT_MEM_FRACTION; avoid double-discounting.
-    frac_raw = (
-        os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION")
-        or os.environ.get("XLA_CLIENT_MEM_FRACTION")
-        or ""
-    ).strip()
+    # Strictly validate the fraction before treating it as authoritative (reject NaN/Inf/<=0/>1).
+    frac = _parse_valid_xla_mem_fraction()
     if not from_jax_limit:
-        if frac_raw:
-            try:
-                frac = float(frac_raw)
-                if 0.0 < frac <= 1.0:
-                    total_gib = total_gib * frac
-            except ValueError:
-                pass
+        if frac is not None:
+            effective_gib = total_gib * frac
         else:
             alloc_kind = os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR", "").strip().lower()
             prealloc_off = _env_disabled("XLA_PYTHON_CLIENT_PREALLOCATE")
             if alloc_kind != "platform" and not prealloc_off:
-                total_gib = total_gib * 0.75
+                effective_gib = total_gib * 0.75
+            else:
+                effective_gib = total_gib
+        if free_gib is not None:
+            effective_gib = min(effective_gib, free_gib)
+    else:
+        effective_gib = total_gib
 
-    # When preallocation is off (or user bypassed fraction), divide by same-card co-tenants.
-    if not frac_raw:
+    # When no valid explicit per-worker fraction was set, divide by same-card co-tenants.
+    if frac is None:
         co_raw = (
             os.environ.get("BINDCRAFT_GPU_CO_TENANTS")
             or os.environ.get("BINDCRAFT_WORKERS_PER_GPU")
             or ""
         ).strip()
         if co_raw.isdigit() and int(co_raw) > 1:
-            total_gib = total_gib / float(int(co_raw))
-    return total_gib
+            effective_gib = effective_gib / float(int(co_raw))
+    return max(0.0, effective_gib)
 
 
-def _recommended_unchunked_max_len(effective_vram_gib: float) -> int:
+def _recommended_unchunked_max_len(effective_vram_gib: float, *, validation_only: bool = False) -> int:
     """Choose conservative unchunked length cap for O(N^2) cueq_tri_attn by allocator-capped GiB.
 
-    Delegates to the canonical pure-stdlib tier table in ``functions/contracts.py`` so
-    the multi-worker coordinator and CUDA worker runtime always agree identically.
+    Delegates through ``functions/cuda_policy.py`` to the canonical pure-stdlib tier
+    table in ``functions/contracts.py`` so the multi-worker coordinator and CUDA
+    worker runtime always agree identically.
     """
-    from .contracts import recommended_cuda_unchunked_max_len
-    return recommended_cuda_unchunked_max_len(effective_vram_gib)
+    from .cuda_policy import recommended_unchunked_max_len
+    return recommended_unchunked_max_len(effective_vram_gib, validation_only=validation_only)
 
 
-def _recommended_flash_chunk_size(total_len: int, effective_vram_gib: float) -> int:
+def _recommended_flash_chunk_size(total_len: int, effective_vram_gib: float, *, validation_only: bool = False) -> int:
     """Choose flash-compatible subbatch chunk size in {32, 64, 128} when N > effective_cap.
 
-    Delegates to the canonical pure-stdlib tier helper in ``functions/contracts.py``.
+    Delegates through ``functions/cuda_policy.py`` to ``functions/contracts.py``.
     """
-    from .contracts import recommended_cuda_flash_chunk_size
-    return recommended_cuda_flash_chunk_size(total_len, effective_vram_gib)
+    from .cuda_policy import recommended_flash_chunk_size
+    return recommended_flash_chunk_size(total_len, effective_vram_gib, validation_only=validation_only)
 
 
-def _select_cuda_flash_chunk_size(total_len: int, effective_vram_gib: float | None = None) -> int:
+def _select_cuda_flash_chunk_size(
+    total_len: int,
+    effective_vram_gib: float | None = None,
+    *,
+    validation_only: bool = False,
+) -> int:
     """Resolve flash-safe chunk size for N > effective_cap, honoring declared {32, 64, 128} overrides."""
     from .contracts import CUDA_FLASH_CHUNK_SIZES
 
@@ -273,7 +311,7 @@ def _select_cuda_flash_chunk_size(total_len: int, effective_vram_gib: float | No
             RuntimeWarning,
         )
     vram_gib = _effective_gpu_vram_gib() if effective_vram_gib is None else float(effective_vram_gib)
-    return _recommended_flash_chunk_size(total_len, vram_gib)
+    return _recommended_flash_chunk_size(total_len, vram_gib, validation_only=validation_only)
 
 
 def _nvidia_package_roots() -> list[str]:
@@ -371,9 +409,88 @@ def cuda_device_info() -> dict:
     return info
 
 
-def cuda_subbatch_threshold() -> int:
+def _is_cuda_unchunked_prep_installed() -> bool:
+    """Return True when `_cuda_prep_model` is installed on `colabdesign.af.prep._af_prep`."""
+    prep_mod = sys.modules.get("colabdesign.af.prep")
+    if prep_mod is None:
+        return False
+    cls = getattr(prep_mod, "_af_prep", None)
+    return bool(getattr(cls, "_fbc_cuda_unchunked_patched", False))
+
+
+def cuda_subbatch_threshold(*, validation_only: bool = False) -> int:
     """Return the active total-length threshold above which ColabDesign subbatching triggers."""
-    return _CUDA_UNCHUNKED_MAX_LEN
+    if (
+        _env_disabled("FREEBINDCRAFT_CUDA_FAST_KERNELS")
+        or _env_disabled("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP")
+        or _env_disabled("FREEBINDCRAFT_CUDA_FLASH_ATTN")
+        or _CUDA_ACTIVE_FLASH_BACKEND == "cudnn_tri_attn"
+    ):
+        return 384
+    from .cuda_policy import cuda_subbatch_threshold as _policy_threshold
+
+    cueq_active = _CUDA_ACTIVE_FLASH_BACKEND == "cueq_tri_attn"
+    prep_installed = _is_cuda_unchunked_prep_installed()
+
+    if cueq_active and prep_installed:
+        return _policy_threshold(
+            validation_only=validation_only,
+            active_unchunked_max_len=_CUDA_UNCHUNKED_MAX_LEN,
+            active_val_unchunked_max_len=_CUDA_VAL_UNCHUNKED_MAX_LEN,
+            val_cap_is_explicit=_CUDA_VAL_UNCHUNKED_EXPLICIT,
+            use_cueq_bf16=True,
+        )
+
+    # When unchunked prep IS installed without an active cuEq backend, `_cuda_prep_model`
+    # enforces the stock 384 cap regardless of programmatic overrides, so return 384 to
+    # keep lookup and prep strictly consistent. Only preserve compatibility with unit tests
+    # that mutate `_CUDA_UNCHUNKED_MAX_LEN > 384` directly without installing prep.
+    if not prep_installed and _CUDA_UNCHUNKED_MAX_LEN > 384:
+        return _policy_threshold(
+            validation_only=validation_only,
+            active_unchunked_max_len=_CUDA_UNCHUNKED_MAX_LEN,
+            active_val_unchunked_max_len=_CUDA_VAL_UNCHUNKED_MAX_LEN if _CUDA_VAL_UNCHUNKED_EXPLICIT else None,
+            val_cap_is_explicit=_CUDA_VAL_UNCHUNKED_EXPLICIT,
+            use_cueq_bf16=True,
+            environ={},
+        )
+    return 384
+
+
+def _cuda_subbatch_threshold(*, validation_only: bool = False) -> int:
+    """Resolve active CUDA subbatch threshold for design or validation model prep."""
+    return cuda_subbatch_threshold(validation_only=validation_only)
+
+
+def _get_global_config(cfg):
+    """Extract ``model.global_config`` from attribute-based or dict-like AF2 configs."""
+    if cfg is None:
+        return None
+    model_cfg = cfg.get("model") if isinstance(cfg, dict) else getattr(cfg, "model", None)
+    if model_cfg is None:
+        return None
+    if isinstance(model_cfg, dict):
+        return model_cfg.get("global_config")
+    return getattr(model_cfg, "global_config", None)
+
+
+def _stamp_cuda_global_config(cfg, *, subbatch_size: int | None, fbc_val_only: bool) -> None:
+    """Set ``subbatch_size`` and ``fbc_val_only`` on a deep-copied AF2 config."""
+    gc = _get_global_config(cfg)
+    if gc is None:
+        return
+    if isinstance(gc, dict):
+        gc["subbatch_size"] = subbatch_size
+        gc["fbc_val_only"] = bool(fbc_val_only)
+        return
+    unlocked = getattr(gc, "unlocked", None)
+    if callable(unlocked) and getattr(gc, "is_locked", False):
+        with unlocked():
+            gc.subbatch_size = subbatch_size
+            gc.fbc_val_only = bool(fbc_val_only)
+    else:
+        gc.subbatch_size = subbatch_size
+        gc.fbc_val_only = bool(fbc_val_only)
 
 
 def _pad_kv_multiple8(k, v, mask, bias):
@@ -1016,6 +1133,7 @@ def enable_cuda_tri_mul(*, require_cuda: bool = True) -> bool:
         return False
     from haiku._src import module as hk_module
     from colabdesign.af.alphafold.model import modules, common_modules, utils
+    from . import af2_kernels_pallas
 
     cls = getattr(modules, "TriangleMultiplication", None)
     if cls is None:
@@ -1040,6 +1158,11 @@ def enable_cuda_tri_mul(*, require_cuda: bool = True) -> bool:
         )
         if not use_fast:
             return orig_unbound(self, left_act, left_mask)
+
+        if af2_kernels_pallas.is_validation_only_config(gc):
+            val_tm_out = af2_kernels_pallas.run_validation_tri_mul(self, left_act, left_mask)
+            if val_tm_out is not None:
+                return val_tm_out
 
         n = int(left_act.shape[0])
         c_in = int(left_act.shape[-1])
@@ -1123,17 +1246,85 @@ def enable_cuda_fast_opm(max_nseq: int | None = None, *, require_cuda: bool = Tr
     return enable_fast_opm(max_nseq=max_nseq)
 
 
-def enable_cuda_unchunked_prep(max_len: int | None = None, *, require_cuda: bool = True) -> int:
-    """Keep ColabDesign subbatch_size=None up to `max_len` when O(N^2) cueq_tri_attn is active.
+class _NonValGradFnProxy:
+    """Lazy ``grad_fn`` proxy for ``validation_only=True`` models forcing ``fbc_val_only=False``.
+
+    Validation models build forward ``fn`` / ``prev_fn`` / ``runner`` with
+    ``fbc_val_only=True``. If any caller ever lowers or invokes ``grad_fn`` on a
+    validation-stamped model (even inside nested ``jax.jit`` where AD tracers
+    become ``DynamicJaxprTracer``), this proxy builds ``grad_fn`` lazily from a
+    deep-copied config stamped ``fbc_val_only=False`` so validation-only kernels
+    (such as ``val_cueq``) can NEVER enter ``grad_fn`` while adding zero extra
+    ``_get_model`` calls during normal validation.
+    """
+
+    _fbc_non_val_grad_proxy = True
+
+    def __init__(self, owner, base_cfg, grad_sb):
+        self._owner = owner
+        self._base_cfg = copy.deepcopy(base_cfg)
+        self._grad_sb = grad_sb
+        self._real_grad_fn = None
+        self._lock = threading.Lock()
+
+    def _resolve(self):
+        real = self._real_grad_fn
+        if real is not None:
+            return real
+        with self._lock:
+            real = self._real_grad_fn
+            if real is not None:
+                return real
+            cfg_grad_only = copy.deepcopy(self._base_cfg)
+            _stamp_cuda_global_config(
+                cfg_grad_only,
+                subbatch_size=self._grad_sb,
+                fbc_val_only=False,
+            )
+            real = self._owner._get_model(cfg_grad_only)["grad_fn"]
+            self._real_grad_fn = real
+            return real
+
+    def __call__(self, *args, **kwargs):
+        return self._resolve()(*args, **kwargs)
+
+    def lower(self, *args, **kwargs):
+        return self._resolve().lower(*args, **kwargs)
+
+    def trace(self, *args, **kwargs):
+        return self._resolve().trace(*args, **kwargs)
+
+    def _cache_size(self):
+        real = self._real_grad_fn
+        if real is None:
+            return 0
+        fn = getattr(real, "_cache_size", None)
+        return int(fn()) if callable(fn) else 0
+
+    def __getattr__(self, name):
+        return getattr(self._resolve(), name)
+
+
+def enable_cuda_unchunked_prep(
+    max_len: int | None = None,
+    *,
+    val_max_len: int | None = None,
+    require_cuda: bool = True,
+    force_install: bool = False,
+) -> int:
+    """Keep ColabDesign subbatch_size=None up to split grad/forward caps under O(N^2) cueq_tri_attn.
 
     Stock ColabDesign mutates the shared model config to `subbatch_size=4` whenever
     `sum(self._lengths) > 384`, chunking both `fn` and `grad_fn` because RunModel
     holds `cfg` by reference and traces lazily. Under O(N^2) `cueq_tri_attn`,
-    unchunked CA2 (`N=406`) peaks at ~13.8 GiB full-workflow VRAM (6.4 GiB single
-    grad step), so raising the cutoff dynamically by GPU VRAM budget eliminates
-    100+ scan iterations while keeping 16–24 GB cards and packed workers safe.
+    gradient caps scale by effective BFC VRAM (384/512/768/1024/1280) while
+    forward-only caps scale higher (640/1024/1280/1536/2048) because forward peak
+    VRAM is 4-6x lower than gradient peak. In the split band
+    (`grad_cap < total_len <= val_cap`), design models build `grad_fn` with
+    Flash-safe chunks while building forward `fn`/`prev_fn` (Stage 4 semigreedy)
+    unchunked (`subbatch_size=None`).
     """
-    global _CUDA_UNCHUNKED_MAX_LEN
+    global _CUDA_UNCHUNKED_MAX_LEN, _CUDA_VAL_UNCHUNKED_MAX_LEN, _CUDA_GRAD_UNCHUNKED_EXPLICIT, _CUDA_VAL_UNCHUNKED_EXPLICIT
     if require_cuda and not _is_cuda_backend():
         return _CUDA_UNCHUNKED_MAX_LEN
 
@@ -1145,59 +1336,121 @@ def enable_cuda_unchunked_prep(max_len: int | None = None, *, require_cuda: bool
     if getattr(cls, "_fbc_cuda_unchunked_patched", False):
         return _CUDA_UNCHUNKED_MAX_LEN
 
-    if max_len is None:
-        raw = os.environ.get("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN", "").strip()
-        if raw:
-            try:
-                max_len = int(raw)
-            except ValueError:
-                max_len = _recommended_unchunked_max_len(_effective_gpu_vram_gib())
-        else:
-            max_len = _recommended_unchunked_max_len(_effective_gpu_vram_gib())
-    max_len = max(384, int(max_len))
-    if max_len <= 384 and _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS"):
+    from .cuda_policy import resolve_unchunked_caps
+
+    vram_gib = _effective_gpu_vram_gib() if max_len is None else 0.0
+    grad_cap, val_cap = resolve_unchunked_caps(
+        vram_gib,
+        max_len=max_len,
+        val_max_len=val_max_len,
+    )
+    effective_val_cap = grad_cap if val_cap is None else val_cap
+    if (
+        not force_install
+        and grad_cap <= 384
+        and effective_val_cap <= 384
+        and _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS")
+    ):
         return 384
 
     def _cuda_prep_model(self, **kwargs):
-        use_cueq_bf16 = (
-            _CUDA_ACTIVE_FLASH_BACKEND == "cueq_tri_attn"
-            and bool(getattr(self._cfg.model.global_config, "bfloat16", False))
+        validation_only = bool(kwargs.pop("validation_only", False))
+        gc_cur = _get_global_config(self._cfg)
+        is_bf16 = (
+            bool(gc_cur.get("bfloat16", False))
+            if isinstance(gc_cur, dict)
+            else bool(getattr(gc_cur, "bfloat16", False))
         )
-        effective_cap = _CUDA_UNCHUNKED_MAX_LEN if use_cueq_bf16 else 384
+        use_cueq_bf16 = _CUDA_ACTIVE_FLASH_BACKEND == "cueq_tri_attn" and is_bf16
+        flash_chunks_on = use_cueq_bf16 and not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS")
         total_len = int(sum(self._lengths))
-        if total_len > effective_cap:
-            if use_cueq_bf16 and not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS"):
-                desired_sb: int | None = _select_cuda_flash_chunk_size(total_len)
+
+        if validation_only:
+            effective_cap = _cuda_subbatch_threshold(validation_only=True) if use_cueq_bf16 else 384
+            if total_len > effective_cap:
+                grad_sb: int | None = (
+                    _select_cuda_flash_chunk_size(total_len, validation_only=True)
+                    if flash_chunks_on
+                    else 4
+                )
             else:
-                desired_sb = 4
+                grad_sb = None
+            fwd_sb: int | None = grad_sb
         else:
-            desired_sb = None
+            # Resolve forward and gradient caps independently so an explicit lower val_cap
+            # (e.g. grad_cap=1024, val_cap=384 at N=700) still chunks fn/prev_fn.
+            # Query validation_only=True first so the final threshold call records validation_only=False.
+            val_cap_cur = _cuda_subbatch_threshold(validation_only=True) if use_cueq_bf16 else 384
+            grad_cap_cur = _cuda_subbatch_threshold(validation_only=False) if use_cueq_bf16 else 384
+            if total_len <= grad_cap_cur:
+                grad_sb = None
+            else:
+                grad_sb = (
+                    _select_cuda_flash_chunk_size(total_len, validation_only=False)
+                    if flash_chunks_on
+                    else 4
+                )
+            if not use_cueq_bf16:
+                fwd_sb = None if total_len <= 384 else 4
+            elif total_len > grad_cap_cur and not flash_chunks_on:
+                # When FREEBINDCRAFT_CUDA_FLASH_CHUNKS=0, keep design models conservatively
+                # at stock subbatch_size=4 above grad_cap (no surprise split-band Flash dispatch).
+                fwd_sb = 4
+            elif total_len <= val_cap_cur:
+                fwd_sb = None
+            else:
+                fwd_sb = (
+                    _select_cuda_flash_chunk_size(total_len, validation_only=True)
+                    if flash_chunks_on
+                    else 4
+                )
 
         needs_rebuild = (
             not hasattr(self, "_model")
             or self._cfg != self._model["runner"].config
-            or getattr(self, "_fbc_cuda_subbatch_size", "unset") != desired_sb
+            or getattr(self, "_fbc_cuda_subbatch_size", "unset") != grad_sb
+            or getattr(self, "_fbc_cuda_fwd_subbatch_size", "unset") != fwd_sb
+            or getattr(self, "_fbc_cuda_validation_only", "unset") != validation_only
         )
         if needs_rebuild:
             # Never mutate ColabDesign's shared global CONFIG_MULTIMER singleton in place,
-            # and build the full callable set (fn, grad_fn, prev_fn) cleanly from the final
-            # private config so policy transitions on reused model objects never drift.
-            cfg = copy.deepcopy(self._cfg)
-            cfg.model.global_config.subbatch_size = desired_sb
-            prepared = self._get_model(cfg)
+            # and build callables cleanly from private deep-copied configs so policy
+            # transitions and split fwd/grad subbatching never alias or drift.
+            base_cfg = self._cfg
+            cfg_grad = copy.deepcopy(base_cfg)
+            _stamp_cuda_global_config(cfg_grad, subbatch_size=grad_sb, fbc_val_only=validation_only)
+            prepared = self._get_model(cfg_grad)
+            if fwd_sb != grad_sb:
+                cfg_fwd = copy.deepcopy(base_cfg)
+                _stamp_cuda_global_config(cfg_fwd, subbatch_size=fwd_sb, fbc_val_only=validation_only)
+                prepared_fwd = self._get_model(cfg_fwd)
+                if "fn" in prepared_fwd:
+                    prepared["fn"] = prepared_fwd["fn"]
+                if "prev_fn" in prepared_fwd:
+                    prepared["prev_fn"] = prepared_fwd["prev_fn"]
+                if "runner" in prepared_fwd:
+                    prepared["_fbc_fwd_runner"] = prepared_fwd["runner"]
+            if validation_only and callable(prepared.get("grad_fn")):
+                prepared["grad_fn"] = _NonValGradFnProxy(self, base_cfg, grad_sb)
             if "prev_fn" in prepared:
                 prepared["_fbc_prev_fn_compiled"] = False
             prepared.pop("_fbc_fori_predict_cache", None)
-            self._cfg = cfg
+            prepared.pop("_fbc_single_trunk_scan_cache", None)
+            self._cfg = cfg_grad
             self._model = prepared
-            self._fbc_cuda_subbatch_size = desired_sb
+            self._fbc_cuda_subbatch_size = grad_sb
+            self._fbc_cuda_fwd_subbatch_size = fwd_sb
+            self._fbc_cuda_validation_only = validation_only
         self._opt = af_prep.copy_dict(self.opt)
         self.restart(**kwargs)
 
     cls._prep_model = _cuda_prep_model
     cls._fbc_cuda_unchunked_patched = True
-    _CUDA_UNCHUNKED_MAX_LEN = max_len
-    return max_len
+    _CUDA_UNCHUNKED_MAX_LEN = grad_cap
+    _CUDA_VAL_UNCHUNKED_MAX_LEN = val_cap
+    _CUDA_GRAD_UNCHUNKED_EXPLICIT = max_len is not None
+    _CUDA_VAL_UNCHUNKED_EXPLICIT = val_max_len is not None
+    return grad_cap
 
 
 def _disable_jax_compilation_cache() -> None:
@@ -1339,6 +1592,10 @@ def enable_cuda_fast_kernels() -> dict:
         enabled["xla_cache"] = True
 
     if _env_disabled("FREEBINDCRAFT_CUDA_FAST_KERNELS"):
+        from . import af2_kernels_pallas, val_scan
+
+        af2_kernels_pallas.reset_pallas_validation_state()
+        val_scan.set_val_single_trunk_scan_active(False)
         return enabled
 
     flash_backend = None
@@ -1367,16 +1624,35 @@ def enable_cuda_fast_kernels() -> dict:
 
     # Only raise ColabDesign's subbatch threshold or enable flash-safe chunks under true
     # O(N^2) cuEquivariance; JAX's cuDNN wrapper broadcasts [N, H, N, N] biases, so keep
-    # stock 384 / subbatch_size=4 under cuDNN.
+    # stock 384 / subbatch_size=4 under cuDNN. Always install `_cuda_prep_model` on CUDA
+    # (at stock 384/384 caps when cuEq is inactive) so `fbc_val_only` role stamping works
+    # independently of FlashAttention / unchunked-prep toggles.
+    prep_installed = False
     if flash_backend == "cueq_tri_attn":
         if not _env_disabled("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP"):
-            max_len = enable_cuda_unchunked_prep()
+            max_len = enable_cuda_unchunked_prep(force_install=True)
+            prep_installed = True
             if max_len > 384:
                 enabled["unchunked_prep"] = max_len
             if not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS"):
                 enabled["flash_chunks"] = True
         elif not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS"):
-            enable_cuda_unchunked_prep(max_len=384)
+            enable_cuda_unchunked_prep(max_len=384, force_install=True)
+            prep_installed = True
             enabled["flash_chunks"] = True
+    if not prep_installed:
+        enable_cuda_unchunked_prep(max_len=384, val_max_len=384, force_install=True)
+
+    from . import af2_kernels_pallas, val_scan
+
+    if val_scan.enable_val_single_trunk_scan(require_cuda=True):
+        enabled["val_scan"] = True
+
+    val_enabled = af2_kernels_pallas.enable_pallas_validation_kernels(
+        require_cuda=True,
+        tri_mul_hook_active=bool(enabled.get("tri_mul")),
+    )
+    if val_enabled:
+        enabled.update(val_enabled)
 
     return enabled

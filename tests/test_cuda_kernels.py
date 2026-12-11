@@ -36,6 +36,7 @@ def _snapshot_cuda_patch_state():
     """Capture all mutable global state touched by functions/cuda_utils.py."""
     from colabdesign.af import prep as af_prep
     from colabdesign.af.alphafold.model import modules
+    from functions import af2_kernels_pallas, val_scan
     from functions.af2_graph_patches import snapshot_af2_graph_patch_state
 
     return {
@@ -46,9 +47,14 @@ def _snapshot_cuda_patch_state():
         "tm_call": modules.TriangleMultiplication.__call__,
         "tm_flag": getattr(modules.TriangleMultiplication, "_fbc_cuda_tm_patched", None),
         "af2_graph_snap": snapshot_af2_graph_patch_state(),
+        "val_scan_snap": val_scan.snapshot_val_scan_state(),
+        "val_pallas_snap": af2_kernels_pallas.snapshot_pallas_validation_state(),
         "prep_fn": af_prep._af_prep._prep_model,
         "prep_flag": getattr(af_prep._af_prep, "_fbc_cuda_unchunked_patched", None),
         "unchunked_max": cuda_utils._CUDA_UNCHUNKED_MAX_LEN,
+        "val_unchunked_max": cuda_utils._CUDA_VAL_UNCHUNKED_MAX_LEN,
+        "grad_unchunked_explicit": cuda_utils._CUDA_GRAD_UNCHUNKED_EXPLICIT,
+        "val_unchunked_explicit": cuda_utils._CUDA_VAL_UNCHUNKED_EXPLICIT,
         "active_flash": cuda_utils._CUDA_ACTIVE_FLASH_BACKEND,
         "cueq_ok": cuda_utils._CUEQ_SELFTEST_OK,
         "cudnn_ok": cuda_utils._CUDNN_SELFTEST_OK,
@@ -64,6 +70,7 @@ def _restore_cuda_patch_state(snap):
     """Restore all mutable global state captured by _snapshot_cuda_patch_state."""
     from colabdesign.af import prep as af_prep
     from colabdesign.af.alphafold.model import modules
+    from functions import af2_kernels_pallas, val_scan
     from functions.af2_graph_patches import restore_af2_graph_patch_state
 
     modules.Attention.__call__ = snap["attn_call"]
@@ -88,6 +95,10 @@ def _restore_cuda_patch_state(snap):
         modules.TriangleMultiplication._fbc_cuda_tm_patched = snap["tm_flag"]
 
     restore_af2_graph_patch_state(snap["af2_graph_snap"])
+    if "val_scan_snap" in snap:
+        val_scan.restore_val_scan_state(snap["val_scan_snap"])
+    if "val_pallas_snap" in snap:
+        af2_kernels_pallas.restore_pallas_validation_state(snap["val_pallas_snap"])
 
     af_prep._af_prep._prep_model = snap["prep_fn"]
     if snap["prep_flag"] is None:
@@ -97,6 +108,9 @@ def _restore_cuda_patch_state(snap):
         af_prep._af_prep._fbc_cuda_unchunked_patched = snap["prep_flag"]
 
     cuda_utils._CUDA_UNCHUNKED_MAX_LEN = snap["unchunked_max"]
+    cuda_utils._CUDA_VAL_UNCHUNKED_MAX_LEN = snap["val_unchunked_max"]
+    cuda_utils._CUDA_GRAD_UNCHUNKED_EXPLICIT = snap["grad_unchunked_explicit"]
+    cuda_utils._CUDA_VAL_UNCHUNKED_EXPLICIT = snap["val_unchunked_explicit"]
     cuda_utils._CUDA_ACTIVE_FLASH_BACKEND = snap["active_flash"]
     cuda_utils._CUEQ_SELFTEST_OK = snap["cueq_ok"]
     cuda_utils._CUDNN_SELFTEST_OK = snap["cudnn_ok"]
@@ -551,8 +565,10 @@ class CudaUtilsPortableTest(unittest.TestCase):
         cls = af_prep._af_prep
         got = cuda_utils.enable_cuda_unchunked_prep(max_len=512, require_cuda=False)
         self.assertEqual(got, 512)
-        self.assertEqual(cuda_utils.cuda_subbatch_threshold(), 512)
+        # Without an active cuEq backend, prep enforces stock 384 so lookup must match.
+        self.assertEqual(cuda_utils.cuda_subbatch_threshold(), 384)
         cuda_utils._CUDA_ACTIVE_FLASH_BACKEND = "cueq_tri_attn"
+        self.assertEqual(cuda_utils.cuda_subbatch_threshold(), 512)
 
         class _GC:
             def __init__(self, bf16=True):

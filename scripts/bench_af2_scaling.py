@@ -1045,12 +1045,26 @@ def _plan_worker_envs(
             frac = float(w.get("memory_fraction") or 0.0)
             if frac > 0:
                 _dw.set_xla_mem_fraction_env(env, frac)
+            had_user_grad_cap = _dw._env_has_nonempty(os.environ, "FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN")
+            has_user_val_cap = (
+                _dw._env_has_nonempty(os.environ, "BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN")
+                or _dw._env_has_nonempty(os.environ, "FREEBINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN")
+            )
             if override_unchunked_cap is not None:
                 env["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"] = str(int(override_unchunked_cap))
-            elif w.get("unchunked_max_len"):
-                env["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"] = str(int(w["unchunked_max_len"]))
-            else:
-                env.pop("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN", None)
+                if not has_user_val_cap:
+                    env.pop("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", None)
+                    env.pop("FREEBINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", None)
+            elif not had_user_grad_cap:
+                if w.get("unchunked_max_len"):
+                    env["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"] = str(int(w["unchunked_max_len"]))
+                else:
+                    env.pop("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN", None)
+                if not has_user_val_cap:
+                    if w.get("val_unchunked_max_len"):
+                        env["BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN"] = str(int(w["val_unchunked_max_len"]))
+                    else:
+                        env.pop("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", None)
         envs.append(env)
     return True, envs, meta
 

@@ -317,8 +317,89 @@ class CheckpointTests(unittest.TestCase):
             self.assertNotEqual(identity, module.scheduling_identity(updated, advanced, filters))
         self.assertEqual(identity, module.scheduling_identity(dict(target, design_path='moved'),
                                                                {'weights':1}, {'threshold':2}))
+        # Presentation-only plot/animation flags must not perturb scheduling identity.
+        for p_flag in (True, False):
+            for a_flag in (True, False):
+                self.assertEqual(
+                    identity,
+                    module.scheduling_identity(
+                        target,
+                        {'weights': 1, 'save_design_trajectory_plots': p_flag, 'save_design_animations': a_flag},
+                        {'threshold': 2},
+                    ),
+                )
         pdb.write_text('other')
         self.assertNotEqual(identity, module.scheduling_identity(target, {'weights':1}, {'threshold':2}))
+
+    def test_resumes_pre_media_default_flip_checkpoints_without_warning(self):
+        pdb = Path(self.tmp.name) / 'target_media.pdb'
+        pdb.write_text('ATOM      1  CA  ALA A   1       0.000   0.000   0.000\n')
+        target = {'starting_pdb': str(pdb), 'lengths': [65, 200], 'number_of_final_designs': 20,
+                  'design_path': str(self.tmp.name), 'chains': 'A'}
+        old_adv = {'weights': 1, 'save_design_trajectory_plots': True, 'save_design_animations': True}
+        new_adv = {'weights': 1, 'save_design_trajectory_plots': False, 'save_design_animations': False}
+        filters = {'threshold': 2}
+
+        # 1. Single-worker pre-media-exclusion v4 checkpoint (hashed with plots=True, animations=True)
+        pre_media_single = module._scheduling_identity_with_excluded_keys(
+            target, old_adv, filters,
+            excluded_advanced_keys=module._BASE_OPERATIONAL_ADVANCED_KEYS,
+        )
+        new_single = module.scheduling_identity(target, new_adv, filters)
+        self.assertNotEqual(pre_media_single, new_single)
+        legacy_single = module.legacy_scheduling_identities(target, new_adv, filters)
+        self.assertIn(pre_media_single, legacy_single)
+        self.assertIn(module.legacy_scheduling_identity(target, old_adv, filters), legacy_single)
+
+        ckpt_single = Path(self.tmp.name) / 'single.ckpt.json'
+        c0 = Checkpoint(ckpt_single, pre_media_single, 65, 200, 20, None, set())
+        length0 = c0.scheduler.next_length(20)
+        c0.begin_attempt(f'D_l{length0}_s1', set())
+        c0.finish_attempt(set())
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            resumed = Checkpoint(
+                ckpt_single, new_single, 65, 200, 20, None, set(),
+                legacy_identities=legacy_single,
+            )
+        self.assertEqual(caught, [])
+        self.assertEqual(sum(b.attempted for b in resumed.scheduler.bins), 1)
+        self.assertEqual(json.loads(ckpt_single.read_text())['identity'], new_single)
+
+        # 2. Multi-worker pre-media-exclusion v4 checkpoint (worker_id=0, worker_count=2)
+        pre_media_worker = module._scheduling_identity_with_excluded_keys(
+            target, old_adv, filters,
+            excluded_advanced_keys=module._BASE_OPERATIONAL_ADVANCED_KEYS,
+            worker_id=0, worker_count=2, bin_count=4,
+        )
+        new_worker = module.scheduling_identity(
+            target, new_adv, filters, worker_id=0, worker_count=2, bin_count=4,
+        )
+        legacy_worker = module.legacy_scheduling_identities(
+            target, new_adv, filters, worker_id=0, worker_count=2, bin_count=4,
+        )
+        self.assertIn(pre_media_worker, legacy_worker)
+
+        ckpt_worker = Path(self.tmp.name) / 'worker0.ckpt.json'
+        cw0 = Checkpoint(
+            ckpt_worker, pre_media_worker, 65, 200, 20, None, set(),
+            shared_output=True, worker_id=0, worker_count=2, bin_count=4,
+        )
+        lw0 = cw0.scheduler.next_length(20)
+        cw0.begin_attempt(f'D_l{lw0}_s1', set())
+        cw0.finish_attempt(set())
+
+        with warnings.catch_warnings(record=True) as caught_w:
+            warnings.simplefilter('always')
+            resumed_w = Checkpoint(
+                ckpt_worker, new_worker, 65, 200, 20, None, set(),
+                shared_output=True, worker_id=0, worker_count=2, bin_count=4,
+                legacy_identities=legacy_worker,
+            )
+        self.assertEqual(caught_w, [])
+        self.assertEqual(sum(b.attempted for b in resumed_w.scheduler.bins), 1)
+        self.assertEqual(json.loads(ckpt_worker.read_text())['identity'], new_worker)
 
     def test_legacy_or_corrupt_state_starts_fresh_conservatively(self):
         self.accepted.add('old_mpnn1_model1.pdb')

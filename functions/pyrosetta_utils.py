@@ -347,10 +347,8 @@ def unaligned_rmsd(reference_pdb, align_pdb, reference_chain_id, align_chain_id,
 
     return round(rmsd, 2)
 
-def pr_relax(pdb_file, relaxed_pdb_path, use_pyrosetta=True, backend=None):
-    """
-    Relax PDB structure using PyRosetta FastRelax, tmol FastRelax, or OpenMM.
-    """
+def _pr_relax_with_scoring_backend(pdb_file, relaxed_pdb_path, use_pyrosetta=True, backend=None):
+    """Relax a PDB using the active scoring backend (PyRosetta, tmol, or OpenMM)."""
     resolved_backend = resolve_scoring_backend(use_pyrosetta=use_pyrosetta, backend=backend)
     if resolved_backend == "pyrosetta":
         _require_pyrosetta()
@@ -412,14 +410,49 @@ def pr_relax(pdb_file, relaxed_pdb_path, use_pyrosetta=True, backend=None):
         alt.openmm_relax_subprocess(pdb_file, relaxed_pdb_path, use_gpu_relax=openmm_gpu)
 
 
-def pr_relax_batch(pdb_pairs, use_pyrosetta=True, backend=None):
-    """Relax multiple ``(input_pdb, output_pdb)`` structures, batching when tmol is selected."""
-    pairs = list(pdb_pairs)
-    if not pairs:
-        return
+def pr_relax(pdb_file, relaxed_pdb_path, use_pyrosetta=True, backend=None, *, relax_backend=None):
+    """
+    Relax PDB structure using PyRosetta FastRelax, tmol FastRelax, OpenMM,
+    or an orthogonal relax backend routed via ``functions/relax_backends.py``.
+    """
+    from .relax_backends import dispatch_relax
+
+    return dispatch_relax(
+        pdb_file,
+        relaxed_pdb_path,
+        use_pyrosetta=use_pyrosetta,
+        backend=backend,
+        relax_backend=relax_backend,
+        fallback_fn=_pr_relax_with_scoring_backend,
+    )
+
+
+def _pr_relax_batch_with_scoring_backend(pairs, use_pyrosetta=True, backend=None):
     resolved_backend = resolve_scoring_backend(use_pyrosetta=use_pyrosetta, backend=backend)
     if resolved_backend == "tmol" and len(pairs) >= 2:
         tmol_utils.tmol_relax_batch_subprocess(pairs)
         return
     for pdb_file, relaxed_pdb_path in pairs:
-        pr_relax(pdb_file, relaxed_pdb_path, use_pyrosetta=use_pyrosetta, backend=backend)
+        pr_relax(
+            pdb_file,
+            relaxed_pdb_path,
+            use_pyrosetta=use_pyrosetta,
+            backend=backend,
+            relax_backend="backend",
+        )
+
+
+def pr_relax_batch(pdb_pairs, use_pyrosetta=True, backend=None, *, relax_backend=None):
+    """Relax multiple ``(input_pdb, output_pdb)`` structures, batching when tmol is selected."""
+    pairs = list(pdb_pairs)
+    if not pairs:
+        return
+    from .relax_backends import dispatch_relax_batch
+
+    return dispatch_relax_batch(
+        pairs,
+        use_pyrosetta=use_pyrosetta,
+        backend=backend,
+        relax_backend=relax_backend,
+        fallback_batch_fn=_pr_relax_batch_with_scoring_backend,
+    )

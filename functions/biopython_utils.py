@@ -6,8 +6,10 @@
 ################ BioPython functions
 ####################################
 ### Import dependencies
+import hashlib
 import os
 import re
+import shutil
 import stat
 import string
 import math
@@ -27,6 +29,100 @@ from .logging_utils import vprint
 
 # Global cache for DSSP results to reduce redundant calculations
 _dssp_cache = {}
+
+
+def _resolve_dssp_executable(dssp_path):
+    """Resolve ``dssp_path`` to a real filesystem executable path, or ``None`` if unresolved."""
+    if dssp_path is None:
+        return None
+    try:
+        raw = os.fspath(dssp_path)
+    except TypeError:
+        return None
+    if isinstance(raw, bytes):
+        try:
+            raw = os.fsdecode(raw)
+        except Exception:
+            return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if os.path.isfile(text):
+        return os.path.realpath(text)
+    resolved = shutil.which(text)
+    if resolved and os.path.isfile(resolved):
+        return os.path.realpath(resolved)
+    return None
+
+
+def _dssp_binary_identity(dssp_path):
+    """Normalize ``dssp_path`` into a replacement-sensitive executable identity for ``_dssp_cache`` keys.
+
+    Includes resolved realpath, device/inode/size/mtime/ctime, and a SHA-256 content
+    digest so in-place replacement (even preserving size and mtime) invalidates the cache.
+    """
+    if dssp_path is None:
+        return ""
+    try:
+        raw = os.fspath(dssp_path)
+    except TypeError:
+        return str(dssp_path)
+    if isinstance(raw, bytes):
+        try:
+            raw = os.fsdecode(raw)
+        except Exception:
+            return repr(raw)
+    text = str(raw).strip()
+    if not text:
+        return ""
+    real = _resolve_dssp_executable(text)
+    if real is not None:
+        try:
+            st = os.stat(real)
+            digest = hashlib.sha256()
+            with open(real, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    digest.update(chunk)
+            return (
+                real,
+                int(st.st_dev),
+                int(st.st_ino),
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                int(st.st_ctime_ns),
+                digest.hexdigest(),
+            )
+        except OSError:
+            return real
+    return text
+
+
+def _dssp_cache_key(pdb_file, dssp_path=None):
+    """Build a content-addressed cache key anchored to PDB content/stat and DSSP binary identity."""
+    dssp_id = _dssp_binary_identity(dssp_path) if dssp_path is not None else None
+    try:
+        path_str = os.fspath(pdb_file)
+    except TypeError:
+        return (pdb_file, dssp_id) if dssp_id is not None else pdb_file
+    if isinstance(path_str, bytes):
+        try:
+            path_str = os.fsdecode(path_str)
+        except Exception:
+            return (pdb_file, dssp_id) if dssp_id is not None else pdb_file
+    if isinstance(path_str, str) and os.path.isfile(path_str):
+        try:
+            abs_path = os.path.abspath(path_str)
+            st = os.stat(abs_path)
+            digest = hashlib.sha256()
+            with open(abs_path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    digest.update(chunk)
+            if dssp_id is not None:
+                return (abs_path, int(st.st_size), int(st.st_mtime_ns), digest.hexdigest(), dssp_id)
+            return (abs_path, int(st.st_size), int(st.st_mtime_ns), digest.hexdigest())
+        except OSError:
+            return (pdb_file, dssp_id) if dssp_id is not None else pdb_file
+    return (pdb_file, dssp_id) if dssp_id is not None else pdb_file
 
 def _run_dssp(model, pdb_file, dssp_path):
     """Keep DSSP diagnostics except its harmless PDB format probe on success."""
@@ -52,14 +148,28 @@ def _run_dssp(model, pdb_file, dssp_path):
                 warnings.warn_explicit(notice.message, notice.category,
                                        notice.filename, notice.lineno)
 
-def safe_dssp_calculation(model, pdb_file, dssp_path, max_retries=3):
+def safe_dssp_calculation(model, pdb_file, dssp_path, max_retries=3, *, cache_failure=True):
     """
     Safely calculate DSSP with proper subprocess cleanup and retry logic.
-    Uses caching to avoid redundant calculations on the same file.
+    Uses caching to avoid redundant calculations on the same file and DSSP binary.
+    Pass ``cache_failure=False`` for speculative background/prewarm calls so transient
+    failures never poison foreground ``calc_ss_percentage`` retries.
     Returns DSSP object or None if all attempts fail.
     """
-    # Create a cache key based on the PDB file path
-    cache_key = pdb_file
+    # Resolve configured executable explicitly before calling Biopython DSSP so generic
+    # aliases (e.g. "dssp" when only "mkdssp" is on PATH) never get silently substituted
+    # inside Biopython and cached under the unresolved alias name.
+    resolved_primary = _resolve_dssp_executable(dssp_path)
+    if resolved_primary is not None:
+        effective_primary = resolved_primary
+    elif isinstance(dssp_path, str) and dssp_path.strip() in ("dssp", "mkdssp"):
+        alt_resolved = _resolve_dssp_executable("mkdssp") or _resolve_dssp_executable("dssp")
+        effective_primary = alt_resolved if alt_resolved is not None else dssp_path
+    else:
+        effective_primary = dssp_path
+
+    # Create a cache key anchored to file content/stat and resolved DSSP binary identity
+    cache_key = _dssp_cache_key(pdb_file, effective_primary)
     
     # Check if we already have this result cached
     if cache_key in _dssp_cache:
@@ -68,32 +178,43 @@ def safe_dssp_calculation(model, pdb_file, dssp_path, max_retries=3):
     for attempt in range(max_retries):
         dssp = None
         try:
-            # Ensure provided dssp_path is executable if it is a file path
-            if isinstance(dssp_path, str) and os.path.isfile(dssp_path):
+            # Ensure provided executable is executable if it is a file path
+            if isinstance(effective_primary, str) and os.path.isfile(effective_primary):
                 try:
-                    if not os.access(dssp_path, os.X_OK):
-                        st = os.stat(dssp_path)
-                        os.chmod(dssp_path, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    if not os.access(effective_primary, os.X_OK):
+                        st = os.stat(effective_primary)
+                        os.chmod(effective_primary, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                 except Exception:
                     pass
 
-            # Primary attempt with configured path
+            # Primary attempt with explicitly resolved executable
+            executed_cmd = effective_primary
             try:
-                dssp = _run_dssp(model, pdb_file, dssp_path)
+                dssp = _run_dssp(model, pdb_file, effective_primary)
             except Exception as primary_error:
                 # Fallback to system-installed mkdssp/dssp if available on PATH
                 last_error = primary_error
                 for alt_cmd in ("mkdssp", "dssp"):
+                    alt_target = _resolve_dssp_executable(alt_cmd)
+                    if not alt_target or alt_target == effective_primary:
+                        continue
+                    alt_key = _dssp_cache_key(pdb_file, alt_target)
+                    if alt_key in _dssp_cache and _dssp_cache[alt_key] is not None:
+                        return _dssp_cache[alt_key]
                     try:
-                        dssp = _run_dssp(model, pdb_file, alt_cmd)
+                        dssp = _run_dssp(model, pdb_file, alt_target)
+                        executed_cmd = alt_target
                         last_error = None
                         break
                     except Exception as e_alt:
                         last_error = e_alt
                 if dssp is None and last_error is not None:
                     raise last_error
-            # Cache the successful result
-            _dssp_cache[cache_key] = dssp
+            # Cache the successful result under the actually executed binary's identity
+            executed_key = (
+                cache_key if executed_cmd == effective_primary else _dssp_cache_key(pdb_file, executed_cmd)
+            )
+            _dssp_cache[executed_key] = dssp
             return dssp
         except Exception as e:
             if attempt < max_retries - 1:
@@ -101,8 +222,9 @@ def safe_dssp_calculation(model, pdb_file, dssp_path, max_retries=3):
                 gc.collect()  # Force cleanup before retry
             else:
                 vprint(f"DSSP calculation failed after {max_retries} attempts for {pdb_file}: {e}")
-                # Cache the failure to avoid repeated attempts
-                _dssp_cache[cache_key] = None
+                # Cache the failure only for foreground calls (never speculative prewarms)
+                if cache_failure:
+                    _dssp_cache[cache_key] = None
                 return None
         finally:
             # Ensure any partial DSSP objects are cleaned up

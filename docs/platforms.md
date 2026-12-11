@@ -129,6 +129,43 @@ Two workers can overlap CPU relaxation and GPU design, but sharing a saturated G
 on CUDA and 0.75 on Metal. Metal clamps explicit caps to 0.90. The cap covers all workers
 on the device. On unified-memory Macs, other applications also consume that budget.
 
+### NVIDIA CUDA MPS
+
+On dedicated flagship Hopper and Blackwell GPUs (`>= 70 GiB` effective VRAM, compute capability
+`>= 9.0`, `>= 120` SMs — e.g. RTX PRO 6000, H200, B200), starting NVIDIA Multi-Process Service
+(MPS) removes multi-context switching overhead when running `--workers-per-gpu auto` with default
+`tmol` and `cuEquivariance` fast kernels. When verified MPS coverage is active, `auto` expands
+packing to **`k=3` for `N <= 160`** and **`k=2` for `N <= 224`**, adding `+44%` to `+112%`
+steady-state throughput over a single worker on the same card (while keeping `N >= 400` saturated
+targets at `k=1` and withholding `auto` MPS uplift from opt-in `omm-cuda` relax overrides, which
+can still request explicit `--workers-per-gpu N`).
+
+On native Linux (same user as `bindcraft.py`):
+
+```bash
+export CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps
+export CUDA_MPS_LOG_DIRECTORY=/tmp/nvidia-mps-log
+nvidia-cuda-mps-control -d
+python bindcraft.py --settings settings_target/my_target.json --backend tmol --workers-per-gpu auto
+# When finished:
+echo quit | nvidia-cuda-mps-control
+```
+
+Inside Docker, start the MPS daemon on the host first and share host IPC plus the MPS pipe directory:
+
+```bash
+docker run --rm --gpus all --ipc=host --ulimit nofile=65536:65536 \
+  -v /tmp/nvidia-mps:/tmp/nvidia-mps \
+  -v "$PWD/inputs:/inputs:ro" -v "$PWD/bindcraft_out:/outputs" freebindcraft:gpu \
+  python bindcraft.py --settings /inputs/target.json --backend tmol --workers-per-gpu auto
+```
+
+MPS detection is strictly fail-closed per GPU: FreeBindCraft requires a responsive
+`nvidia-cuda-mps-control` daemon (`CUDA_MPS_PIPE_DIRECTORY`, default `/tmp/nvidia-mps`) and
+verifies per-GPU `nvidia-cuda-mps-server` attachment via `nvidia-smi` on multi-GPU or
+Exclusive-mode hosts (allowing lazy server startup only on a single-GPU Default-mode host).
+Unverified or uncovered cards fall back cleanly to the non-MPS policy (`k=1` on Exclusive cards).
+
 ## Troubleshooting
 
 | Symptom | Check or action |

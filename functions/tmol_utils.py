@@ -24,6 +24,7 @@ import atexit
 import collections
 import concurrent.futures
 import importlib.util
+import inspect
 import json
 import logging
 import math
@@ -52,10 +53,13 @@ from .logging_utils import vprint
 DEFAULT_TMOL_SCORE_BATCH_SIZE = 8
 DEFAULT_SCORE_ALT_THREADS = 4
 CUDA_ASYNC_TMOL_MIN_VRAM_GIB = 40.0
+CUDA_OMM_CONTEXT_HEADROOM_GIB = 0.5
+CUDA_TMOL_PREWARM_MIN_FREE_VRAM_GIB = 2.5
 
 _TMOL_AVAILABILITY_CACHE = {}
 _PERSISTENT_WORKERS = {}
 _PERSISTENT_WORKERS_LOCK = threading.Lock()
+_TMOL_PREWARM_LOCK = threading.Lock()
 _ASYNC_TMOL_SCOPE_TLS = threading.local()
 _ASYNC_TMOL_JOB_TLS = threading.local()
 _CUDA_VRAM_CACHE_UNSET = object()
@@ -93,9 +97,13 @@ class _PersistentTmolWorker:
         self.python_exe = os.path.abspath(python_exe)
         self._proc = None
         self._lock = threading.Lock()
+        self._proc_lock = threading.Lock()
         self._stderr_lines = collections.deque(maxlen=200)
         self._stderr_thread = None
         self._abort_gen = 0
+        self._prewarming = False
+        self._prewarm_dispatched = False
+        self._shutdown_requested = False
 
     @property
     def pid(self):
@@ -123,19 +131,25 @@ class _PersistentTmolWorker:
                 pass
 
     def _ensure_started(self):
-        if self._proc is not None and self._proc.poll() is None:
-            return
+        with self._proc_lock:
+            if self._shutdown_requested:
+                raise _TmolWorkerAbortedError("tmol persistent worker is shutting down")
+            if self._proc is not None and self._proc.poll() is None:
+                return
         self._cleanup_process()
         self._stderr_lines.clear()
-        proc = subprocess.Popen(
-            [self.python_exe, _tmol_worker_path(), "serve"],
-            cwd=_repo_root(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-        self._proc = proc
+        with self._proc_lock:
+            if self._shutdown_requested:
+                raise _TmolWorkerAbortedError("tmol persistent worker is shutting down")
+            proc = subprocess.Popen(
+                [self.python_exe, _tmol_worker_path(), "serve"],
+                cwd=_repo_root(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            self._proc = proc
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             args=(proc.stderr,),
@@ -145,8 +159,9 @@ class _PersistentTmolWorker:
         self._stderr_thread.start()
 
     def _cleanup_process(self, graceful=False):
-        proc = self._proc
-        self._proc = None
+        with self._proc_lock:
+            proc = self._proc
+            self._proc = None
         if proc is None:
             return
         try:
@@ -279,10 +294,46 @@ class _PersistentTmolWorker:
             raise RuntimeError(resp.get("error") or "tmol worker command failed")
         return resp["result"]
 
+    def warmup(self, payload=None, timeout=120.0):
+        """Pre-warm the persistent worker once if it has not already started.
+
+        Never spawns a second worker: if the worker is already alive (e.g. a real
+        request ran first) or shutting down, returns immediately without sending a
+        warmup RPC.
+        """
+        with self._lock:
+            with self._proc_lock:
+                if self._shutdown_requested:
+                    return {"skipped": True, "reason": "shutdown"}
+                if self._proc is not None and self._proc.poll() is None:
+                    return {"skipped": True, "reason": "already_started", "pid": self._proc.pid}
+                start_gen = self._abort_gen
+                self._prewarming = True
+            try:
+                req = {"cmd": "warmup"}
+                if payload:
+                    req.update(payload)
+                resp = self._send_once(req, timeout)
+            except (BrokenPipeError, EOFError, OSError) as exc:
+                if self._abort_gen != start_gen or self._shutdown_requested:
+                    raise _TmolWorkerAbortedError("tmol persistent worker warmup aborted") from exc
+                raise RuntimeError(f"tmol persistent worker warmup failed: {exc}") from exc
+            finally:
+                with self._proc_lock:
+                    self._prewarming = False
+                    should_clean = self._shutdown_requested
+                if should_clean:
+                    self._cleanup_process(graceful=False)
+
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error") or "tmol worker warmup failed")
+        return resp["result"]
+
     def terminate_now(self):
-        """Force-terminate an in-flight worker subprocess without blocking on ``_lock``."""
-        self._abort_gen += 1
-        proc = self._proc
+        """Force-terminate and reap an in-flight worker subprocess without blocking on ``_lock``."""
+        with self._proc_lock:
+            self._abort_gen += 1
+            proc = self._proc
         if proc is None:
             return
         try:
@@ -293,12 +344,35 @@ class _PersistentTmolWorker:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=1.0)
+            else:
+                proc.wait()
         except Exception:
             pass
 
     def shutdown(self):
+        with self._proc_lock:
+            self._shutdown_requested = True
+            was_prewarming = self._prewarming
+            if was_prewarming:
+                self._abort_gen += 1
+                proc = self._proc
+            else:
+                proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                else:
+                    proc.wait()
+            except Exception:
+                pass
         with self._lock:
-            self._cleanup_process(graceful=True)
+            self._cleanup_process(graceful=not was_prewarming)
 
 
 def _get_persistent_worker(python_exe):
@@ -1514,18 +1588,18 @@ def _reset_cuda_vram_cache():
         _CACHED_CUDA_TOTAL_VRAM_GIB = _CUDA_VRAM_CACHE_UNSET
 
 
-def _probe_cuda_vram_gib():
-    """Probe total VRAM (GiB) of the active CUDA GPU via ``nvidia-smi`` without importing torch."""
+def _select_cuda_nvidia_smi_target():
+    """Return ``(enabled, gpu_selector)`` for ``nvidia-smi`` queries without importing torch."""
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if cvd:
         first_dev = cvd.split(",", 1)[0].strip()
         if first_dev.lower() in ("-1", "none", "void"):
-            return None
+            return False, ""
     else:
         first_dev = ""
 
     if shutil.which("nvidia-smi") is None:
-        return None
+        return False, ""
 
     gpu_sel = (
         os.environ.get("BINDCRAFT_WORKER_GPU_UUID", "").strip()
@@ -1535,7 +1609,14 @@ def _probe_cuda_vram_gib():
         gpu_sel = ""
     if not gpu_sel:
         gpu_sel = first_dev
+    return True, gpu_sel
 
+
+def _probe_cuda_vram_gib():
+    """Probe total VRAM (GiB) of the active CUDA GPU via ``nvidia-smi`` without importing torch."""
+    ok, gpu_sel = _select_cuda_nvidia_smi_target()
+    if not ok:
+        return None
     cmd = ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
     if gpu_sel:
         cmd.extend(["-i", gpu_sel])
@@ -1547,8 +1628,34 @@ def _probe_cuda_vram_gib():
             stderr=subprocess.DEVNULL,
         ).strip()
         if out:
-            mib = float(out.splitlines()[0].strip())
+            first_field = out.splitlines()[0].split(",", 1)[0].strip()
+            mib = float(first_field)
             if math.isfinite(mib) and mib > 0.0:
+                return mib / 1024.0
+    except Exception:
+        return None
+    return None
+
+
+def _probe_cuda_free_vram_gib():
+    """Probe live free VRAM (GiB) of the active CUDA GPU via ``nvidia-smi`` (uncached)."""
+    ok, gpu_sel = _select_cuda_nvidia_smi_target()
+    if not ok:
+        return None
+    cmd = ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+    if gpu_sel:
+        cmd.extend(["-i", gpu_sel])
+    try:
+        out = subprocess.check_output(
+            cmd,
+            text=True,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            first_field = out.splitlines()[0].split(",", 1)[0].strip()
+            mib = float(first_field)
+            if math.isfinite(mib) and mib >= 0.0:
                 return mib / 1024.0
     except Exception:
         return None
@@ -1570,14 +1677,36 @@ def _query_cuda_vram_gib(*, force_refresh=False):
         return result
 
 
-def async_tmol_enabled(*, workers_per_gpu=None, cuda_vram_gib=None):
+def _omm_cuda_context_active(relax_backend=None):
+    """Return True when persistent ``omm-cuda`` relax context headroom (~0.5 GiB) applies."""
+    if relax_backend is not None and str(relax_backend).strip().lower() == "omm-cuda":
+        return True
+    for env_key in (
+        "BINDCRAFT_RELAX_BACKEND",
+        "FREEBINDCRAFT_RELAX_BACKEND",
+        "BINDCRAFT_TRAJECTORY_RELAX_BACKEND",
+        "FREEBINDCRAFT_TRAJECTORY_RELAX_BACKEND",
+    ):
+        if os.environ.get(env_key, "").strip().lower() == "omm-cuda":
+            return True
+    return False
+
+
+def async_tmol_enabled(
+    *,
+    workers_per_gpu=None,
+    cuda_vram_gib=None,
+    relax_backend=None,
+    extra_vram_headroom_gib=None,
+):
     """Return whether async ``tmol`` overlap should be enabled for the current runtime.
 
     Precedence:
     1. Explicit ``FREEBINDCRAFT_ASYNC_TMOL`` (``1/true/on`` or ``0/false/off``) is authoritative.
     2. Auto mode (unset or ``auto``):
        - Enabled on Apple Silicon (proven 0 pageouts / contention).
-       - Enabled on single-worker (``workers_per_gpu == 1``) CUDA GPUs with ``>= 40 GiB`` VRAM.
+       - Enabled on single-worker (``workers_per_gpu == 1``) CUDA GPUs with ``>= 40 GiB`` VRAM
+         (plus ``+0.5 GiB`` persistent ``omm-cuda`` context headroom when ``omm-cuda`` is active).
        - Disabled (synchronous) on packed multi-worker CUDA (``k >= 2``) or ``< 40 GiB`` / unknown VRAM.
     """
     raw = os.environ.get("FREEBINDCRAFT_ASYNC_TMOL", "").strip().lower()
@@ -1600,7 +1729,108 @@ def async_tmol_enabled(*, workers_per_gpu=None, cuda_vram_gib=None):
         vram_val = float(vram_gib)
     except (TypeError, ValueError):
         return False
-    return math.isfinite(vram_val) and vram_val >= CUDA_ASYNC_TMOL_MIN_VRAM_GIB
+    if extra_vram_headroom_gib is None:
+        headroom = CUDA_OMM_CONTEXT_HEADROOM_GIB if _omm_cuda_context_active(relax_backend) else 0.0
+    else:
+        headroom = max(0.0, float(extra_vram_headroom_gib))
+    return math.isfinite(vram_val) and vram_val >= (CUDA_ASYNC_TMOL_MIN_VRAM_GIB + headroom)
+
+
+def tmol_prewarm_enabled(
+    *,
+    workers_per_gpu=None,
+    cuda_vram_gib=None,
+    cuda_free_vram_gib=None,
+    relax_backend=None,
+):
+    """Return whether background pre-warming of the persistent ``tmol`` worker is enabled.
+
+    Enabled when persistent workers are active and either ``BINDCRAFT_TMOL_PREWARM``
+    explicitly opts in or (in ``auto`` mode) ``async_tmol_enabled(...)`` allows safe
+    overlap alongside JAX AND sufficient live free VRAM headroom is available on CUDA
+    (at least ``2.5 GiB`` + ``0.5 GiB`` when ``omm-cuda`` is active).
+    """
+    if not _use_persistent_worker():
+        return False
+    raw = os.environ.get("BINDCRAFT_TMOL_PREWARM", "").strip().lower()
+    if raw in ("0", "false", "off", "no", "disabled"):
+        return False
+    if raw in ("1", "true", "yes", "on", "enabled"):
+        return True
+    if not async_tmol_enabled(
+        workers_per_gpu=workers_per_gpu,
+        cuda_vram_gib=cuda_vram_gib,
+        relax_backend=relax_backend,
+    ):
+        return False
+    if _is_apple_silicon():
+        return True
+    # Always verify live free VRAM headroom on CUDA whenever caller leaves free VRAM unspecified
+    free_gib = _probe_cuda_free_vram_gib() if cuda_free_vram_gib is None else cuda_free_vram_gib
+    if free_gib is None:
+        return False
+    try:
+        free_val = float(free_gib)
+    except (TypeError, ValueError):
+        return False
+    headroom = CUDA_OMM_CONTEXT_HEADROOM_GIB if _omm_cuda_context_active(relax_backend) else 0.0
+    min_free = CUDA_TMOL_PREWARM_MIN_FREE_VRAM_GIB + headroom
+    return math.isfinite(free_val) and free_val >= min_free
+
+
+def start_tmol_worker_prewarm_async(
+    *,
+    device=None,
+    mps_offload=None,
+    timeout=120.0,
+    force=False,
+    relax_backend=None,
+):
+    """Asynchronously pre-warm the singleton persistent ``tmol`` worker subprocess.
+
+    Intended to run during Trajectory 1 AF2 design when ``scoring_backend == 'tmol'``
+    and trajectory relaxation uses an orthogonal engine (such as ``omm-cuda``), so
+    ``traj_score_s`` hits a warm ``tmol`` worker instead of paying a cold start.
+
+    Guaranteed single-spawn and idempotent per persistent worker: returns ``True``
+    if a background warmup thread was launched, or ``False`` if skipped/already warm.
+    """
+    if not force and not tmol_prewarm_enabled(relax_backend=relax_backend):
+        return False
+    if not _use_persistent_worker():
+        return False
+
+    python_exe = os.path.abspath(resolve_tmol_python())
+    worker = _get_persistent_worker(python_exe)
+    with _TMOL_PREWARM_LOCK:
+        if worker._shutdown_requested or worker._prewarm_dispatched or worker.pid is not None:
+            return False
+        worker._prewarm_dispatched = True
+
+    resolved_device = _resolve_tmol_device(device)
+    payload = {"device": resolved_device}
+    if mps_offload is not None:
+        payload["mps_offload"] = bool(mps_offload)
+
+    def _run_prewarm():
+        try:
+            res = worker.warmup(payload, timeout=timeout)
+            if isinstance(res, dict) and not res.get("skipped"):
+                vprint(
+                    f"[tmol-Prewarm] Persistent tmol worker warm "
+                    f"(pid={res.get('pid')}, device={res.get('device')}, "
+                    f"warmup={float(res.get('warmup_seconds', 0.0)):.2f}s)"
+                )
+        except Exception as exc:
+            vprint(f"[tmol-Prewarm] Non-fatal background warmup did not complete: {exc}")
+
+    thread = threading.Thread(
+        target=_run_prewarm,
+        name="tmol-prewarm",
+        daemon=True,
+    )
+    thread.start()
+    return True
 
 
 def resolve_async_tmol_mps_offload():
@@ -1636,6 +1866,7 @@ class AsyncTmolJob:
         _worker_tracker=None,
         abort_handler=None,
         abort_event=None,
+        publish_lock=None,
     ):
         self.relax_pairs = list(relax_pairs)
         self._future = future
@@ -1649,6 +1880,7 @@ class AsyncTmolJob:
         self._worker_tracker = _worker_tracker
         self._abort_handler = abort_handler
         self._abort_event = abort_event
+        self._publish_lock = publish_lock
         if workers is not None:
             for worker in workers:
                 self.bind_worker(worker)
@@ -1666,10 +1898,19 @@ class AsyncTmolJob:
                 self._workers.append(worker)
 
     def _abort_job_workers(self):
-        """Force-terminate only the persistent worker(s) bound to this job."""
+        """Force-terminate only the persistent worker(s) bound to this job.
+
+        Returns ``False`` when a custom abort handler reports incomplete revocation
+        (e.g. staged temp file unlink failed with ``EACCES``), ``True`` otherwise.
+        """
+        handler_ok = True
         if self._abort_handler is not None:
-            self._abort_handler()
-            return
+            try:
+                res = self._abort_handler()
+                if res is False:
+                    handler_ok = False
+            except Exception:
+                handler_ok = False
         with self._workers_lock:
             bound_workers = list(self._workers)
             bound_keys = tuple(self._worker_keys)
@@ -1679,6 +1920,7 @@ class AsyncTmolJob:
                     bound_workers.append(worker)
         if bound_workers or bound_keys:
             _abort_persistent_workers(bound_workers, worker_keys=bound_keys)
+        return handler_ok
 
     @property
     def relax_seconds(self):
@@ -1744,14 +1986,35 @@ class AsyncTmolJob:
         if abort:
             if self._abort_event is not None:
                 self._abort_event.set()
-            self._abort_job_workers()
-            wait_limit = 0.5 if timeout is None else float(timeout)
+            revoked_ok = self._abort_job_workers()
+            wait_limit = 2.0 if timeout is None else max(0.0, float(timeout))
             try:
                 self._future.result(timeout=wait_limit)
             except BaseException:
                 pass
-            finally:
-                self._joined = True
+            if not self._future.done():
+                # Re-run worker abort once in case a child was mid-spawn or revocation failed transiently.
+                revoked_ok = self._abort_job_workers()
+                retry_wait = min(0.5, wait_limit) if timeout is not None else 0.5
+                try:
+                    self._future.result(timeout=retry_wait)
+                except BaseException:
+                    pass
+            publish_safe = self._future.done()
+            if not publish_safe and self._publish_lock is not None:
+                # Acquiring publish_lock after abort_event.set() proves publication has not entered os.replace.
+                lock_wait = min(0.05, wait_limit) if timeout is not None else 0.05
+                acquired = self._publish_lock.acquire(timeout=lock_wait)
+                if acquired:
+                    self._publish_lock.release()
+                    publish_safe = True
+            # Only mark joined when the background future has genuinely completed.
+            self._joined = bool(self._future.done())
+            if not self._future.done() and not publish_safe and not revoked_ok:
+                raise RuntimeError(
+                    "Async relax abort incomplete: background publication is still in progress "
+                    "and staged output revocation failed."
+                )
             return
 
         try:
@@ -1883,6 +2146,118 @@ class AsyncTmolRelaxScope:
         )
         return {"async_dispatched": True}
 
+    def submit_custom_relax(
+        self,
+        pairs,
+        *,
+        relax_callable,
+        abort_handler=None,
+        publish_lock=None,
+        relax_backend="custom",
+        use_subprocess=True,
+        timeout=None,
+        device=None,
+        persistent=None,
+    ):
+        """Run an orthogonal relax callable (e.g. ``omm-cuda``) + optional ``tmol`` batch score asynchronously."""
+        t_disp = time.monotonic()
+        self._submitted = True
+        norm_pairs = [(os.path.abspath(src), os.path.abspath(dst)) for src, dst in pairs]
+        score_cfg = self.score_after_relax
+        cancel_score_event = threading.Event()
+        abort_event = threading.Event()
+        timing_box = {}
+        worker_tracker = _JobWorkerTracker()
+        uses_persistent_tmol = (
+            score_cfg is not None
+            and bool(use_subprocess)
+            and _use_persistent_worker(persistent)
+        )
+        initial_worker_keys = (
+            (os.path.abspath(resolve_tmol_python()),) if uses_persistent_tmol else ()
+        )
+
+        try:
+            _sig = inspect.signature(relax_callable)
+            _accepts_abort_check = (
+                "abort_check" in _sig.parameters
+                or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in _sig.parameters.values()
+                )
+            )
+        except (TypeError, ValueError):
+            _accepts_abort_check = False
+
+        def _worker_task():
+            prev_tracker = getattr(_ASYNC_TMOL_JOB_TLS, "tracker", None)
+            _ASYNC_TMOL_JOB_TLS.tracker = worker_tracker
+            try:
+                if abort_event.is_set():
+                    raise _TmolWorkerAbortedError("async relax+score job aborted before start")
+                t_r0 = time.monotonic()
+                if _accepts_abort_check:
+                    relax_meta = relax_callable(norm_pairs, abort_check=abort_event.is_set)
+                else:
+                    relax_meta = relax_callable(norm_pairs)
+                timing_box["relax_seconds"] = time.monotonic() - t_r0
+
+                score_results = None
+                if (
+                    score_cfg is not None
+                    and not cancel_score_event.is_set()
+                    and not abort_event.is_set()
+                ):
+                    relaxed_paths = [dst for _src, dst in norm_pairs]
+                    t_s0 = time.monotonic()
+                    score_list = tmol_score_interface_batch(
+                        relaxed_paths,
+                        binder_chain=score_cfg.get("binder_chain", "B"),
+                        target_chain=score_cfg.get("target_chain", "A"),
+                        sasa_engine=score_cfg.get("sasa_engine", "auto"),
+                        use_subprocess=use_subprocess,
+                        fallback_to_alt=score_cfg.get("fallback_to_alt"),
+                        pack_separated=score_cfg.get("pack_separated", True),
+                        hbond_energy_cutoff=score_cfg.get("hbond_energy_cutoff", -0.1),
+                        timeout=timeout,
+                        device=device,
+                        seed=score_cfg.get("seed", 0),
+                        persistent=persistent,
+                        max_batch_size=score_cfg.get(
+                            "max_batch_size", DEFAULT_TMOL_SCORE_BATCH_SIZE
+                        ),
+                        mps_offload=self.mps_offload,
+                        alt_threads=score_cfg.get("alt_threads"),
+                    )
+                    timing_box["score_seconds"] = time.monotonic() - t_s0
+                    score_results = dict(zip(relaxed_paths, score_list))
+
+                return {
+                    "relax_meta": relax_meta,
+                    "score_results": score_results,
+                    "relax_backend": relax_backend,
+                }
+            finally:
+                _ASYNC_TMOL_JOB_TLS.tracker = prev_tracker
+
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"{relax_backend}-tmol-async"
+        )
+        future = self._executor.submit(_worker_task)
+        timing_box["dispatch_seconds"] = time.monotonic() - t_disp
+        self.job = AsyncTmolJob(
+            norm_pairs,
+            future,
+            cancel_score_event,
+            timing_box,
+            worker_keys=initial_worker_keys,
+            _worker_tracker=worker_tracker,
+            abort_handler=abort_handler,
+            abort_event=abort_event,
+            publish_lock=publish_lock,
+        )
+        return {"async_dispatched": True}
+
     def __enter__(self):
         if self.enabled:
             self._prev_scope = getattr(_ASYNC_TMOL_SCOPE_TLS, "scope", None)
@@ -1897,7 +2272,7 @@ class AsyncTmolRelaxScope:
             self.cleanup(abort=is_base_abort)
         return False
 
-    def cleanup(self, *, abort=None):
+    def cleanup(self, *, abort=None, timeout=None):
         """Join or abort any unjoined background job and shut down the single-worker executor."""
         if abort is None:
             active_exc = sys.exc_info()[0]
@@ -1905,7 +2280,7 @@ class AsyncTmolRelaxScope:
         interrupted = bool(abort)
         try:
             if self.job is not None:
-                self.job.close(abort=interrupted)
+                self.job.close(abort=interrupted, timeout=timeout)
         except BaseException:
             interrupted = True
             raise

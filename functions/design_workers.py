@@ -49,19 +49,30 @@ def _load_contract_constants():
                     float(mod.DEFAULT_METAL_GPU_MEMORY_CAP),
                     float(mod.MAX_METAL_GPU_MEMORY_CAP),
                     tuple(mod.CUDA_UNCHUNKED_TIERS_GIB),
+                    tuple(mod.CUDA_VAL_UNCHUNKED_TIERS_GIB),
                     tuple(mod.CUDA_FLASH_CHUNK_SIZES),
                     mod.recommended_cuda_unchunked_max_len,
+                    mod.recommended_cuda_val_unchunked_max_len,
                     mod.recommended_cuda_flash_chunk_size,
                 )
         except Exception:
             pass
-    fallback_tiers = ((14.5, 512), (22.0, 768), (42.0, 1024))
+    fallback_tiers = ((14.5, 512), (22.0, 768), (42.0, 1024), (68.0, 1280))
+    fallback_val_tiers = ((10.0, 640), (15.0, 1024), (28.0, 1280), (48.0, 1536), (68.0, 2048))
     fallback_chunk_sizes = (32, 64, 128)
 
     def _fallback_max_len(effective_vram_gib: float) -> int:
-        if effective_vram_gib <= 0.0:
+        if math.isnan(effective_vram_gib) or effective_vram_gib <= 0.0:
             return 384
         for threshold_gib, max_len in reversed(fallback_tiers):
+            if effective_vram_gib >= threshold_gib:
+                return max_len
+        return 384
+
+    def _fallback_val_max_len(effective_vram_gib: float) -> int:
+        if math.isnan(effective_vram_gib) or effective_vram_gib <= 0.0:
+            return 384
+        for threshold_gib, max_len in reversed(fallback_val_tiers):
             if effective_vram_gib >= threshold_gib:
                 return max_len
         return 384
@@ -78,7 +89,17 @@ def _load_contract_constants():
             return 64
         return 32
 
-    return (0.85, 0.75, 0.90, fallback_tiers, fallback_chunk_sizes, _fallback_max_len, _fallback_flash_chunk)
+    return (
+        0.85,
+        0.75,
+        0.90,
+        fallback_tiers,
+        fallback_val_tiers,
+        fallback_chunk_sizes,
+        _fallback_max_len,
+        _fallback_val_max_len,
+        _fallback_flash_chunk,
+    )
 
 
 (
@@ -86,8 +107,10 @@ def _load_contract_constants():
     DEFAULT_METAL_GPU_MEMORY_CAP,
     MAX_METAL_GPU_MEMORY_CAP,
     CUDA_UNCHUNKED_TIERS_GIB,
+    CUDA_VAL_UNCHUNKED_TIERS_GIB,
     CUDA_FLASH_CHUNK_SIZES,
     recommended_cuda_unchunked_max_len,
+    recommended_cuda_val_unchunked_max_len,
     recommended_cuda_flash_chunk_size,
 ) = _load_contract_constants()
 
@@ -123,6 +146,7 @@ CUDA_DRIVER_FLOOR_GB = 1.0
 CUDA_CONTEXT_NON_BFC_GB = 0.75
 TMOL_WORKER_VRAM_GB = 1.5
 OPENMM_WORKER_VRAM_GB = 1.2
+OMM_CUDA_RELAX_VRAM_GB = 0.5
 METAL_TMOL_HELPER_GB = 1.5
 METAL_OPENMM_HELPER_GB = 1.0
 METAL_MIN_PACKING_RAM_GB = 36.0
@@ -208,7 +232,7 @@ try:
             "cc_major": _attr(75, 0),
             "cc_minor": _attr(76, 0),
             "sm_count": _attr(16, 0),
-            "compute_mode": _attr(20, 0),
+            "compute_mode": _attr(20, None),
             "total_gb": total_gb,
             "has_cueq_pkg": has_cueq,
         })
@@ -566,12 +590,13 @@ def _discover_cuda_devices_via_subprocess() -> list[dict] | None:
                 out: list[dict] = []
                 for item in parsed:
                     if isinstance(item, dict) and item.get("uuid"):
+                        raw_mode = item.get("compute_mode")
                         out.append({
                             "uuid": str(item["uuid"]),
                             "cc_major": int(item.get("cc_major", 0) or 0),
                             "cc_minor": int(item.get("cc_minor", 0) or 0),
                             "sm_count": int(item.get("sm_count", 0) or 0),
-                            "compute_mode": int(item.get("compute_mode", 0) or 0),
+                            "compute_mode": raw_mode if type(raw_mode) is int else None,
                             "total_gb": float(item.get("total_gb", 0.0) or 0.0),
                             "has_cueq_pkg": bool(item.get("has_cueq_pkg", False)),
                         })
@@ -581,7 +606,7 @@ def _discover_cuda_devices_via_subprocess() -> list[dict] | None:
                             "cc_major": 0,
                             "cc_minor": 0,
                             "sm_count": 0,
-                            "compute_mode": 0,
+                            "compute_mode": None,
                             "total_gb": 0.0,
                             "has_cueq_pkg": False,
                         })
@@ -836,9 +861,108 @@ def design_gpu_capabilities() -> dict[str, dict]:
 
 
 def _nvidia_mps_active() -> bool:
-    """Best-effort detection of an active NVIDIA MPS server without starting one."""
+    """Fail-closed detection of a live NVIDIA MPS control daemon without starting one.
+
+    Requires BOTH the control pipe and a live ``nvidia-cuda-mps-control`` daemon
+    responding with a valid finite percentage in ``(0, 100]``. Missing binary,
+    stale pipe, non-zero exit, timeout, or non-numeric output all return False.
+    """
     pipe_dir = Path(os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "/tmp/nvidia-mps"))
-    return (pipe_dir / "control").exists()
+    if not (pipe_dir / "control").exists():
+        return False
+    try:
+        probe = subprocess.run(
+            ["nvidia-cuda-mps-control"],
+            input="get_default_active_thread_percentage\n",
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if probe.returncode != 0:
+            return False
+        lines = [ln.strip() for ln in (probe.stdout or "").splitlines() if ln.strip()]
+        if len(lines) != 1:
+            return False
+        pct = float(lines[0])
+        return math.isfinite(pct) and 0.0 < pct <= 100.0
+    except Exception:
+        return False
+
+
+def _nvidia_mps_active_gpus(
+    gpus: list[str] | tuple[str, ...],
+    *,
+    gpu_caps: dict[str, dict] | None = None,
+) -> set[str]:
+    """Return the subset of ``gpus`` with verified NVIDIA MPS coverage (fail-closed).
+
+    - Requires ``_nvidia_mps_active()`` to confirm a live MPS control daemon first.
+    - Queries per-GPU ``nvidia-cuda-mps-server`` attachment via ``nvidia-smi``.
+    - Any GPU with an active ``nvidia-cuda-mps-server`` process is positively covered.
+    - On a single-GPU Default-mode host/container (``len(host_uuids) == 1`` and
+      ``compute_mode == 0``), a live control daemon unambiguously covers that sole GPU
+      even before the lazy MPS server spawns on first client attach.
+    - Multi-GPU hosts without per-GPU server evidence AND any Exclusive-mode GPU
+      (``compute_mode in (1, 3)``) without positive ``nvidia-cuda-mps-server`` attachment
+      fail closed to uncovered (``mps_active=False``).
+    """
+    if not gpus or not _nvidia_mps_active():
+        return set()
+    try:
+        gpu_q = subprocess.run(
+            ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if gpu_q.returncode != 0:
+            return set()
+        host_uuids = [ln.strip() for ln in (gpu_q.stdout or "").splitlines() if ln.strip()]
+        if not host_uuids:
+            return set()
+        app_q = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=gpu_uuid,process_name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if app_q.returncode != 0:
+            return set()
+    except Exception:
+        return set()
+
+    server_uuids: set[str] = set()
+    for line in (app_q.stdout or "").splitlines():
+        parts = [p.strip() for p in line.split(",", 1)]
+        if len(parts) == 2 and parts[0] and Path(parts[1]).name == "nvidia-cuda-mps-server":
+            server_uuids.add(parts[0])
+
+    caps_map = gpu_caps or {}
+    covered: set[str] = set()
+    for gpu in gpus:
+        meta = caps_map.get(gpu) or {}
+        gpu_str = str(gpu).strip()
+        gpu_uuid = None
+        if gpu_str.startswith("GPU-"):
+            gpu_uuid = gpu_str
+        elif isinstance(meta.get("uuid"), str) and meta["uuid"].strip():
+            gpu_uuid = meta["uuid"].strip()
+        elif gpu_str.isdigit():
+            idx = int(gpu_str)
+            if 0 <= idx < len(host_uuids):
+                gpu_uuid = host_uuids[idx]
+        if not gpu_uuid:
+            continue
+        raw_mode = meta.get("compute_mode") if isinstance(meta, dict) else None
+        has_known_default_mode = type(raw_mode) is int and raw_mode == 0
+        if gpu_uuid in server_uuids:
+            covered.add(gpu)
+        elif len(host_uuids) == 1 and host_uuids[0] == gpu_uuid and has_known_default_mode:
+            covered.add(gpu)
+    return covered
 
 
 def estimate_target_residue_count(starting_pdb: str | None, chains: str | None) -> int:
@@ -861,17 +985,53 @@ def estimate_target_residue_count(starting_pdb: str | None, chains: str | None) 
     return len(residues)
 
 
-def estimate_non_jax_gpu_reserve_gb(backend: str | None = None) -> float:
+def _omm_cuda_relax_active(
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
+    *,
+    environ: dict | None = None,
+) -> bool:
+    env = os.environ if environ is None else environ
+    raw_relax = str(relax_backend).strip().lower() if relax_backend is not None else ""
+    if not raw_relax:
+        raw_relax = (env.get("BINDCRAFT_RELAX_BACKEND") or "").strip().lower()
+    if not raw_relax:
+        raw_relax = (env.get("FREEBINDCRAFT_RELAX_BACKEND") or "").strip().lower()
+    resolved_relax = raw_relax or "backend"
+
+    raw_traj = (
+        str(trajectory_relax_backend).strip().lower()
+        if trajectory_relax_backend is not None
+        else ""
+    )
+    if not raw_traj:
+        raw_traj = (env.get("BINDCRAFT_TRAJECTORY_RELAX_BACKEND") or "").strip().lower()
+    if not raw_traj:
+        raw_traj = (env.get("FREEBINDCRAFT_TRAJECTORY_RELAX_BACKEND") or "").strip().lower()
+    resolved_traj = raw_traj or resolved_relax
+
+    return resolved_relax == "omm-cuda" or resolved_traj == "omm-cuda"
+
+
+def estimate_non_jax_gpu_reserve_gb(
+    backend: str | None = None,
+    *,
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
+) -> float:
     """Return per-worker CUDA VRAM reserved outside JAX's BFC pool.
 
     Covers the CUDA driver/cuBLAS/cuDNN context (~0.75 GiB) plus separate GPU
-    relaxation/scoring runtimes (measured +1.1 GiB for OpenMM, +1.2-1.5 GiB for tmol).
+    relaxation/scoring runtimes (measured +1.1 GiB for OpenMM, +1.2-1.5 GiB for tmol,
+    and ~0.5 GiB persistent context headroom when orthogonal ``omm-cuda`` relax is active).
     """
     extra = 0.0
     if backend == "tmol":
         extra = TMOL_WORKER_VRAM_GB
     elif backend == "openmm":
         extra = OPENMM_WORKER_VRAM_GB
+    if _omm_cuda_relax_active(relax_backend, trajectory_relax_backend):
+        extra += OMM_CUDA_RELAX_VRAM_GB
     return CUDA_CONTEXT_NON_BFC_GB + extra
 
 
@@ -910,6 +1070,8 @@ def estimate_design_memory_gb(
     kernel_mode: str | None = None,
     trajectory_cache: bool = False,
     cache_slots: int = 1,
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
 ) -> float:
     """Estimate total per-worker CUDA VRAM requirement (JAX BFC + non-BFC reserve)."""
     bfc = estimate_design_bfc_memory_gb(
@@ -918,7 +1080,11 @@ def estimate_design_memory_gb(
         trajectory_cache=trajectory_cache,
         cache_slots=cache_slots,
     )
-    return bfc + estimate_non_jax_gpu_reserve_gb(backend)
+    return bfc + estimate_non_jax_gpu_reserve_gb(
+        backend,
+        relax_backend=relax_backend,
+        trajectory_relax_backend=trajectory_relax_backend,
+    )
 
 
 def estimate_metal_working_set_gb(
@@ -973,12 +1139,18 @@ def compute_cuda_worker_bfc_slice_gb(
     backend: str | None = None,
     *,
     memory_cap: float = DEFAULT_CUDA_GPU_MEMORY_CAP,
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
 ) -> float:
     """Compute per-worker JAX BFC pool GiB bounded by both total-occupancy cap and free VRAM."""
     if total_gb <= 0.0 or free_gb <= 0.0 or worker_count < 1:
         return 0.0
     budget = compute_cuda_card_budget_gb(free_gb, total_gb, memory_cap)
-    non_jax = estimate_non_jax_gpu_reserve_gb(backend)
+    non_jax = estimate_non_jax_gpu_reserve_gb(
+        backend,
+        relax_backend=relax_backend,
+        trajectory_relax_backend=trajectory_relax_backend,
+    )
     max_phys_bfc = max(0.0, float(free_gb) - CUDA_DRIVER_FLOOR_GB - non_jax)
     return min(max_phys_bfc, max(0.0, (budget / float(worker_count)) - non_jax))
 
@@ -1008,6 +1180,8 @@ def design_worker_memory_fractions(
     backend: str | None = None,
     *,
     memory_cap: float = DEFAULT_CUDA_GPU_MEMORY_CAP,
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
 ) -> list[float]:
     """Compute strictly monotonic, floored XLA BFC memory fractions for 1..N workers.
 
@@ -1017,7 +1191,13 @@ def design_worker_memory_fractions(
     if not total_gb or worker_count < 1:
         return [0.0] * max(0, worker_count)
     bfc_slice = compute_cuda_worker_bfc_slice_gb(
-        free_gb, total_gb, worker_count, backend=backend, memory_cap=memory_cap,
+        free_gb,
+        total_gb,
+        worker_count,
+        backend=backend,
+        memory_cap=memory_cap,
+        relax_backend=relax_backend,
+        trajectory_relax_backend=trajectory_relax_backend,
     )
     if bfc_slice <= 0.0:
         return [0.0] * worker_count
@@ -1219,17 +1399,53 @@ def _gpu_busy_fraction_prior(
     return 0.94
 
 
+def _is_mps_flagship_eligible(
+    *,
+    total_gb: float | None,
+    effective_logical_total_gb: float | None,
+    cc_major: int | None,
+    sm_count: int | None,
+    relax_mode: str | None,
+    kernel_mode: str | None,
+    omm_relax_active: bool,
+) -> bool:
+    """Return True when hardware, logical VRAM budget, and runtime mode qualify for MPS flagship packing."""
+    tot = float(total_gb or 0.0)
+    logical_tot = tot if effective_logical_total_gb is None else float(effective_logical_total_gb)
+    cc = int(cc_major or 0)
+    sms = int(sm_count or 0)
+    is_small_vram = 0.0 < tot < CUDA_MID_VRAM_TIER_GB
+    return (
+        (not is_small_vram)
+        and tot >= CUDA_LARGE_VRAM_TIER_GB
+        and logical_tot >= CUDA_LARGE_VRAM_TIER_GB
+        and cc >= 9
+        and sms >= 120
+        and relax_mode == "gpu_tmol"
+        and (not omm_relax_active)
+        and kernel_mode == "cueq_o2"
+    )
+
+
 def _cuda_design_cotenancy_efficiency(
     worker_count: int,
     residue_count: int | None,
     *,
     total_gb: float | None = None,
     cc_major: int | None = None,
+    sm_count: int | None = None,
+    mps_active: bool = False,
+    relax_mode: str | None = None,
+    kernel_mode: str | None = None,
+    effective_logical_total_gb: float | None = None,
+    omm_relax_active: bool = False,
 ) -> float:
     """Empirical pure-AF2 design co-tenancy factor `alpha_gpu(k, N)` vs. 1 unchunked worker.
 
     Calibrated from Keep-Hot Barrier-Window sweeps (Track A Part A, N=100..740) across
-    RTX A6000 (48 GB + 24 GB slice), L40 (48 GB Ada), and H100 PCIe (80 GB Hopper).
+    RTX A6000 (48 GB + 24 GB slice), L40 (48 GB Ada), and H100 PCIe (80 GB Hopper), plus
+    paired Campaign 1 MPS sweeps on RTX PRO 6000 (188 SMs, 96 GB, sm_120) and H200 SXM
+    (132 SMs, 141 GB, sm_90) under default ``tmol`` with cuEquivariance fast kernels.
     Uses 40/70 GiB thresholds (not literal 48/80) because real cards report 47.99/79.65 GiB.
     """
     k = max(1, int(worker_count))
@@ -1240,6 +1456,29 @@ def _cuda_design_cotenancy_efficiency(
     cc = int(cc_major or 0)
     is_small_vram = 0.0 < tot < CUDA_MID_VRAM_TIER_GB
     is_hbm_large = (not is_small_vram) and (tot >= CUDA_LARGE_VRAM_TIER_GB or (tot == 0.0 and cc >= 9))
+
+    # Calibrated CUDA MPS uplift strictly scoped to measured flagship Hopper/Blackwell
+    # (>= 70 GiB physical AND logical capped budget, cc >= 9, >= 120 SMs) under default
+    # gpu_tmol (excluding omm-cuda relax overrides) with cuEquivariance fast kernels:
+    # - N <= 160: k=2 (+54..71%, 1.16..1.29x lat), k=3 (+77..112% / +14.7..24.2% marg, 1.39..1.65x lat)
+    # - 160 < N <= 224: k=2 (+44..56%, 1.28..1.38x lat)
+    # - All other k (including k>=4, and k=3 for N>160) and N>224 stay strictly on the baseline curve.
+    is_mps_flagship_tmol = bool(mps_active) and _is_mps_flagship_eligible(
+        total_gb=total_gb,
+        effective_logical_total_gb=effective_logical_total_gb,
+        cc_major=cc_major,
+        sm_count=sm_count,
+        relax_mode=relax_mode,
+        kernel_mode=kernel_mode,
+        omm_relax_active=omm_relax_active,
+    )
+    if is_mps_flagship_tmol:
+        if n <= 160 and k == 2:
+            return 1.22
+        if n <= 160 and k == 3:
+            return 1.38
+        if 160 < n <= 224 and k == 2:
+            return 1.22
 
     if n <= 120:
         alpha = 1.08 if is_hbm_large else (0.98 if is_small_vram else 1.05)
@@ -1254,7 +1493,7 @@ def _cuda_design_cotenancy_efficiency(
 
     if k >= 3:
         # Multi-context thrashing above k=2 (measured -10% on L40 ubq_tmol, <=+7% on ubq_pyrosetta,
-        # and -5%..+6% on pure design); keeps auto capped at k=2 without speculative k>=3 packing.
+        # and -5%..+6% on pure design); keeps non-MPS auto capped at k=2.
         alpha /= (1.0 + 0.14 * (k - 2))
     return alpha
 
@@ -1269,15 +1508,33 @@ def estimate_relative_throughput(
     mps_active: bool = False,
     total_gb: float | None = None,
     cc_major: int | None = None,
+    kernel_mode: str | None = None,
+    effective_logical_total_gb: float | None = None,
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
     environ: dict | None = None,
 ) -> float:
     """Empirically calibrated Repairman-Roofline campaign throughput vs. 1 unchunked worker."""
-    _ = (sm_count, mps_active)  # Retained for signature compatibility; MPS uplift needs campaign data.
     k = max(1, int(worker_count))
+    mode = _effective_relax_mode(backend, environ=environ)
     d = _gpu_busy_fraction_prior(residue_count, backend, total_gb=total_gb, environ=environ)
     kappa = CHUNKING_SLOWDOWN_FACTOR if chunked else 1.0
+    omm_active = _omm_cuda_relax_active(
+        relax_backend=relax_backend,
+        trajectory_relax_backend=trajectory_relax_backend,
+        environ=environ,
+    )
     alpha = _cuda_design_cotenancy_efficiency(
-        k, residue_count, total_gb=total_gb, cc_major=cc_major,
+        k,
+        residue_count,
+        total_gb=total_gb,
+        cc_major=cc_major,
+        sm_count=sm_count,
+        mps_active=mps_active,
+        relax_mode=mode,
+        kernel_mode=kernel_mode,
+        effective_logical_total_gb=effective_logical_total_gb,
+        omm_relax_active=omm_active,
     )
     return min(k / (1.0 - d + kappa * d), alpha / (kappa * d))
 
@@ -1302,6 +1559,28 @@ def _resolve_cuda_kernel_mode(
     return "stock_or_cudnn_o3"
 
 
+def _env_has_nonempty(environ: dict, name: str) -> bool:
+    """Return True iff ``name`` is set to a non-empty, non-whitespace value in ``environ``."""
+    return bool((environ.get(name) or "").strip())
+
+
+def _bounded_slice_bfc_gib(
+    eff_frac: float,
+    total_gb: float,
+    free_gb: float,
+    worker_count: int,
+    *,
+    has_telemetry: bool,
+) -> float:
+    """Compute effective per-worker BFC GiB bounded by live free VRAM per co-tenant."""
+    if total_gb <= 0.0 or eff_frac <= 0.0 or worker_count <= 0:
+        return 0.0
+    slice_gib = float(eff_frac) * float(total_gb)
+    if has_telemetry:
+        slice_gib = min(slice_gib, max(0.0, float(free_gb)) / float(worker_count))
+    return max(0.0, slice_gib)
+
+
 def _effective_unchunked_cap_for_slice(
     actual_bfc_gib: float,
     *,
@@ -1323,6 +1602,35 @@ def _effective_unchunked_cap_for_slice(
     # Apply boundary buffer for k >= 2 so float/driver jitter never drops a worker off a tier cliff.
     margin = TIER_SAFETY_MARGIN_GB if worker_count >= 2 else 0.0
     return recommended_cuda_unchunked_max_len(max(0.0, actual_bfc_gib - margin))
+
+
+def _effective_val_unchunked_cap_for_slice(
+    actual_bfc_gib: float,
+    *,
+    kernel_mode: str,
+    worker_count: int,
+    environ: dict | None = None,
+) -> int:
+    env = os.environ if environ is None else environ
+    if kernel_mode != "cueq_o2":
+        return 384
+    if _env_is_disabled("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP", env):
+        return 384
+    for var_name in ("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", "FREEBINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN"):
+        val_override = (env.get(var_name) or "").strip()
+        if val_override:
+            try:
+                return max(384, int(val_override))
+            except ValueError:
+                break
+    grad_override = (env.get("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN") or "").strip()
+    if grad_override:
+        try:
+            return max(384, int(grad_override))
+        except ValueError:
+            pass
+    margin = TIER_SAFETY_MARGIN_GB if worker_count >= 2 else 0.0
+    return recommended_cuda_val_unchunked_max_len(max(0.0, actual_bfc_gib - margin))
 
 
 def _straddling_range_hits_cliff(
@@ -1364,6 +1672,8 @@ def choose_cuda_workers_for_card(
     mps_active: bool = False,
     has_telemetry: bool | None = None,
     environ: dict | None = None,
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
 ) -> tuple[int, dict]:
     """Select optimal worker count for one CUDA card with full decision trace."""
     env = os.environ if environ is None else environ
@@ -1379,7 +1689,8 @@ def choose_cuda_workers_for_card(
     raw_cap = config.get("gpu_memory_cap", "auto")
     cap = resolve_effective_gpu_memory_cap(raw_cap, platform_name="cuda")
     kernel_mode = _resolve_cuda_kernel_mode(card_meta, fast_kernels_enabled=fast_kernels_enabled, environ=env)
-    compute_mode = int((card_meta or {}).get("compute_mode", 0) or 0)
+    raw_compute_mode = (card_meta or {}).get("compute_mode")
+    compute_mode = raw_compute_mode if type(raw_compute_mode) is int else None
     cc_major = int((card_meta or {}).get("cc_major", 0) or 0) or None
     sm_count = int((card_meta or {}).get("sm_count", 0) or 0) or None
     tot = float(total_gb or 0.0)
@@ -1394,7 +1705,13 @@ def choose_cuda_workers_for_card(
             return 0.0
         if has_telemetry and effective_total > 0.0:
             planned = design_worker_memory_fractions(
-                free, effective_total, k, backend=backend, memory_cap=cap,
+                free,
+                effective_total,
+                k,
+                backend=backend,
+                memory_cap=cap,
+                relax_backend=relax_backend,
+                trajectory_relax_backend=trajectory_relax_backend,
             )[0]
         else:
             planned = _fallback_xla_fraction_without_telemetry(raw_cap, backend=backend) if k == 1 else 0.0
@@ -1406,10 +1723,13 @@ def choose_cuda_workers_for_card(
 
     def _trace(k: int, reason: str, **extra) -> tuple[int, dict]:
         frac = _effective_frac_for_k(k)
-        actual_bfc = frac * effective_total if (has_telemetry and effective_total > 0.0 and frac > 0.0) else 0.0
+        raw_bfc = frac * effective_total if (has_telemetry and effective_total > 0.0 and frac > 0.0) else 0.0
+        actual_bfc = _bounded_slice_bfc_gib(
+            frac, effective_total, free, k, has_telemetry=has_telemetry,
+        ) if (has_telemetry and k > 0) else 0.0
         tier_cap = (
             _effective_unchunked_cap_for_slice(actual_bfc, kernel_mode=kernel_mode, worker_count=k, environ=env)
-            if (k > 0 and actual_bfc > 0.0)
+            if (k > 0 and raw_bfc > 0.0)
             else 384
         )
         chunked = bool(k > 0 and residue_count and int(residue_count) > tier_cap)
@@ -1422,7 +1742,7 @@ def choose_cuda_workers_for_card(
             "kernel_mode": kernel_mode,
             "memory_fraction": frac,
             "bfc_slice_gb": round(actual_bfc, 2),
-            "unchunked_max_len": tier_cap if (k > 0 and kernel_mode == "cueq_o2" and actual_bfc > 0.0) else None,
+            "unchunked_max_len": tier_cap if (k > 0 and kernel_mode == "cueq_o2" and raw_bfc > 0.0) else None,
             "chunked": chunked,
             **extra,
         }
@@ -1433,7 +1753,13 @@ def choose_cuda_workers_for_card(
 
     if has_telemetry and effective_total > 0.0:
         solo_planned = design_worker_memory_fractions(
-            free, effective_total, 1, backend=backend, memory_cap=cap,
+            free,
+            effective_total,
+            1,
+            backend=backend,
+            memory_cap=cap,
+            relax_backend=relax_backend,
+            trajectory_relax_backend=trajectory_relax_backend,
         )[0]
         if solo_planned <= 0.0 and explicit_xla_frac is None:
             warnings.warn(
@@ -1446,13 +1772,68 @@ def choose_cuda_workers_for_card(
     if requested == 1:
         return _trace(1, "default_single")
 
+    def _mps_hint_target_k(granted_k: int) -> int | None:
+        if requested != "auto" or mps_active or not residue_count or not has_telemetry:
+            return None
+        if xla_allocator_is_unenforceable(env):
+            return None
+        default_cap_h = resolve_effective_gpu_memory_cap("auto", platform_name="cuda")
+        logical_tot_h = (
+            min(effective_total, effective_total * (float(cap) / float(default_cap_h)))
+            if (effective_total > 0.0 and default_cap_h > 0.0)
+            else effective_total
+        )
+        if int(residue_count) > 224:
+            return None
+        relax_mode_h = _effective_relax_mode(backend, environ=env)
+        omm_active_h = _omm_cuda_relax_active(
+            relax_backend=relax_backend,
+            trajectory_relax_backend=trajectory_relax_backend,
+            environ=env,
+        )
+        if not _is_mps_flagship_eligible(
+            total_gb=effective_total,
+            effective_logical_total_gb=logical_tot_h,
+            cc_major=cc_major,
+            sm_count=sm_count,
+            relax_mode=relax_mode_h,
+            kernel_mode=kernel_mode,
+            omm_relax_active=omm_active_h,
+        ):
+            return None
+        mps_k, _ = choose_cuda_workers_for_card(
+            config,
+            free_gb,
+            residue_count,
+            backend=backend,
+            total_gb=total_gb,
+            min_residue_count=min_residue_count,
+            target_residue_count=target_residue_count,
+            binder_length_min=binder_length_min,
+            binder_length_max=binder_length_max,
+            card_meta=card_meta,
+            host_ceiling=host_ceiling,
+            cpu_ceiling=cpu_ceiling,
+            fast_kernels_enabled=fast_kernels_enabled,
+            trajectory_cache=trajectory_cache,
+            cache_slots=cache_slots,
+            mps_active=True,
+            has_telemetry=has_telemetry,
+            relax_backend=relax_backend,
+            trajectory_relax_backend=trajectory_relax_backend,
+            environ=env,
+        )
+        return mps_k if mps_k > granted_k else None
+
     if compute_mode in (1, 3) and not mps_active:
         if requested != "auto" and int(requested) > 1:
             warnings.warn(
                 "CUDA device is in Exclusive compute mode without MPS; capping workers_per_gpu to 1.",
                 RuntimeWarning,
             )
-        return _trace(1, "exclusive_compute_mode")
+        hint_k = _mps_hint_target_k(1)
+        extra = {"mps_hint_target_k": hint_k} if hint_k else {}
+        return _trace(1, "exclusive_compute_mode", **extra)
 
     if xla_allocator_is_unenforceable(env):
         warnings.warn(
@@ -1497,10 +1878,21 @@ def choose_cuda_workers_for_card(
     # (e.g. N=100..204) never sneak past documented N<=160 / N<=420 saturation cutoffs.
     tput_res = residue_count
 
+    # Scale logical VRAM budget downward if an explicit --gpu-memory-cap restricts a
+    # flagship GPU below default occupancy (e.g., capping a 96 GiB card to 24/32 GiB).
+    default_cuda_cap = resolve_effective_gpu_memory_cap("auto", platform_name="cuda")
+    logical_total_gb = (
+        min(effective_total, effective_total * (float(cap) / float(default_cuda_cap)))
+        if (effective_total > 0.0 and default_cuda_cap > 0.0)
+        else effective_total
+    )
+
     candidates: list[dict] = []
     for k in range(1, k_upper + 1):
         eff_frac = _effective_frac_for_k(k)
-        actual_bfc = eff_frac * effective_total if effective_total > 0.0 else 0.0
+        actual_bfc = _bounded_slice_bfc_gib(
+            eff_frac, effective_total, free, k, has_telemetry=has_telemetry,
+        )
         tier_cap = _effective_unchunked_cap_for_slice(
             actual_bfc, kernel_mode=kernel_mode, worker_count=k, environ=env,
         )
@@ -1518,6 +1910,10 @@ def choose_cuda_workers_for_card(
             mps_active=mps_active,
             total_gb=effective_total,
             cc_major=cc_major,
+            kernel_mode=kernel_mode,
+            effective_logical_total_gb=logical_total_gb,
+            relax_backend=relax_backend,
+            trajectory_relax_backend=trajectory_relax_backend,
             environ=env,
         )
         candidates.append({
@@ -1612,7 +2008,9 @@ def choose_cuda_workers_for_card(
             reason = "auto_gpu_saturated"
     else:
         reason = "auto_cliff_capped" if cliff_vetoed else "auto_throughput_optimal"
-    return _trace(best["k"], reason, relative_throughput=round(best["rel_tput"], 2))
+    hint_k = _mps_hint_target_k(best["k"])
+    extra = {"mps_hint_target_k": hint_k} if hint_k else {}
+    return _trace(best["k"], reason, relative_throughput=round(best["rel_tput"], 2), **extra)
 
 
 def design_workers_per_gpu(
@@ -1922,6 +2320,8 @@ def plan_design_workers(
     trajectory_cache: bool = False,
     cache_slots: int = 1,
     return_unbounded_count: bool = False,
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
 ):
     """Build the concrete worker-to-GPU plan in one pass across CUDA or Apple Silicon Metal."""
     gpus = selected_design_gpus(config.get("gpu_ids"))
@@ -1948,7 +2348,7 @@ def plan_design_workers(
     gpu_caps = design_gpu_capabilities()
     host_ceiling = host_memory_worker_ceiling(len(gpus), backend=backend) if packing else 1
     cpu_ceiling = cpu_core_worker_ceiling(len(gpus), backend=backend) if packing else 1
-    mps_active = _nvidia_mps_active() if packing else False
+    mps_covered_gpus = _nvidia_mps_active_gpus(gpus, gpu_caps=gpu_caps) if packing else set()
     raw_cap = config.get("gpu_memory_cap", "auto")
     cap = resolve_effective_gpu_memory_cap(raw_cap, platform_name="cuda")
     explicit_xla_frac = explicit_xla_fraction_value()
@@ -1986,8 +2386,10 @@ def plan_design_workers(
             fast_kernels_enabled=fast_kernels_enabled,
             trajectory_cache=trajectory_cache,
             cache_slots=cache_slots,
-            mps_active=mps_active,
+            mps_active=(gpu in mps_covered_gpus),
             has_telemetry=has_tel,
+            relax_backend=relax_backend,
+            trajectory_relax_backend=trajectory_relax_backend,
         )
         per_card.append(k_card)
         card_traces[gpu] = trace
@@ -2022,6 +2424,61 @@ def plan_design_workers(
     if trajectory_budget is not None and trajectory_budget > 0:
         plan = plan[: int(trajectory_budget)]
 
+    # Compute globally capped hypothetical MPS placement across EVERY selected card so
+    # multi-GPU and mixed-GPU hints match actual placement under full MPS coverage and
+    # never double-spend shared --design-workers or --max-attempts slots across cards.
+    hyp_mps_counts: dict[str, int] = {}
+    has_any_mps_hint = any(isinstance(card_traces.get(g, {}).get("mps_hint_target_k"), int) for g in gpus)
+    if has_any_mps_hint:
+        hyp_per_card: list[int] = []
+        for idx, gpu in enumerate(gpus):
+            if gpu in mps_covered_gpus:
+                hyp_per_card.append(per_card[idx])
+                continue
+            has_tel_h, free_gb_h, total_gb_h = card_telemetry.get(gpu, (False, 0.0, 0.0))
+            k_hyp, _ = choose_cuda_workers_for_card(
+                config,
+                free_gb_h,
+                residue_count,
+                backend=backend,
+                total_gb=total_gb_h,
+                min_residue_count=min_residue_count,
+                target_residue_count=target_residue_count,
+                binder_length_min=binder_length_min,
+                binder_length_max=binder_length_max,
+                card_meta=gpu_caps.get(gpu),
+                host_ceiling=host_ceiling if packing else None,
+                cpu_ceiling=cpu_ceiling if packing else None,
+                fast_kernels_enabled=fast_kernels_enabled,
+                trajectory_cache=trajectory_cache,
+                cache_slots=cache_slots,
+                mps_active=True,
+                has_telemetry=has_tel_h,
+                relax_backend=relax_backend,
+                trajectory_relax_backend=trajectory_relax_backend,
+            )
+            hyp_per_card.append(k_hyp)
+        hyp_slots: list[str] = []
+        for rung in range(max(hyp_per_card, default=0)):
+            for card, gpu in enumerate(gpus):
+                if rung < hyp_per_card[card]:
+                    hyp_slots.append(gpu)
+        if config.get("design_workers") is not None:
+            hyp_slots = hyp_slots[: int(config["design_workers"])]
+        if trajectory_budget is not None and trajectory_budget > 0:
+            hyp_slots = hyp_slots[: int(trajectory_budget)]
+        for gpu in hyp_slots:
+            hyp_mps_counts[gpu] = hyp_mps_counts.get(gpu, 0) + 1
+
+    mem_gpu_uuids = {k for k in gpu_memory if str(k).startswith("GPU-")}
+    caps_gpu_uuids = {k for k in gpu_caps if str(k).startswith("GPU-")}
+    host_gpu_count = max(
+        len(gpus),
+        len(caps_gpu_uuids) if caps_gpu_uuids else len(gpu_caps),
+        len(mem_gpu_uuids) if mem_gpu_uuids else len(gpu_memory),
+    )
+    mps_daemon_already_up = bool(packing and has_any_mps_hint and _nvidia_mps_active())
+
     # Resolve ONE single effective fraction and matching tier per card after final placement.
     warned_missing_tel = False
     for gpu in dict.fromkeys(w["gpu"] for w in plan):
@@ -2034,7 +2491,13 @@ def plan_design_workers(
 
         if has_tel and total_gb > 0.0:
             planned_frac = design_worker_memory_fractions(
-                free_gb, total_gb, len(packed), backend=backend, memory_cap=cap,
+                free_gb,
+                total_gb,
+                len(packed),
+                backend=backend,
+                memory_cap=cap,
+                relax_backend=relax_backend,
+                trajectory_relax_backend=trajectory_relax_backend,
             )[0]
         else:
             if not warned_missing_tel and explicit_xla_frac is None:
@@ -2053,16 +2516,36 @@ def plan_design_workers(
         else:
             eff_frac = planned_frac
 
-        actual_bfc = eff_frac * total_gb if (total_gb > 0.0 and eff_frac > 0.0) else 0.0
+        raw_bfc = eff_frac * total_gb if (total_gb > 0.0 and eff_frac > 0.0) else 0.0
+        actual_bfc = _bounded_slice_bfc_gib(
+            eff_frac, total_gb, free_gb, len(packed), has_telemetry=has_tel,
+        )
+        has_budget = raw_bfc > 0.0 and kernel_mode == "cueq_o2"
         tier_cap = (
             _effective_unchunked_cap_for_slice(actual_bfc, kernel_mode=kernel_mode, worker_count=len(packed))
-            if (actual_bfc > 0.0 and kernel_mode == "cueq_o2")
+            if has_budget
             else None
+        )
+        val_tier_cap = (
+            _effective_val_unchunked_cap_for_slice(actual_bfc, kernel_mode=kernel_mode, worker_count=len(packed))
+            if has_budget
+            else None
+        )
+        raw_hint_k = trace.get("mps_hint_target_k")
+        effective_hint_k = hyp_mps_counts.get(gpu, 0) if isinstance(raw_hint_k, int) else 0
+        hint_allowed = isinstance(raw_hint_k, int) and effective_hint_k > len(packed)
+        meta_for_hint = gpu_caps.get(gpu) or {}
+        raw_mode_hint = meta_for_hint.get("compute_mode") if isinstance(meta_for_hint, dict) else None
+        needs_server_attach_note = (
+            host_gpu_count > 1
+            or mps_daemon_already_up
+            or not (type(raw_mode_hint) is int and raw_mode_hint == 0)
         )
         for worker in packed:
             worker["memory_cap"] = cap
             worker["memory_fraction"] = eff_frac
             worker["unchunked_max_len"] = tier_cap
+            worker["val_unchunked_max_len"] = val_tier_cap
             worker["decision"] = (
                 f"gpu {worker['card']} requested={req_val} granted={len(packed)} "
                 f"({reason}, cap={cap:.2f}, xla_frac={eff_frac:.3f}, "
@@ -2070,6 +2553,20 @@ def plan_design_workers(
                 + (f", unchunked<={tier_cap}" if tier_cap else "")
                 + ")"
             )
+            if hint_allowed:
+                if needs_server_attach_note:
+                    worker["mps_hint"] = (
+                        f"tip: verified NVIDIA CUDA MPS server coverage is not active on gpu {worker['card']}; "
+                        f"running nvidia-cuda-mps-control -d with verified per-GPU nvidia-cuda-mps-server "
+                        f"attachment unlocks --workers-per-gpu auto k={effective_hint_k} on this flagship GPU "
+                        f"(see docs/platforms.md#nvidia-cuda-mps)."
+                    )
+                else:
+                    worker["mps_hint"] = (
+                        f"tip: NVIDIA CUDA MPS is not active on gpu {worker['card']}; "
+                        f"starting nvidia-cuda-mps-control -d unlocks --workers-per-gpu auto k={effective_hint_k} "
+                        f"on this flagship GPU (see docs/platforms.md#nvidia-cuda-mps)."
+                    )
 
     if len(plan) >= 2:
         cores = available_cpu_cores()
@@ -2098,6 +2595,21 @@ def format_plan_summary(plan: list[dict]) -> list[str]:
     return lines
 
 
+def format_mps_packing_hints(plan: list[dict]) -> list[str]:
+    """Return deduplicated per-card CUDA MPS startup tips when flagship packing headroom is idle."""
+    lines: list[str] = []
+    seen_cards: set[str] = set()
+    for worker in plan:
+        key = str(worker.get("gpu"))
+        if key in seen_cards:
+            continue
+        seen_cards.add(key)
+        hint = worker.get("mps_hint")
+        if hint:
+            lines.append(str(hint))
+    return lines
+
+
 def apply_single_worker_memory_env(
     config: dict,
     *,
@@ -2106,6 +2618,8 @@ def apply_single_worker_memory_env(
     planned_worker: dict | None = None,
     explicit_cap_requested: bool = False,
     environ: dict | None = None,
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
 ) -> dict:
     """Apply unified ``--gpu-memory-cap`` to the current single-worker process before JAX import.
 
@@ -2180,6 +2694,21 @@ def apply_single_worker_memory_env(
             "metal_budget_mb": int(env["METALJAX_MEM_BUDGET_MB"]),
         }
 
+    def _apply_planned_cuda_caps(target_env: MutableMapping[str, str], worker_plan: Mapping[str, Any] | None) -> None:
+        if not worker_plan:
+            return
+        plan_grad = worker_plan.get("unchunked_max_len")
+        plan_val = worker_plan.get("val_unchunked_max_len")
+        had_user_grad = _env_has_nonempty(target_env, "FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN")
+        has_user_val = (
+            _env_has_nonempty(target_env, "BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN")
+            or _env_has_nonempty(target_env, "FREEBINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN")
+        )
+        if plan_grad and not had_user_grad:
+            target_env["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"] = str(int(plan_grad))
+        if plan_val and not had_user_grad and not has_user_val:
+            target_env["BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN"] = str(int(plan_val))
+
     # CUDA single-worker path
     if xla_allocator_is_unenforceable(env):
         if explicit_cap_requested:
@@ -2188,6 +2717,7 @@ def apply_single_worker_memory_env(
                 "--gpu-memory-cap cannot be enforced.",
                 RuntimeWarning,
             )
+        _apply_planned_cuda_caps(env, planned_worker)
         return {"applied": False, "platform": "cuda", "reason": "unenforceable_allocator"}
 
     if has_explicit_xla_fraction_env(env):
@@ -2200,15 +2730,14 @@ def apply_single_worker_memory_env(
                 "Explicit XLA_*_MEM_FRACTION is set and takes precedence over --gpu-memory-cap.",
                 RuntimeWarning,
             )
+        _apply_planned_cuda_caps(env, planned_worker)
         return {"applied": False, "platform": "cuda", "reason": "explicit_xla_fraction"}
 
     raw_cap = config.get("gpu_memory_cap", "auto")
     cap = resolve_effective_gpu_memory_cap(raw_cap, platform_name="cuda")
     if planned_worker and float(planned_worker.get("memory_fraction") or 0.0) > 0.0:
         frac = float(planned_worker["memory_fraction"])
-        unchunked_max_len = planned_worker.get("unchunked_max_len")
     else:
-        unchunked_max_len = None
         gpu_memory = design_gpu_memory_gb()
         free_gb, total_gb = (0.0, 0.0)
         lookup_id = gpu_id
@@ -2225,7 +2754,15 @@ def apply_single_worker_memory_env(
                 free_gb, total_gb = next(iter(gpu_memory.values()))
 
         if total_gb > 0.0:
-            frac = design_worker_memory_fractions(free_gb, total_gb, 1, backend=backend, memory_cap=cap)[0]
+            frac = design_worker_memory_fractions(
+                free_gb,
+                total_gb,
+                1,
+                backend=backend,
+                memory_cap=cap,
+                relax_backend=relax_backend,
+                trajectory_relax_backend=trajectory_relax_backend,
+            )[0]
             if frac <= 0.0:
                 raise ValueError(
                     f"Selected CUDA GPU has only {free_gb:.2f}/{total_gb:.2f} GiB free, leaving 0.0 GiB "
@@ -2235,8 +2772,7 @@ def apply_single_worker_memory_env(
             frac = _fallback_xla_fraction_without_telemetry(raw_cap, backend=backend)
 
     set_xla_mem_fraction_env(env, frac)
-    if unchunked_max_len and "FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN" not in env:
-        env["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"] = str(int(unchunked_max_len))
+    _apply_planned_cuda_caps(env, planned_worker)
     return {"applied": True, "platform": "cuda", "cap": cap, "memory_fraction": frac}
 
 
@@ -2525,11 +3061,15 @@ def launch_design_workers(
                             set_xla_mem_fraction_env(env, min(explicit_xla_frac, planned_frac) if co_tenants >= 2 else explicit_xla_frac)
                     else:
                         set_xla_mem_fraction_env(env, planned_frac)
-                if (
-                    worker.get("unchunked_max_len")
-                    and "FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN" not in os.environ
-                ):
+                had_user_grad_cap = _env_has_nonempty(os.environ, "FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN")
+                has_user_val_cap = (
+                    _env_has_nonempty(os.environ, "BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN")
+                    or _env_has_nonempty(os.environ, "FREEBINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN")
+                )
+                if worker.get("unchunked_max_len") and not had_user_grad_cap:
                     env["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"] = str(int(worker["unchunked_max_len"]))
+                if worker.get("val_unchunked_max_len") and not had_user_grad_cap and not has_user_val_cap:
+                    env["BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN"] = str(int(worker["val_unchunked_max_len"]))
 
             log_path = os.path.join(log_directory, f"{os.getpid()}_worker_{worker_index:02d}_gpu_{worker['card']}.log")
             log_file = open(log_path, "a", encoding="utf-8", buffering=1)

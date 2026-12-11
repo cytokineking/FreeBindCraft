@@ -236,25 +236,59 @@ DEFAULT_CUDA_GPU_MEMORY_CAP: float = 0.85
 DEFAULT_METAL_GPU_MEMORY_CAP: float = 0.75
 MAX_METAL_GPU_MEMORY_CAP: float = 0.90
 
-# Empirically calibrated allocator-capped GiB tiers for O(N^2) cueq_tri_attn unchunking:
-#   < 14.5 GiB -> 384 (16 GB cards)
-#   14.5..22.0 -> 512 (24 GB cards; measured N=512 multimer grad peak = 8.75 GiB)
-#   22.0..42.0 -> 768 (32-48 GB cards; measured N=768 peak = 17.49 GiB; keeps 48 GB cards safe at 0.85 cap)
-#   >= 42.0    -> 1024 (64-96+ GB cards; measured N=1024 peak = 29.63 GiB)
+# Empirically calibrated allocator-capped GiB tiers for O(N^2) cueq_tri_attn gradient unchunking:
+#   < 14.5 GiB -> 384 (16 GB cards, e.g. RTX A4000)
+#   14.5..22.0 -> 512 (24 GB cards, e.g. RTX 4090; measured N=512 multimer grad peak = 8.75 GiB)
+#   22.0..42.0 -> 768 (32-48 GB cards, e.g. L40/L40S; measured N=768 peak = 17.49 GiB; keeps 48 GB cards safe at 0.85 cap)
+#   42.0..68.0 -> 1024 (64-80 GB cards, e.g. H100/A100 under 0.70-0.85 BFC; measured N=1024 peak = 29.63 GiB)
+#   >= 68.0    -> 1280 (96 GB+ cards, e.g. RTX PRO 6000/H200/B200; fixes measured N=1280 chunked inversion:
+#                        17.968 -> 15.327 s, 59.61 -> 46.21 GiB unchunked)
 CUDA_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
     (14.5, 512),
     (22.0, 768),
     (42.0, 1024),
+    (68.0, 1280),
 )
 
 
 def recommended_cuda_unchunked_max_len(effective_vram_gib: float) -> int:
     """Return conservative unchunked length cap for O(N^2) cueq_tri_attn by allocator-capped GiB."""
-    if effective_vram_gib <= 0.0:
+    vram = float(effective_vram_gib)
+    if math.isnan(vram) or vram <= 0.0:
         return 384
     cap = 384
     for min_gib, max_len in CUDA_UNCHUNKED_TIERS_GIB:
-        if effective_vram_gib >= min_gib:
+        if vram >= min_gib:
+            cap = max_len
+    return cap
+
+
+# Empirically calibrated allocator-capped GiB tiers for O(N^2) cueq_tri_attn forward/validation-only unchunking.
+# Forward peak VRAM is 4-6x lower than gradient remat peak (N=512: 1.62 vs 8.75 GiB, N=768: 2.64 vs 17.49 GiB,
+# N=1024: 4.06 vs 29.63 GiB):
+#   < 10.0 GiB -> 384
+#   10.0..15.0 -> 640  (16 GB RTX A4000 under 0.70-0.85 BFC)
+#   15.0..28.0 -> 1024 (24 GB RTX 4090 under 0.70-0.85 BFC)
+#   28.0..48.0 -> 1280 (48 GB L40 / L40S / RTX 6000 Ada under 0.70-0.85 BFC)
+#   48.0..68.0 -> 1536 (80 GB H100 / A100 under 0.70-0.85 BFC)
+#   >= 68.0    -> 2048 (96 GB RTX PRO 6000 / 141 GB H200 / 180 GB B200)
+CUDA_VAL_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
+    (10.0, 640),
+    (15.0, 1024),
+    (28.0, 1280),
+    (48.0, 1536),
+    (68.0, 2048),
+)
+
+
+def recommended_cuda_val_unchunked_max_len(effective_vram_gib: float) -> int:
+    """Return conservative forward/validation-only unchunked length cap for O(N^2) cueq_tri_attn."""
+    vram = float(effective_vram_gib)
+    if math.isnan(vram) or vram <= 0.0:
+        return 384
+    cap = 384
+    for min_gib, max_len in CUDA_VAL_UNCHUNKED_TIERS_GIB:
+        if vram >= min_gib:
             cap = max_len
     return cap
 
@@ -531,6 +565,153 @@ def filter_value_fails(val: Any, threshold: float, higher: bool) -> bool:
         return True
     assert num is not None
     return (num < threshold) if higher else (num > threshold)
+
+
+# Provable mathematical bounds (lower, upper) for AF2 validation metrics used by
+# checks_out_of_reach(). ``None`` means unbounded in that direction (never short-circuited).
+REACHABLE_METRIC_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "pLDDT": (0.0, 1.0),
+    "pTM": (0.0, 1.0),
+    "i_pTM": (0.0, 1.0),
+    "pAE": (0.0, None),
+    "i_pAE": (0.0, None),
+    "ipSAE": (0.0, 1.0),
+    "Binder_pLDDT": (0.0, 1.0),
+    "Binder_pTM": (0.0, 1.0),
+    "Binder_pAE": (0.0, None),
+    "Binder_RMSD": (0.0, None),
+}
+
+
+def early_filter_prune_enabled(explicit: Any = None) -> bool:
+    """Return True only when opt-in ``checks_out_of_reach`` early pruning is explicitly enabled.
+
+    Default is ``False`` so default campaign CSV output contracts (every MPNN row
+    written and every monomer model column populated) remain 100% unchanged unless
+    the user opts in via ``--early-filter-prune`` or ``BINDCRAFT_EARLY_FILTER_PRUNE=1``.
+    """
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            return explicit
+        if isinstance(explicit, int) and explicit in (0, 1):
+            return bool(explicit)
+        if isinstance(explicit, str):
+            raw = explicit.strip().lower()
+            if raw in ("1", "true", "yes", "on"):
+                return True
+            if raw in ("0", "false", "no", "off", ""):
+                return False
+        raise ValueError(
+            f"Invalid early_filter_prune setting {explicit!r}; expected bool or 'true'/'false'/'1'/'0'."
+        )
+    for env_key in ("BINDCRAFT_EARLY_FILTER_PRUNE", "FREEBINDCRAFT_EARLY_FILTER_PRUNE"):
+        raw = os.environ.get(env_key, "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+    return False
+
+
+def has_active_filters(filters: dict[str, Any] | None) -> bool:
+    """Return True iff ``filters`` defines at least one active (non-null) threshold."""
+    if not isinstance(filters, dict) or not filters:
+        return False
+    return bool(extract_active_filters(filters))
+
+
+def checks_out_of_reach(
+    filters: dict[str, Any] | None,
+    observed_stats: dict[int, dict[str, Any]],
+    total_models: int,
+    *,
+    metric_prefix: str = "",
+    allowed_metrics: Iterable[str] | None = None,
+    save_all: bool = False,
+    bounds: dict[str, tuple[float | None, float | None]] | None = None,
+) -> list[str]:
+    """Return active ``Average_*`` filter keys provably unreachable across remaining models.
+
+    Computes the tightest mathematically possible final rounded mean (matching
+    ``generic_utils.calculate_averages()`` rounding: 4 decimals for ``ipSAE``, 2 decimals
+    otherwise) assuming every remaining model achieves the best provable bound in
+    ``REACHABLE_METRIC_BOUNDS``.
+
+    Strictly disabled (returns ``[]``) when ``save_all=True``, when ``filters`` has no
+    active thresholds (e.g. ``no_filters.json``), or when no models remain.
+    """
+    if save_all or not isinstance(filters, dict) or not filters:
+        return []
+    if not observed_stats or int(total_models) <= 0:
+        return []
+    remaining_models = int(total_models) - len(observed_stats)
+    if remaining_models <= 0:
+        return []
+
+    metric_bounds = REACHABLE_METRIC_BOUNDS if bounds is None else bounds
+    if allowed_metrics is not None:
+        candidate_stats = list(dict.fromkeys(str(m) for m in allowed_metrics))
+    else:
+        seen_stats: dict[str, None] = {}
+        for model_dict in observed_stats.values():
+            if isinstance(model_dict, dict):
+                for key in model_dict.keys():
+                    seen_stats.setdefault(str(key), None)
+        candidate_stats = list(seen_stats.keys())
+
+    out_of_reach: list[str] = []
+    for stat_key in candidate_stats:
+        full_metric = f"{metric_prefix}{stat_key}" if metric_prefix else stat_key
+        filter_key = f"Average_{full_metric}"
+        spec = filters.get(filter_key)
+        if not isinstance(spec, dict):
+            continue
+        threshold = spec.get("threshold")
+        if threshold is None or not _is_finite_number(threshold):
+            continue
+        threshold_f = float(threshold)
+        higher = bool(spec.get("higher", True))
+
+        bound_pair = metric_bounds.get(full_metric)
+        if bound_pair is None:
+            continue
+        lower_bound, upper_bound = bound_pair
+
+        finite_vals: list[float] = []
+        for model_dict in observed_stats.values():
+            if not isinstance(model_dict, dict) or stat_key not in model_dict:
+                continue
+            kind, num = classify_filter_value(model_dict[stat_key])
+            if kind == "finite" and num is not None:
+                finite_vals.append(num)
+        if not finite_vals:
+            continue
+
+        # Guard against scale mismatches (e.g. synthetic 0-100 pLDDT inputs): never
+        # apply a bound that observed values themselves already violate.
+        if upper_bound is not None and any(v > upper_bound for v in finite_vals):
+            continue
+        if lower_bound is not None and any(v < lower_bound for v in finite_vals):
+            continue
+
+        denom = len(finite_vals) + remaining_models
+        digits = 4 if (stat_key == "ipSAE" or full_metric == "ipSAE") else 2
+        if higher:
+            if upper_bound is None:
+                continue
+            best_raw = (sum(finite_vals) + remaining_models * float(upper_bound)) / denom
+            best_rounded = round(min(float(upper_bound), best_raw + 1e-12), digits)
+            if best_rounded < threshold_f:
+                out_of_reach.append(filter_key)
+        else:
+            if lower_bound is None:
+                continue
+            best_raw = (sum(finite_vals) + remaining_models * float(lower_bound)) / denom
+            best_rounded = round(max(float(lower_bound), best_raw - 1e-12), digits)
+            if best_rounded > threshold_f:
+                out_of_reach.append(filter_key)
+
+    return out_of_reach
 
 
 def resolve_filter_json_path(

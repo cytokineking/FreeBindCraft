@@ -178,6 +178,46 @@ class RepoContractLintTests(unittest.TestCase):
                     argv = launch.call_args.args[0]
                     self.assertEqual(argv[argv.index("--backend") + 1], expected)
                     self.assertNotIn("--no-pyrosetta", argv)
+                    self.assertIn("--no-plots", argv)
+                    self.assertIn("--no-animations", argv)
+                    self.assertNotIn("--plots", argv)
+                    self.assertNotIn("--animations", argv)
+
+    def test_docker_wizard_media_defaults_and_opt_in_forwarding(self):
+        import docker_cli
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, plots_ans, anim_ans, exp_present, exp_absent in [
+                ("defaults_off", "", "", ["--no-plots", "--no-animations"], ["--plots", "--animations"]),
+                ("explicit_opt_in", "y", "y", ["--plots", "--animations"], ["--no-plots", "--no-animations"]),
+                ("plots_only", "y", "n", ["--plots", "--no-animations"], ["--no-plots", "--animations"]),
+            ]:
+                def answer(prompt, _p=plots_ans, _a=anim_ans):
+                    for label, response in [
+                        ("Enter project", "fixture"),
+                        ("Enter path to PDB", str(ROOT / "example/PDL1.pdb")),
+                        ("Enter output directory", tmp),
+                        ("Enable saving plots?", _p),
+                        ("Enable saving animations?", _a),
+                    ]:
+                        if prompt.startswith(label):
+                            return response
+                    return ""
+
+                with self.subTest(case=case), contextlib.ExitStack() as stack:
+                    stack.enter_context(patch("builtins.input", side_effect=answer))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    stack.enter_context(patch.object(docker_cli, "require_executable"))
+                    stack.enter_context(patch.object(docker_cli, "list_local_docker_images", return_value=[]))
+                    stack.enter_context(patch.object(docker_cli, "list_json_basenames_in_image", return_value=[]))
+                    launch = stack.enter_context(patch.object(
+                        docker_cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
+                    ))
+                    docker_cli.main()
+                    argv = launch.call_args.args[0]
+                    for flag in exp_present:
+                        self.assertIn(flag, argv)
+                    for flag in exp_absent:
+                        self.assertNotIn(flag, argv)
 
     def test_docs_reject_stale_telemetry_ignored_links_and_orphan_plots(self):
         with tempfile.TemporaryDirectory() as tmp:

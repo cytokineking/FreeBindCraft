@@ -130,7 +130,64 @@ Verbatim notice from the upstream ColabDesign license:
 
 ---
 
-## 5. Additional External Tools and Runtime Dependencies
+## 5. `colabfold-cuda` `omm/relax` and Bundled `liblbfgs` (`third_party/omm_relax/`)
+
+Source: https://github.com/sokrypton/colabfold-cuda (`omm/relax/`)  
+FreeBindCraft vendors the native CUDA Amber99SB relaxation engine from `colabfold-cuda`
+under `third_party/omm_relax/` (with optional `--serve` JSON-line daemon mode and
+`build_omm_relax.sh` added for FreeBindCraft's orthogonal `--relax-backend omm-cuda` path).
+Verbatim notice from upstream `LICENSE` (also preserved in
+[third_party/omm_relax/LICENSE](third_party/omm_relax/LICENSE)):
+
+```text
+----------------------------------------------------------------------------
+"THE BEER-WARE LICENSE" (Revision 42):
+
+Sergey Ovchinnikov <https://github.com/sokrypton> wrote this. As long as you
+retain this notice you can do whatever you want with this stuff. If we meet
+some day, and you think this stuff is worth it, you can buy me a beer in
+return.
+----------------------------------------------------------------------------
+```
+
+- **Generated Amber99SB and AlphaFold2 stereochemical violation tables (`third_party/omm_relax/amber99sb.inc`, `third_party/omm_relax/af2_violations.inc`, `third_party/omm_relax/gen_amber99sb.py`, `third_party/omm_relax/gen_af2_violations.py`):**
+  - `amber99sb.inc` is a pre-generated parameter table emitted by `gen_amber99sb.py` from OpenMM's `amber99sb.xml` force-field definition (OpenMM, **MIT/LGPL**; Amber99SB parameters published by Hornak et al., *Proteins* 2006).
+  - `af2_violations.inc` is a pre-generated numerical bounds table vendored from `colabfold-cuda` (Beerware License) and produced by `gen_af2_violations.py` from Google DeepMind AlphaFold2's `alphafold.common.residue_constants` (**Apache-2.0**, `Copyright 2021 DeepMind Technologies Limited`). AlphaFold2's `residue_constants` in turn loads Engh & Huber stereochemical bond/angle reference values from **OpenStructure**'s `stereo_chemical_props.txt` pinned by AlphaFold2 at revision `7102c63615b64735c4941278d92b554ec94415f8` (`https://git.scicore.unibas.ch/schwede/openstructure/-/raw/7102c63615b64735c4941278d92b554ec94415f8/modules/mol/alg/src/stereo_chemical_props.txt`). The OpenStructure project is licensed under **LGPL-3.0** (`https://openstructure.org/install/#license`). FreeBindCraft does not redistribute OpenStructure source code or `stereo_chemical_props.txt` itself; downstream redistributors regenerating or bundling `stereo_chemical_props.txt` directly should independently verify applicable LGPL-3.0 / upstream data redistribution requirements.
+
+- **Bundled `liblbfgs` (`third_party/omm_relax/lbfgs/`):** Retained under the **MIT License**
+  (copied verbatim from `third_party/omm_relax/lbfgs/lbfgs.h`):
+
+```text
+Copyright (c) 1990, Jorge Nocedal
+Copyright (c) 2007-2010 Naoaki Okazaki
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+- **Generated parameter tables (`amber99sb.inc`, `af2_violations.inc`):** Generated from
+  OpenMM's Amber99SB / hydrogen parameter XMLs (MIT) and AlphaFold2's `residue_constants`
+  stereochemical bounds (Apache-2.0) via `gen_amber99sb.py` and `gen_af2_violations.py`.
+
+---
+
+## 6. Additional External Tools and Runtime Dependencies
 
 | Component | Repository / Source | License |
 | --- | --- | --- |
@@ -155,7 +212,7 @@ Verbatim notice from the upstream ColabDesign license:
 
 ---
 
-## 6. Container Image Redistribution Notice
+## 7. Container Image Redistribution Notice
 
 Locally built Docker images ([Dockerfile](Dockerfile)) install pinned third-party
 runtime packages (including Conda/Ubuntu OS packages, `tmol`, `OpenMM`, `ffmpeg`, and

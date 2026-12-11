@@ -46,7 +46,34 @@ STDLIB_ONLY_MODULES = (
     "functions/trajectory_scheduler.py",
     "functions/contracts.py",
     "functions/telemetry_utils.py",
+    "functions/xla_flags.py",
 )
+
+SEAM_LAZY_RUNTIME_MODULES = (
+    "functions/xla_flags.py",
+    "functions/runtime_lifecycle.py",
+    "functions/design_loop.py",
+    "functions/mpnn_patches.py",
+    "functions/af2_loss_patches.py",
+    "functions/cuda_policy.py",
+    "functions/af2_padding.py",
+    "functions/af2_kernels_pallas.py",
+    "functions/val_scan.py",
+    "functions/relax_backends.py",
+    "functions/cuda_stream_runner.py",
+)
+
+SEAM_FORBIDDEN_TOP_LEVEL_IMPORTS = frozenset({
+    "jax",
+    "haiku",
+    "colabdesign",
+    "cuequivariance_jax",
+    "cuequivariance_ops_jax",
+    "torch",
+    "tmol",
+    "triton",
+    "colabfold_kernels",
+})
 
 SHELL_SCRIPTS = (
     "install_bindcraft.sh",
@@ -371,6 +398,16 @@ def check_lazy_runtime_imports() -> list[str]:
             errors.append(f"functions/cuda_utils.py: forbids top-level imports of {bad_cu}")
     if not (ROOT / "tests/test_cuda_kernels.py").is_file():
         errors.append("tests/test_cuda_kernels.py is missing")
+
+    for rel_path in SEAM_LAZY_RUNTIME_MODULES:
+        seam_path = ROOT / rel_path
+        if not seam_path.is_file():
+            errors.append(f"{rel_path} is missing")
+            continue
+        seam_tree = ast.parse(seam_path.read_text(encoding="utf-8"), filename=str(seam_path))
+        bad_seam = sorted(_top_level_imported_roots(seam_tree) & SEAM_FORBIDDEN_TOP_LEVEL_IMPORTS)
+        if bad_seam:
+            errors.append(f"{rel_path}: forbids top-level imports of {bad_seam}")
 
     # Ban importing lazy `pr` by value from pyrosetta_utils across functions/ and extras/
     for folder in ("functions", "extras"):

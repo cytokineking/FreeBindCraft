@@ -6,29 +6,38 @@
 ############## ColabDesign functions
 ####################################
 ### Import dependencies
-import gc, os, re, shutil, math, pickle
+import gc, hashlib, os, re, shutil, math, pickle, sys
 from collections import OrderedDict
 import contextlib
+import threading
 import time
 import warnings
+from .xla_flags import preserve_xla_flags_for_colabdesign
 import matplotlib.cm as cm
 import matplotlib.pyplot as plt
 import numpy as np
 import jax
 import jax.numpy as jnp
 from scipy.special import softmax
-from colabdesign import mk_afdesign_model, clear_mem as _colabdesign_clear_mem
+with preserve_xla_flags_for_colabdesign():
+    from colabdesign import mk_afdesign_model, clear_mem as _colabdesign_clear_mem
+    from colabdesign.mpnn import mk_mpnn_model
+    from colabdesign.af.alphafold.common import residue_constants
+    from colabdesign.af.loss import get_ptm, mask_loss, get_dgram_bins, _get_con_loss
+    from colabdesign.shared.utils import Key, copy_dict
 
 
 def clear_mem():
     """Clear ColabDesign/JAX live buffers and release freed Metal MLX pool pages."""
     _colabdesign_clear_mem()
     _clear_metal_cache()
-from colabdesign.mpnn import mk_mpnn_model
-from colabdesign.af.alphafold.common import residue_constants
-from colabdesign.af.loss import get_ptm, mask_loss, get_dgram_bins, _get_con_loss
-from colabdesign.shared.utils import copy_dict
 from .biopython_utils import hotspot_residues, calculate_clash_score, calc_ss_percentage, calculate_percentages
+from .contracts import (
+    checks_out_of_reach,
+    early_filter_prune_enabled,
+    filter_value_fails,
+    has_active_filters,
+)
 from .pyrosetta_utils import pr_relax, pr_relax_batch, align_pdbs
 from .generic_utils import update_failures
 from .logging_utils import vprint
@@ -53,11 +62,18 @@ def save_design_animation(af_model, output_path):
         plt.close('all')
 
 def _target_pdb_key(starting_pdb):
-    """Return a stable cache key for a PDB path or inline PDB text."""
+    """Return a stable content-addressed cache key for a PDB path or inline PDB text."""
     starting_pdb = os.fspath(starting_pdb)
     if "\n" not in starting_pdb:
         stat = os.stat(starting_pdb)
-        return (os.path.realpath(starting_pdb), stat.st_size, stat.st_mtime_ns)
+        h = hashlib.sha256()
+        with open(starting_pdb, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return (os.path.realpath(starting_pdb), stat.st_size, stat.st_mtime_ns, h.hexdigest())
     return starting_pdb
 
 
@@ -77,6 +93,20 @@ def _release_af_model_state(model, *, reset_tmp_schema=False):
             })
     if hasattr(model, "aux"):
         del model.aux
+    if hasattr(model, "_fbc_last_lazy_aux_ref"):
+        delattr(model, "_fbc_last_lazy_aux_ref")
+    if hasattr(model, "_fbc_keep_heavy_aux"):
+        model._fbc_keep_heavy_aux = False
+    if hasattr(model, "_fbc_skip_traj_capture"):
+        model._fbc_skip_traj_capture = False
+    if hasattr(model, "_fbc_pipeline"):
+        model._fbc_pipeline = None
+    if hasattr(model, "_fbc_sg_pipe"):
+        model._fbc_sg_pipe = None
+    if hasattr(model, "_fbc_internal_predict"):
+        model._fbc_internal_predict = False
+    if hasattr(model, "_fbc_internal_best_id"):
+        model._fbc_internal_best_id = None
     if hasattr(model, "_inputs") and isinstance(model._inputs, dict):
         model._inputs.pop("prev", None)
 
@@ -229,8 +259,10 @@ def build_validation_fori_fn(model, *, use_lean_prev=True):
     and executes the full `fn` on the final recycle `keys_arr[num_recycles]`.
     """
     model_dict = model._model
-    full_fn = model_dict["fn"]
-    prev_fn = model_dict.get("prev_fn") if use_lean_prev else None
+    raw_full = model_dict["fn"]
+    full_fn = getattr(raw_full, "_fbc_compile_lock_orig", raw_full)
+    raw_prev = model_dict.get("prev_fn") if use_lean_prev else None
+    prev_fn = getattr(raw_prev, "_fbc_compile_lock_orig", raw_prev) if raw_prev is not None else None
     use_initial_atom_pos = bool(model._args.get("use_initial_atom_pos", False))
 
     def _fori_predict(params, model_params, shared_inputs, init_prev, keys_arr):
@@ -335,6 +367,8 @@ def _should_use_lean_prev(model, backprop):
         return False
     if model._args.get("debug", False):
         return False
+    if bool(model._args.get("use_multimer", False)) and bool(model._args.get("use_dgram", False)):
+        return False
     post_cbs = (getattr(model, "_callbacks", None) or {}).get("model", {}).get("post")
     if post_cbs:
         return False
@@ -356,17 +390,19 @@ def _can_use_val_foriloop(model, backprop, recycle_mode, num_recycles):
         return False
     if model._args.get("debug", False):
         return False
+    if bool(model._args.get("use_multimer", False)) and bool(model._args.get("use_dgram", False)):
+        return False
     post_cbs = (getattr(model, "_callbacks", None) or {}).get("model", {}).get("post")
     if post_cbs:
         return False
     return True
 
 
-def _cuda_subbatch_threshold():
+def _cuda_subbatch_threshold(*, validation_only: bool = False):
     """Return active CUDA subbatching threshold (VRAM-gated 384-1024 with cuEquivariance, 384 stock)."""
     try:
         from .cuda_utils import cuda_subbatch_threshold
-        return cuda_subbatch_threshold()
+        return cuda_subbatch_threshold(validation_only=validation_only)
     except Exception:
         return 384
 
@@ -418,330 +454,46 @@ def _normalize_device_inputs(model, dev):
 
 
 def _install_colabdesign_runtime_optimizations():
-    """Install idempotent exact-numerics caching & JIT deduplication hooks in ColabDesign."""
+    """Install idempotent exact-numerics caching & JIT deduplication hooks in ColabDesign.
+
+    Delegates in deterministic lane order (A1 -> A3 -> A2 -> B1) to per-lane
+    idempotent installers while preserving ``_RUNTIME_OPTS_INSTALLED`` and exact
+    module attribute identity on ``colabdesign_utils``.
+    """
     global _RUNTIME_OPTS_INSTALLED
     if _RUNTIME_OPTS_INSTALLED:
         return
     _RUNTIME_OPTS_INSTALLED = True
 
-    from colabdesign.af.alphafold.model import data as af_data
-    from colabdesign.af import design as af_design
-    from colabdesign.af import model as af_model_mod
-    from colabdesign.shared import model as shared_model
-    from colabdesign.shared.utils import to_float, to_list
+    try:
+        from . import af2_loss_patches, design_loop, runtime_lifecycle, val_scan
 
-    # 1. Share immutable AF2 Haiku params across length switches and design/validation models,
-    #    reloading transparently if clear_mem() deleted the cached device arrays.
-    if not getattr(af_data.get_model_haiku_params, "_fbc_shared_cached", False):
-        orig_get_params = af_data.get_model_haiku_params
-
-        def _cached_get_params(model_name, data_dir=".", fuse=None):
-            fuse_key = None if fuse is None else bool(fuse)
-            dev_key = str(jax.devices()[0])
-            key = (os.path.realpath(str(data_dir)), str(model_name), fuse_key, jax.default_backend(), dev_key)
-            cached = _SHARED_AF_PARAMS.get(key)
-            if cached is not None and _tree_has_deleted_array(cached):
-                _SHARED_AF_PARAMS.pop(key, None)
-                cached = None
-            if cached is None:
-                loaded = orig_get_params(model_name=model_name, data_dir=data_dir, fuse=fuse)
-                if loaded is None:
-                    return None
-                _SHARED_AF_PARAMS[key] = loaded
-                return loaded
-            return cached
-
-        _cached_get_params._fbc_shared_cached = True
-        af_data.get_model_haiku_params = _cached_get_params
-
-    # 2. Attach lean `prev`-only JIT entry point to mk_af_model._get_model so stopped
-    #    recycles dead-code-eliminate unused PAE/distogram/pLDDT/masked_msa heads and losses.
-    if not getattr(af_model_mod.mk_af_model._get_model, "_fbc_prev_fn_patched", False):
-        orig_get_model = af_model_mod.mk_af_model._get_model
-
-        def _get_model_with_prev_fn(self, cfg, callback=None):
-            res = orig_get_model(self, cfg, callback=callback)
-            if isinstance(res, dict) and "prev_fn" not in res:
-                runner = res.get("runner")
-                if runner is not None and callable(getattr(runner, "apply", None)):
-                    res["prev_fn"] = jax.jit(_build_prev_only_callable(self, runner))
-                    res["_fbc_prev_fn_compiled"] = False
-            return res
-
-        _get_model_with_prev_fn._fbc_prev_fn_patched = True
-        af_model_mod.mk_af_model._get_model = _get_model_with_prev_fn
-
-    # 3. Collapse redundant grad_fn (3 -> 1) and fn (2 -> 1) compiles by normalizing
-    #    device placement & dtypes of params['seq'], inputs['prev'], and opt scalars
-    if not getattr(af_design._af_design._single, "_fbc_jit_norm", False):
-        def _norm_single(self, model_params, backprop=True):
-            from .af2_graph_patches import static_empty_extra_msa_context
-
-            dev = jax.devices()[0]
-            self._inputs["opt"] = self.opt
-            _normalize_device_inputs(self, dev)
-            is_static_empty = _should_use_static_empty_extra_msa(self, self._inputs)
-            call_inputs = _tag_static_empty_extra_msa_inputs(self._inputs, is_static_empty)
-            flags = [self._params, model_params, call_inputs, self.key()]
-            with static_empty_extra_msa_context(is_static_empty):
-                if backprop:
-                    (loss, aux), grad = self._model["grad_fn"](*flags)
-                else:
-                    loss, aux = self._model["fn"](*flags)
-                    grad = jax.tree_util.tree_map(np.zeros_like, self._params)
-            aux.update({"loss": loss, "grad": grad})
-            return aux
-
-        _norm_single._fbc_jit_norm = True
-        af_design._af_design._single = _norm_single
-
-    if not getattr(getattr(af_design._af_design, "_single_prev", None), "_fbc_prev_single", False):
-        def _single_prev(self, model_params):
-            from .af2_graph_patches import static_empty_extra_msa_context
-
-            dev = jax.devices()[0]
-            self._inputs["opt"] = self.opt
-            _normalize_device_inputs(self, dev)
-            is_static_empty = _should_use_static_empty_extra_msa(self, self._inputs)
-            call_inputs = _tag_static_empty_extra_msa_inputs(self._inputs, is_static_empty)
-            flags = [self._params, model_params, call_inputs, self.key()]
-            with static_empty_extra_msa_context(is_static_empty):
-                prev = self._model["prev_fn"](*flags)
-            self._model["_fbc_prev_fn_compiled"] = True
-            return prev
-
-        _single_prev._fbc_prev_single = True
-        af_design._af_design._single_prev = _single_prev
-
-    if not getattr(af_design._af_design._recycle, "_fbc_cached_prev", False):
-        orig_recycle = af_design._af_design._recycle
-
-        def _fast_recycle(self, model_params, num_recycles=None, backprop=True):
-            a = self._args
-            mode = a["recycle_mode"]
-            if mode not in ("backprop", "add_prev") and ("prev" not in self._inputs or a["clear_prev"]):
-                dev = jax.devices()[0]
-                prev, init_atom_pos = _build_initial_recycle_state(self, dev)
-                self._inputs["prev"] = prev
-                if a["use_initial_atom_pos"]:
-                    self._inputs["initial_atom_pos"] = init_atom_pos
-
-                if num_recycles is None:
-                    num_recycles = self.opt["num_recycles"]
-                num_recycles = int(num_recycles)
-                cycles = num_recycles + 1
-
-                if _can_use_val_foriloop(self, backprop, mode, num_recycles):
-                    from .af2_graph_patches import static_empty_extra_msa_context
-
-                    self._inputs["opt"] = self.opt
-                    _normalize_device_inputs(self, dev)
-                    use_lean = (
-                        _lean_stopped_recycle_mode() != "off"
-                        and _all_loss_callbacks_prev_readonly(self)
-                    )
-                    is_static_empty = _should_use_static_empty_extra_msa(self, self._inputs)
-                    cache_sig = (
-                        id(self._model["fn"]),
-                        id(self._model.get("prev_fn")) if use_lean else None,
-                        bool(a.get("use_initial_atom_pos", False)),
-                        is_static_empty,
-                    )
-                    fori_cache = self._model.setdefault("_fbc_fori_predict_cache", {})
-                    fori_fn = fori_cache.get(cache_sig)
-                    if fori_fn is None:
-                        fori_fn = build_validation_fori_fn(self, use_lean_prev=use_lean)
-                        fori_cache[cache_sig] = fori_fn
-                    keys_arr = jax.device_put(
-                        jnp.stack([self.key() for _ in range(cycles)], axis=0), dev
-                    )
-                    shared_inputs = {k: v for k, v in self._inputs.items() if k != "prev"}
-                    shared_inputs = _tag_static_empty_extra_msa_inputs(shared_inputs, is_static_empty)
-                    with static_empty_extra_msa_context(is_static_empty):
-                        loss, aux = fori_fn(
-                            self._params,
-                            model_params,
-                            shared_inputs,
-                            self._inputs["prev"],
-                            keys_arr,
-                        )
-                    grad_zeros = jax.tree_util.tree_map(np.zeros_like, self._params)
-                    aux.update({"loss": loss, "grad": grad_zeros, "num_recycles": num_recycles})
-                    self._inputs["prev"] = aux["prev"]
-                    if a["use_initial_atom_pos"]:
-                        self._inputs["initial_atom_pos"] = aux["prev"]["prev_pos"]
-                    return aux
-
-                mask = [0] * cycles
-                if mode == "sample":
-                    mask[np.random.randint(0, cycles)] = 1
-                if mode == "average":
-                    mask = [1 / cycles] * cycles
-                if mode == "last":
-                    mask[-1] = 1
-                if mode == "first":
-                    mask[0] = 1
-
-                grad = []
-                for idx_c, m in enumerate(mask):
-                    is_stopped_nonfinal = (m == 0 and idx_c < cycles - 1)
-                    if is_stopped_nonfinal and _should_use_lean_prev(self, backprop):
-                        prev_out = self._single_prev(model_params)
-                        self._inputs["prev"] = prev_out
-                        if a["use_initial_atom_pos"]:
-                            self._inputs["initial_atom_pos"] = prev_out["prev_pos"]
-                        continue
-                    if m == 0:
-                        aux = self._single(model_params, backprop=False)
-                    else:
-                        aux = self._single(model_params, backprop)
-                        if m == 1:
-                            grad.append(aux["grad"])
-                        else:
-                            grad.append(jax.tree_util.tree_map(lambda x, w=m: x * w, aux["grad"]))
-                    self._inputs["prev"] = aux["prev"]
-                    if a["use_initial_atom_pos"]:
-                        self._inputs["initial_atom_pos"] = aux["prev"]["prev_pos"]
-
-                if len(grad) == 1:
-                    aux["grad"] = grad[0]
-                else:
-                    aux["grad"] = jax.tree_util.tree_map(lambda *x: np.stack(x).sum(0), *grad)
-                aux["num_recycles"] = num_recycles
-                return aux
-            return orig_recycle(self, model_params, num_recycles=num_recycles, backprop=backprop)
-
-        _fast_recycle._fbc_cached_prev = True
-        af_design._af_design._recycle = _fast_recycle
-
-    # 4. Eliminate redundant np.stack + .mean(0) double host copy in run() when num_models == 1
-    if not getattr(af_design._af_design.run, "_fbc_single_model_run", False):
-        def _fast_run(self, num_recycles=None, num_models=None, sample_models=None, models=None,
-                      backprop=True, callback=None, model_nums=None, return_aux=False):
-            for fn in self._callbacks["design"]["pre"]:
-                fn(self)
-
-            if model_nums is None:
-                model_nums = self._get_model_nums(num_models, sample_models, models)
-            assert len(model_nums) > 0, "ERROR: no model params defined"
-
-            auxs = []
-            for n in model_nums:
-                p = self._model_params[n]
-                auxs.append(self._recycle(p, num_recycles=num_recycles, backprop=backprop))
-
-            if len(auxs) == 1:
-                # Single device-to-host transfer per leaf, then independent writable host
-                # arrays for `self.aux` and `self.aux["all"]` (no read-only JAX views,
-                # no cross-aliasing, and no `np.stack` + `.mean(0)` reduction overhead).
-                host_leaves = jax.tree_util.tree_map(np.asarray, auxs[0])
-                self.aux = jax.tree_util.tree_map(
-                    lambda x: x.astype(np.float64, copy=True) if x.dtype == np.bool_ else np.array(x, copy=True),
-                    host_leaves,
-                )
-                self.aux["all"] = jax.tree_util.tree_map(
-                    lambda x: np.expand_dims(x, axis=0).copy(),
-                    host_leaves,
-                )
-            else:
-                auxs = jax.tree_util.tree_map(lambda *x: np.stack(x), *auxs)
-
-                def avg_or_first(x):
-                    if np.issubdtype(x.dtype, np.integer):
-                        return x[0]
-                    return x.mean(0)
-
-                self.aux = jax.tree_util.tree_map(avg_or_first, auxs)
-                self.aux["atom_positions"] = auxs["atom_positions"][0]
-                self.aux["all"] = auxs
-
-            for fn in (self._callbacks["design"]["post"] + to_list(callback)):
-                fn(self)
-
-            self.aux["log"] = {**self.aux["losses"]}
-            self.aux["log"]["plddt"] = 1 - self.aux["log"]["plddt"]
-            for k in ["loss", "i_ptm", "ptm"]:
-                self.aux["log"][k] = self.aux[k]
-            for k in ["hard", "soft", "temp"]:
-                self.aux["log"][k] = self.opt[k]
-
-            if self.protocol in ["fixbb", "partial"] or (self.protocol == "binder" and self._args["redesign"]):
-                if self.protocol == "partial":
-                    aatype = self.aux["aatype"][..., self.opt["pos"]]
-                else:
-                    aatype = self.aux["seq"]["pseudo"].argmax(-1)
-                mask = self._wt_aatype != -1
-                true = self._wt_aatype[mask]
-                pred = aatype[..., mask]
-                self.aux["log"]["seqid"] = (true == pred).mean()
-
-            self.aux["log"] = to_float(self.aux["log"])
-            self.aux["log"].update({
-                "recycles": int(self.aux["num_recycles"]),
-                "models": model_nums,
-            })
-            if return_aux:
-                return self.aux
-
-        _fast_run._fbc_single_model_run = True
-        af_design._af_design.run = _fast_run
-
-    # 3. Reuse compiled optax update_grad function across trajectory restarts
-    if not getattr(shared_model.design_model.set_optimizer, "_fbc_opt_cached", False):
-        import optax
-
-        orig_set_opt = shared_model.design_model.set_optimizer
-
-        def _cached_set_optimizer(self, optimizer=None, learning_rate=None, norm_seq_grad=None, **kwargs):
-            if optimizer is None:
-                optimizer = self._args["optimizer"]
-            if learning_rate is not None:
-                self.opt["learning_rate"] = learning_rate
-            if norm_seq_grad is not None:
-                self.opt["norm_seq_grad"] = norm_seq_grad
-            if kwargs:
-                return orig_set_opt(self, optimizer=optimizer, learning_rate=learning_rate,
-                                    norm_seq_grad=norm_seq_grad, **kwargs)
-            key = (str(optimizer), jax.default_backend())
-            if key not in _SHARED_OPT_CACHE:
-                supported_opts = {
-                    "adabelief", "adafactor", "adagrad", "adam", "adamw",
-                    "fromage", "lamb", "lars", "noisy_sgd", "dpsgd",
-                    "radam", "rmsprop", "sgd", "sm3", "yogi",
-                }
-                if optimizer not in supported_opts:
-                    raise KeyError(optimizer)
-                o = getattr(optax, optimizer)(1.0)
-                def update_grad(state, grad, params):
-                    updates, state = o.update(grad, state, params)
-                    grad = jax.tree_util.tree_map(lambda x: -x, updates)
-                    return state, grad
-                _SHARED_OPT_CACHE[key] = (o, jax.jit(update_grad))
-            o, jit_update = _SHARED_OPT_CACHE[key]
-            if "seq" in self._params:
-                self._params["seq"] = jax.device_put(
-                    jnp.asarray(self._params["seq"], dtype=jnp.float32), jax.devices()[0]
-                )
-            self._state = o.init(self._params)
-            self._optimizer = jit_update
-
-        _cached_set_optimizer._fbc_opt_cached = True
-        shared_model.design_model.set_optimizer = _cached_set_optimizer
+        cdu_mod = sys.modules.get(__name__)
+        # Deterministic lane order: A1 -> A3 -> A2 -> B1
+        runtime_lifecycle.install_param_cache_hooks(cdu_mod)
+        af2_loss_patches.install_model_loss_hooks(cdu_mod)
+        design_loop.install_design_loop_hooks(cdu_mod)
+        val_scan.install_validation_recycle_hooks(cdu_mod)
+    except Exception:
+        _RUNTIME_OPTS_INSTALLED = False
+        raise
 
 
 def _default_runtime_cache_len_slots():
-    """Return runtime multi-length LRU slot count (1 by default; opt-in via env override)."""
-    env_slots = os.environ.get("FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS")
-    if env_slots is not None and env_slots.strip() != "":
-        try:
-            return max(1, int(env_slots))
-        except ValueError:
-            return 1
-    return 1
+    """Return runtime multi-length LRU slot count (1 by default; opt-in via env override).
+
+    Honors ``BINDCRAFT_RUNTIME_LRU_SLOTS`` first, then legacy
+    ``FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS``, defaulting to 1 for bare
+    constructor compatibility. Campaign runs pass VRAM-tiered slots via
+    ``runtime_lifecycle.recommended_runtime_lru_slots()``.
+    """
+    from . import runtime_lifecycle
+    explicit = runtime_lifecycle.parse_explicit_lru_slots_env()
+    return 1 if explicit is None else explicit
 
 
 class TrajectoryDesignRuntime:
-    """AF2 weights and JIT functions for one active exact binder length (or RAM-aware LRU)."""
+    """AF2 weights and JIT functions for one active exact binder length (or bounded LRU)."""
 
     def __init__(self, max_cached_lengths=None):
         self.model = None
@@ -754,34 +506,40 @@ class TrajectoryDesignRuntime:
         self.max_cached_lengths = max(1, int(max_cached_lengths))
         self._length_cache = OrderedDict()
 
-    def invalidate(self):
-        """Retire a runner only after its outputs and validators are finished.
+    def invalidate(self, *, hard_reset=True):
+        """Retire cached runners after their outputs and validators are finished.
 
-        Do not call ColabDesign's clear_mem here: it deletes *all* live backend
-        buffers, including buffers held by unrelated callers. Dropping the
-        model, clearing JAX caches, and releasing unreferenced Metal/MLX cache
-        pools lets unreachable buffers and executables go without invalidating
-        objects that still have owners.
+        Never calls ColabDesign's global ``clear_mem`` (which destroys live
+        ``_SHARED_AF_PARAMS``, ``_MPNN_MODEL_CACHE``, and ``_SHARED_OPT_CACHE``).
+        Only clears global JAX caches when ``hard_reset=True``.
         """
-        if self.model is not None and hasattr(self.model, "_fbc_zero_prev_cache"):
-            delattr(self.model, "_fbc_zero_prev_cache")
+        retired = []
+        if self.model is not None:
+            retired.append(self.model)
         for _, entry in list(self._length_cache.items()):
-            if hasattr(entry[0], "_fbc_zero_prev_cache"):
-                delattr(entry[0], "_fbc_zero_prev_cache")
+            if entry[0] is not self.model:
+                retired.append(entry[0])
         self.model = self.initial_opt = self.signature = None
         self._warm_snapshot = None
         self._length_cache.clear()
         self.lengths.clear()
         # ColabDesign's bound methods and callbacks form reference cycles.
-        gc.collect()
-        jax.clear_caches()
-        gc.collect()
-        _clear_metal_cache()
+        from . import runtime_lifecycle
+        for m in retired:
+            if hasattr(m, "_fbc_zero_prev_cache"):
+                delattr(m, "_fbc_zero_prev_cache")
+        del retired
+        runtime_lifecycle.retire_runtime_caches(sys.modules.get(__name__), hard_reset=hard_reset)
 
-    def release_outputs(self):
+    def release_outputs(self, *, prune_staging_caches=False, protected_runtimes=()):
         """Called after the driver has consumed the finished trajectory."""
-        _release_af_model_state(self.model)
-        _clear_metal_cache()
+        from . import runtime_lifecycle
+        runtime_lifecycle.release_transient_buffers(
+            self.model,
+            prune_staging_caches=bool(prune_staging_caches),
+            protected_runtimes=protected_runtimes,
+            cdu_mod=sys.modules.get(__name__),
+        )
 
     def _apply_design_weights(self, model, helicity, settings, *, fresh):
         model.opt["weights"].update(pae=settings["weights_pae_intra"], plddt=settings["weights_plddt"],
@@ -807,47 +565,77 @@ class TrajectoryDesignRuntime:
                 model.opt["weights"][name] = weight
 
     def prepare(self, starting_pdb, chain, hotspot, length, seed, helicity, settings):
+        from . import runtime_lifecycle
         _install_colabdesign_runtime_optimizations()
+        cdu_mod = sys.modules.get(__name__)
         backend = jax.default_backend()
-        cuda_limit = _cuda_subbatch_threshold() if backend != "metal" else 384
+        cuda_limit = _cuda_subbatch_threshold(validation_only=False) if backend != "metal" else 384
+        cuda_val_limit = _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
         target = _target_pdb_key(starting_pdb)
-        signature = (backend, cuda_limit, target, chain, hotspot, settings["af_params_dir"], settings["use_multimer_design"],
+        signature = (backend, cuda_limit, cuda_val_limit, target, chain, hotspot, settings["af_params_dir"], settings["use_multimer_design"],
                      settings["num_recycles_design"], settings["use_rg_loss"],
                      settings["use_i_ptm_loss"], settings["use_termini_distance_loss"])
         warm_key = (signature, int(length), settings["omit_AAs"],
                     settings["rm_template_seq_design"], settings["rm_template_sc_design"],
-                    os.environ.get("FREEBINDCRAFT_METAL_CHUNKING", ""))
+                    os.environ.get("FREEBINDCRAFT_METAL_CHUNKING", ""),
+                    os.environ.get("FREEBINDCRAFT_CUDA_FLASH_CHUNKS", ""),
+                    os.environ.get("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE", ""))
 
         if self.signature is not None and signature != self.signature:
-            self.invalidate()
+            self.invalidate(hard_reset=(self.max_cached_lengths == 1))
         elif self.max_cached_lengths > 1 and length in self._length_cache:
             self._length_cache.move_to_end(length)
             cached_model, cached_opt, cached_snap = self._length_cache[length]
-            if self.model is not None and self.model is not cached_model:
-                _clear_metal_cache()
-            self.model, self.initial_opt, self._warm_snapshot = cached_model, cached_opt, cached_snap
+            if _tree_has_deleted_array(getattr(cached_model, "_model_params", None)):
+                self._length_cache.pop(length, None)
+                self.lengths.discard(length)
+                prev_model = self.model if self.model is not cached_model else None
+                self.model = self.initial_opt = self._warm_snapshot = None
+                runtime_lifecycle.release_transient_buffers(
+                    prev_model, cached_model, drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                )
+            else:
+                if self.model is not None and self.model is not cached_model:
+                    runtime_lifecycle.release_transient_buffers(
+                        self.model, clear_jax_caches=False, cdu_mod=cdu_mod
+                    )
+                self.model, self.initial_opt, self._warm_snapshot = cached_model, cached_opt, cached_snap
         elif self.model is not None:
-            # CUDA prep chooses its subbatch regime only on construction (384 stock, VRAM-gated up to 1024 with cuEquivariance).
-            crosses_boundary = (backend != "metal" and
-                                (sum(self.model._lengths) > cuda_limit) != (self.model._target_len + length > cuda_limit))
+            # CUDA prep chooses its subbatch regime on construction across both gradient and forward caps.
+            crosses_boundary = (
+                backend != "metal"
+                and (
+                    (sum(self.model._lengths) > cuda_limit) != (self.model._target_len + length > cuda_limit)
+                    or (sum(self.model._lengths) > cuda_val_limit) != (self.model._target_len + length > cuda_val_limit)
+                )
+            )
+            params_deleted = _tree_has_deleted_array(getattr(self.model, "_model_params", None))
             if self.max_cached_lengths == 1:
-                if length not in self.lengths or crosses_boundary:
-                    self.invalidate()
+                if length not in self.lengths or crosses_boundary or params_deleted:
+                    self.invalidate(hard_reset=True)
             else:
                 if length not in self._length_cache:
+                    evicted_models = []
+                    if self.model is not None:
+                        _release_af_model_state(self.model)
                     while len(self._length_cache) >= self.max_cached_lengths:
                         evicted_len, evicted_entry = self._length_cache.popitem(last=False)
                         self.lengths.discard(evicted_len)
                         evicted_model = evicted_entry[0]
+                        _release_af_model_state(evicted_model)
                         if hasattr(evicted_model, "_fbc_zero_prev_cache"):
                             delattr(evicted_model, "_fbc_zero_prev_cache")
+                        evicted_models.append(evicted_model)
                         del evicted_model, evicted_entry
-                        gc.collect()
-                    if not self._length_cache:
-                        jax.clear_caches()
-                        gc.collect()
-                    _clear_metal_cache()
                     self.model = self.initial_opt = self._warm_snapshot = None
+                    del evicted_models
+                    hard_reset = (
+                        not self._length_cache
+                        or runtime_lifecycle.should_hard_reset_on_pressure(cdu_mod)
+                    )
+                    runtime_lifecycle.release_transient_buffers(
+                        clear_jax_caches=hard_reset, cdu_mod=cdu_mod
+                    )
 
         fresh = self.model is None
         self.last_prepare_fresh = fresh
@@ -866,6 +654,7 @@ class TrajectoryDesignRuntime:
                 and snap is not None
                 and snap["key"] == warm_key
                 and model.prep_inputs == snap["prep_fn"]
+                and not _tree_has_deleted_array(snap["inputs"])
             )
             if can_fast_warm:
                 model._inputs = copy_dict(snap["inputs"])
@@ -891,9 +680,23 @@ class TrajectoryDesignRuntime:
                 }
         except Exception:
             # Preparation mutates the model incrementally. Retire a partially prepared runner.
-            self.invalidate()
+            self.invalidate(hard_reset=True)
             raise
 
+        design_lock_shape = (
+            "design",
+            backend,
+            getattr(model, "_target_len", None),
+            int(length),
+            bool(settings["use_multimer_design"]),
+            int(settings["num_recycles_design"]),
+        )
+        runtime_lifecycle.wrap_model_first_compile_lock(
+            model, role="grad_fn", shape_key=design_lock_shape, cdu_mod=cdu_mod
+        )
+        runtime_lifecycle.wrap_model_first_compile_lock(
+            model, role="fn", shape_key=design_lock_shape, cdu_mod=cdu_mod
+        )
         self.signature = signature
         self.lengths.add(length)
         if self.max_cached_lengths > 1:
@@ -903,9 +706,9 @@ class TrajectoryDesignRuntime:
 
 
 class ValidationModelRuntime:
-    """Cached complex and lazy monomer AF2 validation models for one exact binder length."""
+    """Cached complex and lazy monomer AF2 validation models with bounded LRU residency."""
 
-    def __init__(self):
+    def __init__(self, max_cached_lengths=None):
         self.complex_model = None
         self.complex_signature = None
         self.binder_model = None
@@ -913,159 +716,402 @@ class ValidationModelRuntime:
         self.length = None
         self.last_complex_fresh = True
         self.last_binder_fresh = True
+        if max_cached_lengths is None:
+            max_cached_lengths = _default_runtime_cache_len_slots()
+        self.max_cached_lengths = max(1, int(max_cached_lengths))
+        self._complex_cache = OrderedDict()
+        self._binder_cache = OrderedDict()
+        self._lock = threading.RLock()
 
-    def invalidate(self):
-        """Release compiled complex/monomer validation models and collect JAX caches."""
-        if (
-            self.complex_model is None
-            and self.binder_model is None
-            and self.length is None
-        ):
-            return
-        if self.complex_model is not None and hasattr(self.complex_model, "_fbc_zero_prev_cache"):
-            delattr(self.complex_model, "_fbc_zero_prev_cache")
-        if self.binder_model is not None and hasattr(self.binder_model, "_fbc_zero_prev_cache"):
-            delattr(self.binder_model, "_fbc_zero_prev_cache")
-        self.complex_model = self.complex_signature = None
-        self.binder_model = self.binder_signature = None
-        self.length = None
-        gc.collect()
-        jax.clear_caches()
-        gc.collect()
-        _clear_metal_cache()
+    @property
+    def complex_lengths(self):
+        return set(self._complex_cache.keys()) if self._complex_cache else ({self.length} if self.complex_model is not None and self.length is not None else set())
 
-    def release_outputs(self):
-        """Clear transient prediction buffers while keeping compiled models warm."""
-        _release_af_model_state(self.complex_model, reset_tmp_schema=True)
-        _release_af_model_state(self.binder_model, reset_tmp_schema=True)
-        _clear_metal_cache()
+    @property
+    def binder_lengths(self):
+        return set(self._binder_cache.keys()) if self._binder_cache else ({self.length} if self.binder_model is not None and self.length is not None else set())
 
-    def get_complex_model(self, starting_pdb, chain, trajectory_pdb, length, settings, multimer_validation):
-        """Return a prepared complex validation model, reusing weights and XLA graphs when possible."""
-        _install_colabdesign_runtime_optimizations()
-        backend = jax.default_backend()
-        cuda_limit = _cuda_subbatch_threshold() if backend != "metal" else 384
-        use_trajectory_template = bool(settings["predict_initial_guess"] or settings["predict_bigbang"])
-        target_key = _target_pdb_key(starting_pdb)
-        signature = (
-            backend,
-            cuda_limit,
-            target_key,
-            chain,
-            settings["af_params_dir"],
-            bool(multimer_validation),
-            int(settings["num_recycles_validation"]),
-            bool(settings["predict_initial_guess"]),
-            bool(settings["predict_bigbang"]),
-            bool(settings["rm_template_seq_predict"]),
-            bool(settings["rm_template_sc_predict"]),
-            int(length),
-        )
-        crosses_boundary = (
-            self.complex_model is not None
-            and backend != "metal"
-            and (sum(self.complex_model._lengths) > cuda_limit)
-            != (self.complex_model._target_len + length > cuda_limit)
-        )
-        if self.length not in (None, length):
-            self.invalidate()
-        elif self.complex_model is not None and (signature != self.complex_signature or crosses_boundary):
+    def invalidate(self, *, hard_reset=False):
+        """Release compiled complex/monomer validation models without wiping unrelated JAX caches."""
+        with self._lock:
+            if (
+                self.complex_model is None
+                and self.binder_model is None
+                and self.length is None
+                and not self._complex_cache
+                and not self._binder_cache
+            ):
+                return
+            retired = []
+            seen_ids = set()
+            for model in (
+                [self.complex_model, self.binder_model]
+                + [entry[0] for entry in self._complex_cache.values()]
+                + [entry[0] for entry in self._binder_cache.values()]
+            ):
+                if model is not None and id(model) not in seen_ids:
+                    seen_ids.add(id(model))
+                    retired.append(model)
             self.complex_model = self.complex_signature = None
-            gc.collect()
-            jax.clear_caches()
-            gc.collect()
+            self.binder_model = self.binder_signature = None
+            self.length = None
+            self._complex_cache.clear()
+            self._binder_cache.clear()
+            for model in retired:
+                _release_af_model_state(model)
+                if hasattr(model, "_fbc_zero_prev_cache"):
+                    delattr(model, "_fbc_zero_prev_cache")
+            del retired, model
+            from . import runtime_lifecycle
+            runtime_lifecycle.release_transient_buffers(
+                drop_prev_cache=True,
+                clear_jax_caches=bool(hard_reset),
+                cdu_mod=sys.modules.get(__name__),
+            )
 
-        fresh = self.complex_model is None
-        self.last_complex_fresh = fresh
-        try:
-            if fresh:
-                self.complex_model = mk_afdesign_model(
-                    protocol="binder",
-                    num_recycles=settings["num_recycles_validation"],
-                    data_dir=settings["af_params_dir"],
-                    use_multimer=multimer_validation,
-                    use_initial_guess=settings["predict_initial_guess"],
-                    use_initial_atom_pos=settings["predict_bigbang"],
+    def release_outputs(self, *, prune_staging_caches=False):
+        """Clear transient prediction buffers while keeping compiled models warm."""
+        with self._lock:
+            models = []
+            seen_ids = set()
+            for model in (
+                [self.complex_model, self.binder_model]
+                + [entry[0] for entry in self._complex_cache.values()]
+                + [entry[0] for entry in self._binder_cache.values()]
+            ):
+                if model is not None and id(model) not in seen_ids:
+                    seen_ids.add(id(model))
+                    models.append(model)
+            from . import runtime_lifecycle
+            runtime_lifecycle.release_transient_buffers(
+                *models,
+                reset_tmp_schema=True,
+                clear_jax_caches=False,
+                prune_staging_caches=bool(prune_staging_caches),
+                protected_runtimes=(self,),
+                cdu_mod=sys.modules.get(__name__),
+            )
+
+    def _sync_active_length(self, length):
+        self.length = length
+        c_entry = self._complex_cache.get(length)
+        self.complex_model, self.complex_signature = c_entry if c_entry is not None else (None, None)
+        b_entry = self._binder_cache.get(length)
+        self.binder_model, self.binder_signature = b_entry if b_entry is not None else (None, None)
+
+    def get_complex_model(self, starting_pdb, chain, trajectory_pdb, length, settings, multimer_validation, *, isolate_rng=True):
+        """Return a prepared complex validation model, reusing weights and XLA graphs when possible."""
+        from . import runtime_lifecycle, val_scan
+        with self._lock:
+            _install_colabdesign_runtime_optimizations()
+            cdu_mod = sys.modules.get(__name__)
+            backend = jax.default_backend()
+            cuda_limit = _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
+            use_trajectory_template = bool(settings["predict_initial_guess"] or settings["predict_bigbang"])
+            target_key = _target_pdb_key(starting_pdb)
+            length_i = int(length)
+            val_policy_sig = val_scan.resolve_validation_policy_signature(settings, backend=backend)
+            signature = (
+                backend,
+                cuda_limit,
+                target_key,
+                chain,
+                settings["af_params_dir"],
+                bool(multimer_validation),
+                int(settings["num_recycles_validation"]),
+                bool(settings["predict_initial_guess"]),
+                bool(settings["predict_bigbang"]),
+                bool(settings["rm_template_seq_predict"]),
+                bool(settings["rm_template_sc_predict"]),
+                length_i,
+                *val_policy_sig,
+            )
+
+            if self.max_cached_lengths == 1:
+                crosses_boundary = (
+                    self.complex_model is not None
+                    and backend != "metal"
+                    and (sum(self.complex_model._lengths) > cuda_limit)
+                    != (self.complex_model._target_len + length_i > cuda_limit)
                 )
+                params_deleted = (
+                    self.complex_model is not None
+                    and _tree_has_deleted_array(getattr(self.complex_model, "_model_params", None))
+                )
+                if self.length not in (None, length_i):
+                    self.invalidate(hard_reset=False)
+                elif self.complex_model is not None and (signature != self.complex_signature or crosses_boundary or params_deleted):
+                    old_model = self.complex_model
+                    self.complex_model = self.complex_signature = None
+                    self._complex_cache.clear()
+                    _release_af_model_state(old_model)
+                    if hasattr(old_model, "_fbc_zero_prev_cache"):
+                        delattr(old_model, "_fbc_zero_prev_cache")
+                    del old_model
+                    runtime_lifecycle.release_transient_buffers(
+                        drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                    )
             else:
-                vprint(f"[AF2] Reusing validation complex model for binder length {length}")
+                cached = self._complex_cache.get(length_i)
+                if cached is not None:
+                    cached_model, cached_sig = cached
+                    crosses_boundary = (
+                        backend != "metal"
+                        and (sum(cached_model._lengths) > cuda_limit)
+                        != (cached_model._target_len + length_i > cuda_limit)
+                    )
+                    params_deleted = _tree_has_deleted_array(getattr(cached_model, "_model_params", None))
+                    if cached_sig != signature or crosses_boundary or params_deleted:
+                        self._complex_cache.pop(length_i, None)
+                        if self.complex_model is cached_model:
+                            self.complex_model = self.complex_signature = None
+                        _release_af_model_state(cached_model)
+                        if hasattr(cached_model, "_fbc_zero_prev_cache"):
+                            delattr(cached_model, "_fbc_zero_prev_cache")
+                        del cached_model, cached_sig, cached
+                        cached = None
+                        runtime_lifecycle.release_transient_buffers(
+                            drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                        )
+                    else:
+                        self._complex_cache.move_to_end(length_i)
+                        if self.complex_model is not None and self.complex_model is not cached_model:
+                            runtime_lifecycle.release_transient_buffers(
+                                self.complex_model, reset_tmp_schema=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                            )
+                        self._sync_active_length(length_i)
+                if cached is None:
+                    prev_active = self.complex_model
+                    evicted = []
+                    while len(self._complex_cache) >= self.max_cached_lengths:
+                        _, (ev_model, _) = self._complex_cache.popitem(last=False)
+                        _release_af_model_state(ev_model)
+                        if hasattr(ev_model, "_fbc_zero_prev_cache"):
+                            delattr(ev_model, "_fbc_zero_prev_cache")
+                        evicted.append(ev_model)
+                        del ev_model
+                    if prev_active is not None and all(prev_active is not m for m in evicted):
+                        _release_af_model_state(prev_active, reset_tmp_schema=True)
+                    had_eviction = bool(evicted or prev_active is not None)
+                    self._sync_active_length(length_i)
+                    # Drop strong references to evicted models BEFORE allocating the replacement.
+                    del evicted, prev_active
+                    if had_eviction:
+                        hard_reset = runtime_lifecycle.should_hard_reset_on_pressure(cdu_mod)
+                        runtime_lifecycle.release_transient_buffers(
+                            drop_prev_cache=True, clear_jax_caches=hard_reset, cdu_mod=cdu_mod
+                        )
 
-            if fresh or use_trajectory_template:
-                if use_trajectory_template:
-                    self.complex_model.prep_inputs(
-                        pdb_filename=trajectory_pdb,
-                        chain="A",
-                        binder_chain="B",
-                        binder_len=length,
-                        use_binder_template=True,
-                        rm_target_seq=settings["rm_template_seq_predict"],
-                        rm_target_sc=settings["rm_template_sc_predict"],
-                        rm_template_ic=True,
-                        validation_only=True,
+            fresh = self.complex_model is None
+            self.last_complex_fresh = fresh
+            try:
+                if fresh:
+                    self.complex_model = mk_afdesign_model(
+                        protocol="binder",
+                        num_recycles=settings["num_recycles_validation"],
+                        data_dir=settings["af_params_dir"],
+                        use_multimer=multimer_validation,
+                        use_initial_guess=settings["predict_initial_guess"],
+                        use_initial_atom_pos=settings["predict_bigbang"],
                     )
                 else:
-                    self.complex_model.prep_inputs(
-                        pdb_filename=starting_pdb,
-                        chain=chain,
-                        binder_len=length,
-                        rm_target_seq=settings["rm_template_seq_predict"],
-                        rm_target_sc=settings["rm_template_sc_predict"],
-                        validation_only=True,
+                    vprint(f"[AF2] Reusing validation complex model for binder length {length_i}")
+
+                if fresh or use_trajectory_template:
+                    _rng_ctx = (
+                        runtime_lifecycle.isolated_model_prep_rng(self.complex_model, cdu_mod=cdu_mod)
+                        if isolate_rng
+                        else contextlib.nullcontext()
                     )
-        except Exception:
-            self.complex_model = self.complex_signature = None
-            gc.collect()
-            raise
-
-        self.complex_signature = signature
-        self.length = length
-        return self.complex_model
-
-    def get_binder_model(self, length, settings, multimer_validation):
-        """Lazily create or reuse the monomer validation model for ``length``."""
-        _install_colabdesign_runtime_optimizations()
-        backend = jax.default_backend()
-        cuda_limit = _cuda_subbatch_threshold() if backend != "metal" else 384
-        signature = (
-            backend,
-            cuda_limit,
-            settings["af_params_dir"],
-            bool(multimer_validation),
-            int(settings["num_recycles_validation"]),
-            int(length),
-        )
-        if self.length not in (None, length):
-            self.invalidate()
-        elif self.binder_model is not None and signature != self.binder_signature:
-            self.binder_model = self.binder_signature = None
-            gc.collect()
-            jax.clear_caches()
-            gc.collect()
-
-        fresh = self.binder_model is None
-        self.last_binder_fresh = fresh
-        try:
-            if fresh:
-                self.binder_model = mk_afdesign_model(
-                    protocol="hallucination",
-                    use_templates=False,
-                    initial_guess=False,
-                    use_initial_atom_pos=False,
-                    num_recycles=settings["num_recycles_validation"],
-                    data_dir=settings["af_params_dir"],
-                    use_multimer=multimer_validation,
+                    with _rng_ctx:
+                        if use_trajectory_template:
+                            self.complex_model.prep_inputs(
+                                pdb_filename=trajectory_pdb,
+                                chain="A",
+                                binder_chain="B",
+                                binder_len=length_i,
+                                use_binder_template=True,
+                                rm_target_seq=settings["rm_template_seq_predict"],
+                                rm_target_sc=settings["rm_template_sc_predict"],
+                                rm_template_ic=True,
+                                validation_only=True,
+                            )
+                        else:
+                            self.complex_model.prep_inputs(
+                                pdb_filename=starting_pdb,
+                                chain=chain,
+                                binder_len=length_i,
+                                rm_target_seq=settings["rm_template_seq_predict"],
+                                rm_target_sc=settings["rm_template_sc_predict"],
+                                validation_only=True,
+                            )
+            except Exception:
+                failed = self.complex_model
+                self.complex_model = self.complex_signature = None
+                self._complex_cache.pop(length_i, None)
+                _release_af_model_state(failed)
+                if failed is not None and hasattr(failed, "_fbc_zero_prev_cache"):
+                    delattr(failed, "_fbc_zero_prev_cache")
+                del failed
+                runtime_lifecycle.release_transient_buffers(
+                    drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
                 )
-                self.binder_model.prep_inputs(length=length, validation_only=True)
-            else:
-                vprint(f"[AF2] Reusing validation monomer model for binder length {length}")
-        except Exception:
-            self.binder_model = self.binder_signature = None
-            gc.collect()
-            raise
+                raise
 
-        self.binder_signature = signature
-        self.length = length
-        return self.binder_model
+            val_scan.configure_validation_scan(self.complex_model, settings)
+            val_complex_lock_shape = runtime_lifecycle.build_val_complex_shape_key(
+                starting_pdb,
+                chain,
+                length_i,
+                settings,
+                multimer_validation,
+                cuda_limit=cuda_limit,
+                cdu_mod=cdu_mod,
+            )
+            runtime_lifecycle.wrap_model_first_compile_lock(
+                self.complex_model, role="fn", shape_key=val_complex_lock_shape, cdu_mod=cdu_mod
+            )
+            self.complex_signature = signature
+            self.length = length_i
+            self._complex_cache[length_i] = (self.complex_model, signature)
+            self._complex_cache.move_to_end(length_i)
+            return self.complex_model
+
+    def get_binder_model(self, length, settings, multimer_validation, *, isolate_rng=True):
+        """Lazily create or reuse the monomer validation model for ``length``."""
+        from . import runtime_lifecycle, val_scan
+        with self._lock:
+            _install_colabdesign_runtime_optimizations()
+            cdu_mod = sys.modules.get(__name__)
+            backend = jax.default_backend()
+            cuda_limit = _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
+            length_i = int(length)
+            val_policy_sig = val_scan.resolve_validation_policy_signature(settings, backend=backend)
+            signature = (
+                backend,
+                cuda_limit,
+                settings["af_params_dir"],
+                bool(multimer_validation),
+                int(settings["num_recycles_validation"]),
+                length_i,
+                *val_policy_sig,
+            )
+
+            if self.max_cached_lengths == 1:
+                params_deleted = (
+                    self.binder_model is not None
+                    and _tree_has_deleted_array(getattr(self.binder_model, "_model_params", None))
+                )
+                if self.length not in (None, length_i):
+                    self.invalidate(hard_reset=False)
+                elif self.binder_model is not None and (signature != self.binder_signature or params_deleted):
+                    old_model = self.binder_model
+                    self.binder_model = self.binder_signature = None
+                    self._binder_cache.clear()
+                    _release_af_model_state(old_model)
+                    if hasattr(old_model, "_fbc_zero_prev_cache"):
+                        delattr(old_model, "_fbc_zero_prev_cache")
+                    del old_model
+                    runtime_lifecycle.release_transient_buffers(
+                        drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                    )
+            else:
+                cached = self._binder_cache.get(length_i)
+                if cached is not None:
+                    cached_model, cached_sig = cached
+                    params_deleted = _tree_has_deleted_array(getattr(cached_model, "_model_params", None))
+                    if cached_sig != signature or params_deleted:
+                        self._binder_cache.pop(length_i, None)
+                        if self.binder_model is cached_model:
+                            self.binder_model = self.binder_signature = None
+                        _release_af_model_state(cached_model)
+                        if hasattr(cached_model, "_fbc_zero_prev_cache"):
+                            delattr(cached_model, "_fbc_zero_prev_cache")
+                        del cached_model, cached_sig, cached
+                        cached = None
+                        runtime_lifecycle.release_transient_buffers(
+                            drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                        )
+                    else:
+                        self._binder_cache.move_to_end(length_i)
+                        if self.binder_model is not None and self.binder_model is not cached_model:
+                            runtime_lifecycle.release_transient_buffers(
+                                self.binder_model, reset_tmp_schema=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                            )
+                        self._sync_active_length(length_i)
+                if cached is None:
+                    prev_active = self.binder_model
+                    evicted = []
+                    while len(self._binder_cache) >= self.max_cached_lengths:
+                        _, (ev_model, _) = self._binder_cache.popitem(last=False)
+                        _release_af_model_state(ev_model)
+                        if hasattr(ev_model, "_fbc_zero_prev_cache"):
+                            delattr(ev_model, "_fbc_zero_prev_cache")
+                        evicted.append(ev_model)
+                        del ev_model
+                    if prev_active is not None and all(prev_active is not m for m in evicted):
+                        _release_af_model_state(prev_active, reset_tmp_schema=True)
+                    had_eviction = bool(evicted or prev_active is not None)
+                    self._sync_active_length(length_i)
+                    # Drop strong references to evicted models BEFORE allocating the replacement.
+                    del evicted, prev_active
+                    if had_eviction:
+                        hard_reset = runtime_lifecycle.should_hard_reset_on_pressure(cdu_mod)
+                        runtime_lifecycle.release_transient_buffers(
+                            drop_prev_cache=True, clear_jax_caches=hard_reset, cdu_mod=cdu_mod
+                        )
+
+            fresh = self.binder_model is None
+            self.last_binder_fresh = fresh
+            try:
+                if fresh:
+                    self.binder_model = mk_afdesign_model(
+                        protocol="hallucination",
+                        use_templates=False,
+                        initial_guess=False,
+                        use_initial_atom_pos=False,
+                        num_recycles=settings["num_recycles_validation"],
+                        data_dir=settings["af_params_dir"],
+                        use_multimer=multimer_validation,
+                    )
+                    _rng_ctx = (
+                        runtime_lifecycle.isolated_model_prep_rng(self.binder_model, cdu_mod=cdu_mod)
+                        if isolate_rng
+                        else contextlib.nullcontext()
+                    )
+                    with _rng_ctx:
+                        self.binder_model.prep_inputs(length=length_i, validation_only=True)
+                else:
+                    vprint(f"[AF2] Reusing validation monomer model for binder length {length_i}")
+            except Exception:
+                failed = self.binder_model
+                self.binder_model = self.binder_signature = None
+                self._binder_cache.pop(length_i, None)
+                _release_af_model_state(failed)
+                if failed is not None and hasattr(failed, "_fbc_zero_prev_cache"):
+                    delattr(failed, "_fbc_zero_prev_cache")
+                del failed
+                runtime_lifecycle.release_transient_buffers(
+                    drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                )
+                raise
+
+            val_scan.configure_validation_scan(self.binder_model, settings)
+            val_binder_lock_shape = runtime_lifecycle.build_val_binder_shape_key(
+                length_i,
+                settings,
+                multimer_validation,
+                cuda_limit=cuda_limit,
+                cdu_mod=cdu_mod,
+            )
+            runtime_lifecycle.wrap_model_first_compile_lock(
+                self.binder_model, role="fn", shape_key=val_binder_lock_shape, cdu_mod=cdu_mod
+            )
+            self.binder_signature = signature
+            self.length = length_i
+            self._binder_cache[length_i] = (self.binder_model, signature)
+            self._binder_cache.move_to_end(length_i)
+            return self.binder_model
 
 
 @contextlib.contextmanager
@@ -1096,16 +1142,20 @@ def _observe_method_durations(obj, method_name, out_list):
 
 
 # hallucinate a binder
-def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residues, length, seed, helicity_value, design_models, advanced_settings, design_paths, failure_csv, runtime=None, telemetry=None):
+def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residues, length, seed, helicity_value, design_models, advanced_settings, design_paths, failure_csv, runtime=None, telemetry=None, bg_compiler=None):
+    from . import runtime_lifecycle
+    cdu_mod = sys.modules.get(__name__)
     model_pdb_path = os.path.join(design_paths["Trajectory"], design_name+".pdb")
     bypass_gates = os.environ.get("FREEBINDCRAFT_BENCH_BYPASS_DESIGN_GATES", "").strip() == "1"
     t0 = time.time()
     t_prep_mono = time.monotonic()
     if runtime is None:
-        clear_mem()
-        runtime = TrajectoryDesignRuntime()
+        runtime_lifecycle.release_transient_buffers(cdu_mod=cdu_mod)
+        runtime = TrajectoryDesignRuntime(max_cached_lengths=1)
     af_model = runtime.prepare(starting_pdb, chain, target_hotspot_residues or None, length, seed,
                                helicity_value, advanced_settings)
+    af_model._fbc_keep_heavy_aux = bool(advanced_settings.get("save_trajectory_pickle", False))
+    af_model._fbc_skip_traj_capture = not bool(advanced_settings.get("save_design_animations", False))
     prep_s = time.monotonic() - t_prep_mono
     design_cache_hit = not bool(getattr(runtime, "last_prepare_fresh", True))
     if telemetry is not None:
@@ -1128,7 +1178,10 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
         # uses gradient descend to get a PSSM profile and then uses PSSM to bias the sampling of random mutations to decrease loss
         t_alg = time.monotonic()
         s1_durs = [] if telemetry is not None else None
-        with _observe_method_durations(af_model, "step", s1_durs):
+        with (
+            _observe_method_durations(af_model, "step", s1_durs),
+            runtime_lifecycle.step1_gate_context(af_model, bg_compiler, cdu_mod=cdu_mod),
+        ):
             af_model.design_pssm_semigreedy(soft_iters=advanced_settings["soft_iterations"], hard_iters=advanced_settings["greedy_iterations"], tries=greedy_tries, models=design_models, 
                                             num_models=1, sample_models=advanced_settings["sample_models"], ramp_models=False, save_best=True)
         if telemetry is not None:
@@ -1139,7 +1192,10 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
         # 3 stage design using logits, softmax, and one hot encoding
         t_alg = time.monotonic()
         s1_durs = [] if telemetry is not None else None
-        with _observe_method_durations(af_model, "step", s1_durs):
+        with (
+            _observe_method_durations(af_model, "step", s1_durs),
+            runtime_lifecycle.step1_gate_context(af_model, bg_compiler, cdu_mod=cdu_mod),
+        ):
             af_model.design_3stage(soft_iters=advanced_settings["soft_iterations"], temp_iters=advanced_settings["temporary_iterations"], hard_iters=advanced_settings["hard_iterations"], 
                                     num_models=1, models=design_models, sample_models=advanced_settings["sample_models"], save_best=True)
         if telemetry is not None:
@@ -1173,7 +1229,10 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
         t_logits = time.time()
         t_s1a_mono = time.monotonic()
         s1_durs = [] if telemetry is not None else None
-        with _observe_method_durations(af_model, "step", s1_durs):
+        with (
+            _observe_method_durations(af_model, "step", s1_durs),
+            runtime_lifecycle.step1_gate_context(af_model, bg_compiler, cdu_mod=cdu_mod),
+        ):
             af_model.design_logits(iters=50, e_soft=0.9, models=design_models, num_models=1, sample_models=advanced_settings["sample_models"], save_best=True)
         if telemetry is not None:
             telemetry.add_sub("af2_s1a_logits50_s", time.monotonic() - t_s1a_mono)
@@ -1411,11 +1470,11 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
 
     ### get the sampled sequence for plotting
     af_model.get_seqs()
-    if advanced_settings.get("save_design_trajectory_plots", True):
+    if advanced_settings.get("save_design_trajectory_plots", False):
         plot_trajectory(af_model, design_name, design_paths)
 
     ### save the hallucination trajectory animation
-    if advanced_settings.get("save_design_animations", True):
+    if advanced_settings.get("save_design_animations", False):
         save_design_animation(af_model, os.path.join(
             design_paths["Trajectory/Animation"], design_name+".html"))
 
@@ -1450,17 +1509,27 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
 
     return af_model
 
+def _bind_trajectory_validation_key(prediction_model, seed, mpnn_design_name, role):
+    """Install a deterministic trajectory-owned JAX PRNG key without touching global RNG."""
+    if seed is None or prediction_model is None:
+        return
+    digest = hashlib.sha256(f"{int(seed)}:{mpnn_design_name}:{role}".encode("utf-8")).hexdigest()[:8]
+    prediction_model.key = Key(seed=int(digest, 16) & 0x7FFFFFFF).get
+
+
 # run prediction for binder with masked template target
-def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, target_pdb, chain, length, trajectory_pdb, prediction_models, advanced_settings, filters, design_paths, failure_csv, seed=None, use_pyrosetta=True, backend=None, telemetry=None):
+def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, target_pdb, chain, length, trajectory_pdb, prediction_models, advanced_settings, filters, design_paths, failure_csv, seed=None, use_pyrosetta=True, backend=None, telemetry=None, relax_backend=None):
     prediction_stats = {}
 
     # clean sequence
     binder_sequence = re.sub("[^A-Z]", "", binder_sequence.upper())
+    _bind_trajectory_validation_key(prediction_model, seed, mpnn_design_name, "complex")
 
     # reset filtering conditionals
     pass_af2_filters = True
     filter_failures = {}
     save_all = bool(advanced_settings.get("save_all", False))
+    early_prune = early_filter_prune_enabled(advanced_settings.get("early_filter_prune"))
 
     # Removed cyclize_peptide offset in v1.5.2
 
@@ -1521,6 +1590,22 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
                         pass_af2_filters = False
                         filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
 
+            # Short-circuit remaining complex models ONLY when opt-in early pruning is
+            # explicitly enabled (--early-filter-prune / BINDCRAFT_EARLY_FILTER_PRUNE=1),
+            # never under save_all=True or no_filters.json, preserving default CSV contracts.
+            if early_prune and pass_af2_filters and not save_all and (idx_m + 1) < len(prediction_models):
+                unreachable = checks_out_of_reach(
+                    filters,
+                    prediction_stats,
+                    total_models=len(prediction_models),
+                    allowed_metrics=("pLDDT", "pTM", "i_pTM", "pAE", "i_pAE"),
+                    save_all=save_all,
+                )
+                if unreachable:
+                    pass_af2_filters = False
+                    for filter_name in unreachable:
+                        filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+
             if idx_m == 0 and pass_af2_filters and telemetry is not None:
                 telemetry.counts["n_mpnn_m1_passed"] = telemetry.counts.get("n_mpnn_m1_passed", 0) + 1
 
@@ -1560,7 +1645,10 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
             for model_num in prediction_models
         ]
         t_rel = time.monotonic()
-        pr_relax_batch(relax_pairs, use_pyrosetta=use_pyrosetta, backend=backend)
+        _relax_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": backend}
+        if relax_backend is not None:
+            _relax_kwargs["relax_backend"] = relax_backend
+        pr_relax_batch(relax_pairs, **_relax_kwargs)
         if telemetry is not None:
             telemetry.add_sub("mpnn_relax_s", time.monotonic() - t_rel)
     elif not save_all:
@@ -1572,17 +1660,23 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
     return prediction_stats, pass_af2_filters, filter_failures
 
 # run prediction for binder alone
-def predict_binder_alone(prediction_model, binder_sequence, mpnn_design_name, length, trajectory_pdb, binder_chain, prediction_models, advanced_settings, design_paths, seed=None, use_pyrosetta=True, backend=None, telemetry=None):
+def predict_binder_alone(prediction_model, binder_sequence, mpnn_design_name, length, trajectory_pdb, binder_chain, prediction_models, advanced_settings, design_paths, seed=None, use_pyrosetta=True, backend=None, telemetry=None, filters=None):
     binder_stats = {}
 
     # prepare sequence for prediction
     binder_sequence = re.sub("[^A-Z]", "", binder_sequence.upper())
+    _bind_trajectory_validation_key(prediction_model, seed, mpnn_design_name, "monomer")
     prediction_model.set_seq(binder_sequence)
+
+    save_all = bool(advanced_settings.get("save_all", False))
+    early_prune = early_filter_prune_enabled(advanced_settings.get("early_filter_prune"))
+    active_filters = bool(early_prune and (not save_all) and filters and has_active_filters(filters))
+    total_models = len(prediction_models)
 
     # Removed cyclize_peptide offset in v1.5.2
 
     # predict each model separately
-    for model_num in prediction_models:
+    for idx_m, model_num in enumerate(prediction_models):
         # check to make sure prediction does not exist already
         binder_alone_pdb = os.path.join(design_paths["MPNN/Binder"], f"{mpnn_design_name}_model{model_num+1}.pdb")
         if not os.path.exists(binder_alone_pdb):
@@ -1611,13 +1705,37 @@ def predict_binder_alone(prediction_model, binder_sequence, mpnn_design_name, le
             }
             binder_stats[model_num+1] = stats
 
+            # Short-circuit remaining monomer models when a per-model or Average_Binder_*
+            # filter is already guaranteed to fail (strictly disabled under save_all=True
+            # or no_filters.json). Skipped later models emit None in mpnn_design_stats.csv.
+            if active_filters and (idx_m + 1) < total_models:
+                per_model_failed = False
+                for stat_key, default_higher in (("pLDDT", True), ("pTM", True), ("pAE", False)):
+                    f_cfg = filters.get(f"{model_num+1}_Binder_{stat_key}", {})
+                    thr = f_cfg.get("threshold") if isinstance(f_cfg, dict) else None
+                    if thr is not None and filter_value_fails(
+                        stats[stat_key], float(thr), bool(f_cfg.get("higher", default_higher))
+                    ):
+                        per_model_failed = True
+                        break
+                if per_model_failed or checks_out_of_reach(
+                    filters,
+                    binder_stats,
+                    total_models=total_models,
+                    metric_prefix="Binder_",
+                    allowed_metrics=("pLDDT", "pTM", "pAE"),
+                    save_all=save_all,
+                ):
+                    break
+
     return binder_stats
 
 # run MPNN to generate sequences for binders
-def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residues, advanced_settings, *, clear_gpu_memory=True):
+def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residues, advanced_settings, *, clear_gpu_memory=False):
+    from . import runtime_lifecycle
+    cdu_mod = sys.modules.get(__name__)
     if clear_gpu_memory:
-        _MPNN_MODEL_CACHE.clear()
-        clear_mem()
+        runtime_lifecycle.release_transient_buffers(cdu_mod=cdu_mod)
         mpnn_model = mk_mpnn_model(backbone_noise=advanced_settings["backbone_noise"], model_name=advanced_settings["model_path"], weights=advanced_settings["mpnn_weights"])
     else:
         cache_key = (
@@ -1627,6 +1745,9 @@ def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residue
             jax.default_backend(),
         )
         mpnn_model = _MPNN_MODEL_CACHE.get(cache_key)
+        if mpnn_model is not None and _tree_has_deleted_array(getattr(mpnn_model, "_params", None)):
+            _MPNN_MODEL_CACHE.pop(cache_key, None)
+            mpnn_model = None
         if mpnn_model is None:
             mpnn_model = mk_mpnn_model(backbone_noise=advanced_settings["backbone_noise"], model_name=advanced_settings["model_path"], weights=advanced_settings["mpnn_weights"])
             _MPNN_MODEL_CACHE[cache_key] = mpnn_model
@@ -1644,7 +1765,14 @@ def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residue
         fixed_positions = 'A'
 
     # prepare inputs for MPNN
-    mpnn_model.prep_inputs(pdb_filename=trajectory_pdb, chain=design_chains, fix_pos=fixed_positions, rm_aa=advanced_settings["omit_AAs"])
+    from .mpnn_patches import prepare_mpnn_inputs
+    prepare_mpnn_inputs(
+        mpnn_model,
+        pdb_filename=trajectory_pdb,
+        chain=design_chains,
+        fix_pos=fixed_positions,
+        rm_aa=advanced_settings["omit_AAs"],
+    )
 
     # sample MPNN sequences in parallel
     mpnn_sequences = mpnn_model.sample(temperature=advanced_settings["sampling_temp"], num=1, batch=advanced_settings["num_seqs"]) 
@@ -1743,29 +1871,6 @@ def add_termini_distance_loss(self, weight=0.1, threshold_distance=7.0):
 
 # plot design trajectory losses
 def plot_trajectory(af_model, design_name, design_paths):
-    metrics_to_plot = ['loss', 'plddt', 'ptm', 'i_ptm', 'con', 'i_con', 'pae', 'i_pae', 'rg', 'mpnn']
-    colors = ['b', 'g', 'r', 'c', 'm', 'y', 'k']
+    from . import design_loop
 
-    for index, metric in enumerate(metrics_to_plot):
-        if metric in af_model.aux["log"]:
-            # Create a new figure for each metric
-            plt.figure()
-
-            loss = af_model.get_loss(metric)
-            # Create an x axis for iterations
-            iterations = range(1, len(loss) + 1)
-
-            plt.plot(iterations, loss, label=f'{metric}', color=colors[index % len(colors)])
-
-            # Add labels and a legend
-            plt.xlabel('Iterations')
-            plt.ylabel(metric)
-            plt.title(design_name)
-            plt.legend()
-            plt.grid(True)
-
-            # Save the plot
-            plt.savefig(os.path.join(design_paths["Trajectory/Plots"], design_name+"_"+metric+".png"), dpi=150)
-            
-            # Close the figure
-            plt.close()
+    design_loop.render_trajectory_plots_oo(af_model, design_name, design_paths)
