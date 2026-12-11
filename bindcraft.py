@@ -1147,6 +1147,7 @@ scoring_backend = _resolve_cli_backend(
 print(f"Running with {scoring_backend} relaxation/scoring backend.")
 
 from functions import relax_backends as _relax_backends_mod
+from functions import val_scan as _val_scan_mod
 try:
     relax_backend = _relax_backends_mod.resolve_relax_backend(getattr(args, "relax_backend", None))
     trajectory_relax_backend = _relax_backends_mod.resolve_trajectory_relax_backend(
@@ -1327,6 +1328,7 @@ trajectory_n = 1
 accepted_designs = 0
 attempted_trajectories = 0
 _rl_mod = globals().get("_runtime_lifecycle_mod")
+_vs_mod = globals().get("_val_scan_mod")
 
 class _NoopCtx:
     def __enter__(self):
@@ -1999,8 +2001,8 @@ try:
                                     else:
                                         complex_prediction_model.prep_inputs(pdb_filename=target_settings["starting_pdb"], chain=target_settings["chains"], binder_len=length, rm_target_seq=advanced_settings["rm_template_seq_predict"],
                                                                             rm_target_sc=advanced_settings["rm_template_sc_predict"], validation_only=True)
-                                from functions import val_scan as _vs_mod
-                                _vs_mod.configure_validation_scan(complex_prediction_model, prediction_settings)
+                                if _vs_mod is not None and hasattr(_vs_mod, "configure_validation_scan"):
+                                    _vs_mod.configure_validation_scan(complex_prediction_model, prediction_settings)
                                 if _rl_mod is not None and hasattr(_rl_mod, "wrap_model_first_compile_lock"):
                                     _uncached_complex_shape = _rl_mod.build_val_complex_shape_key(
                                         target_settings["starting_pdb"],
@@ -2176,8 +2178,8 @@ try:
                                                         )
                                                         with _uncached_mono_ctx:
                                                             binder_prediction_model.prep_inputs(length=length, validation_only=True)
-                                                        from functions import val_scan as _vs_mod
-                                                        _vs_mod.configure_validation_scan(binder_prediction_model, prediction_settings)
+                                                        if _vs_mod is not None and hasattr(_vs_mod, "configure_validation_scan"):
+                                                            _vs_mod.configure_validation_scan(binder_prediction_model, prediction_settings)
                                                         if _rl_mod is not None and hasattr(_rl_mod, "wrap_model_first_compile_lock"):
                                                             _uncached_binder_shape = _rl_mod.build_val_binder_shape_key(
                                                                 int(length),
