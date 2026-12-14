@@ -1,0 +1,138 @@
+# Changelog
+
+Notable release changes for FreeBindCraft, summarized for protein binder design workflows.
+For detailed hardware benchmarks, methodology, caveats, and raw provenance, see
+[benchmark methods and campaign data](performance_data/README.md) and the
+[benchmark record](performance_data/internal/benchmark-record.md).
+
+## v2.3.0 (2026-12-14)
+
+Focused on faster out-of-the-box NVIDIA single-worker campaigns, fewer compilation pauses
+during variable-length binder sweeps, and larger target–binder complexes without chunking
+on 16–48 GB workstation GPUs.
+
+- **In-memory `tmol` pose reuse and cross-trajectory overlap (`+4.4%` to `+20.1%` faster
+  external throughput and `+1.6%` to `+25.7%` faster warm steady-state across all seven
+  paired RTX PRO 6000 workloads; `6.12×` MPS / `4.79×` non-MPS vs. `v1.0.7`):**
+  - `tmol` now reuses each relaxed structure in memory for interface scoring (still
+    writing the requested output PDBs while avoiding an intermediate reload from disk),
+    and 80+ GB NVIDIA GPUs relax up to 8 candidates per batch by default
+    (`FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE`).
+  - On eligible Apple Silicon hosts and single-worker `>= 40 GiB` NVIDIA GPUs without an
+    active NVIDIA MPS daemon, FreeBindCraft can now start designing the next trajectory
+    while finishing `tmol` relaxation and scoring for the previous one
+    (`FREEBINDCRAFT_ASYNC_TMOL_CROSS_TRAJ`).
+  - On the 3-trajectory × 10-sequence Ubiquitin benchmark, foreground waiting time for
+    validation and scoring fell from `156.1` to `102.5 s` (**−34.3%**, lifting warm
+    throughput from `48.2 → 60.5 /hr` and cutting wall time `327.6 → 272.9 s`, **−16.7%**;
+    **4.33×** faster than `v1.0.7`'s `1,181.3 s` OpenMM run), and on 4-length PD-L1 from
+    `86.9` to `47.3 s` (**−45.6%**). A separate confirmatory paired run on a second RTX
+    PRO 6000 Server host also showed `7/7` faster `v2.3.0` external throughput (`+1.7%`
+    to `+10.9%`; full host/driver provenance in the [benchmark record](performance_data/internal/benchmark-record.md)).
+    In a 20-complex check, in-memory scoring matched standalone
+    rescoring of the same relaxed PDBs within **≤ 0.01 REU** (**≤ 0.04 REU** after
+    `Bio.PDB` re-alignment).
+- **Adaptive length padding for variable-length binder sweeps:**
+  - When a target JSON specifies a binder length range (e.g., `65–150` residues) with
+    more distinct lengths than resident cache slots, FreeBindCraft automatically groups
+    nearby lengths into shared padded shapes on CUDA 4-stage design
+    (`FREEBINDCRAFT_PAD_DESIGN=auto`) and validation (`FREEBINDCRAFT_PAD_VALIDATION=auto`).
+    Fixed-length campaigns remain unpadded by default.
+  - In a separate 8-length PD-L1 ablation (`[65–150 aa]`, padding off vs. auto on commit
+    `b2adc320`), cold design runtime misses dropped from **8 to 3**, reducing AlphaFold2
+    design time by **19.2%** and total cold runtime by **11.3%** (`1,101.0 → 977.0 s`),
+    while warm cached replay was **+2.8%** slower (`574.9 → 591.0 s`; below the script's
+    strict `−15% cold / ≤+1% warm` internal gate). All **122/122** padded-run output PDBs
+    (`238/238` across all four padded and unpadded runs) kept exact requested chain lengths.
+  - Scoped FP32 parity checks verified minimum gradient cosine `0.999817` for padded vs.
+    unpadded design across 8 PD-L1 boundary lengths, `0.99999989` for unpadded
+    dead-dropout pruning (`146` & `406 aa`), and `Cα RMSD ≤ 3.2×10⁻⁵ Å` across 3-recycle
+    padded validation modes (`617 → 640 aa`).
+- **Higher unchunked complex limits on 16–48 GB NVIDIA GPUs (live `v1.0.7` vs. `v2.3.0`
+  production-cap ladders verified):**
+  - Staged in-process memory calibration and live production-budget (`0.85 + tmol`)
+    sweeps raise single-worker non-MPS unchunked ceilings from **384 → 448 residues on
+    16 GB** (RTX A4000, `1.25×` faster step and `−1.35 GiB` peak memory at `448 aa`),
+    **512 → 640 residues on 24 GB** (RTX 4090, `1.13×` faster and `−2.78 GiB` at `640 aa`
+    vs. `v2.2.0`; `2.61×` faster and `−43%` memory at `512 aa` vs. stock `v1.0.7`, which
+    OOMs at `617 aa`), and **768 → 960 residues on 48 GB** (L40S, `1.16×` faster and
+    `−6.39 GiB` at `960 aa` vs. `v2.2.0`; `2.81×` faster and `−51%` memory at `617 aa` vs.
+    stock `v1.0.7`, which OOMs at `768 aa`, with Flash chunking extending to **1,024
+    residues**); RTX 5090 (32 GB) stays at `768 aa` for safety margin, and RTX PRO 6000
+    (96 GB) runs **1,280 residues** unchunked (`3.91×` faster and `−58%` memory at `768 aa`
+    vs. stock `v1.0.7`). Multi-worker GPU packing and active NVIDIA MPS sessions retain
+    conservative limits (`384 / 512 / 768 / 1,024 / 1,280`).
+- **Faster AlphaFold2 validation passes on NVIDIA GPUs:**
+  - Streamlined validation layers and removal of unused inference dropout steps sped up
+    paired AlphaFold2 validation passes by **7.8–16.7%** on L40S (`146`, `406`, and
+    `617 aa`) and **0.9–17.0%** on RTX PRO 6000 (`146`, `406`, `617`, and `640 aa`;
+    **4.3–17.0%** on 8-aligned lengths).
+- **Automatic `omm-cuda` setup, Docker pre-build, and B200 (`sm_100`) coverage:**
+  - `install_linux.sh` now compiles the optional native CUDA Amber relax helper
+    (`third_party/omm_relax/bin/omm-relax`) automatically when a usable `nvcc` (verified
+    to have `cuda_runtime.h` headers) is installed, `Dockerfile` pre-builds a portable
+    multi-architecture binary (`sm_80,86,89,90,100,120` + PTX, including NVIDIA B200) in
+    a separate build stage with zero runtime image bloat, and `bindcraft.py` automatically
+    compiles or refreshes `omm-relax` on first `omm-cuda` use under a process-safe lock
+    (once in the coordinator before spawning multi-worker runs; set
+    `BINDCRAFT_OMM_RELAX_AUTO_BUILD=0` to require a pre-built binary).
+
+## v2.2.0 (2026-12-11)
+
+- **Faster single-worker campaigns (`1.07–1.24×` default `tmol`; `1.12–1.27×` with opt-in
+  `omm-cuda` trajectory relaxation):** Enabled `--trajectory-cache` by default with
+  bounded memory eviction (`3.74 GiB` live / `4.93 GiB` peak across a 20-trajectory
+  soak), added background validation compilation (**17.1–21.5×** lower aggregate
+  first-model complex validation time on PD-L1), consolidated validation graphs (`24/24`
+  fresh-process cache hits), sped up ProteinMPNN **4.9–6.7×**, disabled trajectory
+  plots/animations by default (`--plots` / `--animations` opt-in), and added
+  `--warmup-only`.
+- **Flagship NVIDIA MPS auto-packing:** Automatic per-GPU MPS detection unlocks
+  `auto k=3` (`N ≤ 160`) and `auto k=2` (`161–224` residues) on dedicated `≥ 70 GiB`
+  Hopper/Blackwell GPUs (`+44.5%` to `+112.2%` steady-state throughput vs. single-worker).
+- **Opt-in GPU AMBER trajectory relaxation & multi-worker fix:** Added
+  `--trajectory-relax-backend omm-cuda` (**27–58×** faster clash relaxation with `70/70`
+  exact clash agreement while preserving `tmol` MPNN scoring) and resolved a multi-worker
+  AlphaFold2 parameter-loading race (`0/240` corrupted MPNN rows across 24 worker runs
+  executed in 3-worker MPS waves).
+
+## v2.1.0 (2026-12-10)
+
+- **Larger target–binder complexes on NVIDIA GPUs:** Memory-aware Flash attention chunking
+  extended isolated fast-path design to **768 residues on 24 GB** (RTX 4090), **1,024 on
+  48 GB** (L40), and **1,280 on 96 GB** (RTX PRO 6000), speeding up 16 GB and 24 GB
+  memory-constrained campaigns **2.56–2.57×**.
+- **Background `tmol` overlap and full disk-cache persistence:** Overlapped `tmol`
+  relaxation/scoring with monomer AlphaFold2 validation (**−11.5%** Ubiquitin campaign
+  wall time) and lowered compilation cache thresholds for faster campaign restarts.
+- **Apple Silicon `MetalJAX 0.11.9+fbc5`:** Cut `tmol` relaxation memory **42%**,
+  unlocked **617-residue** unchunked complexes on 128 GB M5 Max with zero swap, and
+  added experimental opt-in Flash attention for M1–M4 Macs.
+
+## v2.0.0 (2026-12-08)
+
+- **Accelerated CUDA & Apple Silicon kernels:** Up to **4.3×** faster CA2 (`406 aa`)
+  and **3.1×** faster Ubiquitin (`146 aa`) workflows on NVIDIA GPUs (with up to **47%**
+  lower peak VRAM), and up to **2.4×** faster workflows on Apple M5 Max.
+- **Automatic multi-GPU / multi-worker coordination & live results:** Added
+  `--workers-per-gpu auto`, persistent XLA compilation caching, atomic incremental
+  `final_design_stats.csv` updates during active campaigns, and sidecar telemetry.
+- **Licensing:** Contributions from `v2.0.0` onward are governed by the
+  [Ariax Bio Source-Available License 1.0](LICENSE) (free for academic research,
+  internal commercial drug discovery, and non-hosted contracted design work).
+
+## v1.0.9 (2026-11-29)
+
+- Hardened `tmol` interface scoring, buried unsatisfied H-bond counts, CSV header
+  migration, and filter reliability (matching PyRosetta interface residue and H-bond
+  counts on 5/5 identical PD-L1 complexes).
+
+## v1.0.8 (2026-11-19)
+
+- Added the PyTorch/`tmol` PyRosetta-free relaxation and Rosetta `beta_nov16` scoring
+  backend (`--backend tmol`).
+
+## v1.0.7 (2026-10-29)
+
+- Optimized native Apple Silicon execution and OpenMM/FASPR PyRosetta-free workflows
+  with ipSAE ranking (`--rank-by ipSAE`).

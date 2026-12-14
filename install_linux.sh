@@ -114,6 +114,26 @@ if [[ "$install_pyrosetta" == true ]]; then
   chmod +x functions/DAlphaBall.gcc
 fi
 
+# Build the optional vendored CUDA Amber99SB relax binary (omm-relax) when a usable nvcc is present.
+if [[ -f "third_party/omm_relax/build_omm_relax.sh" ]]; then
+  chmod +x third_party/omm_relax/build_omm_relax.sh
+  omm_nvcc="$(bash third_party/omm_relax/build_omm_relax.sh --print-nvcc 2>/dev/null || true)"
+  if [[ -n "${omm_nvcc}" ]]; then
+    omm_build_args=(--nvcc="${omm_nvcc}")
+    if [[ "$skip_gpu_check" == true && -z "${OMM_RELAX_ARCHS:-}" ]]; then
+      omm_build_args+=(--archs=portable)
+    fi
+    printf 'Building optional omm-cuda relax binary with %s\n' "${omm_nvcc}"
+    if ! bash third_party/omm_relax/build_omm_relax.sh "${omm_build_args[@]}"; then
+      echo "Warning: optional omm-cuda relax binary build failed; default tmol/openmm backends are unaffected. Re-run 'bash third_party/omm_relax/build_omm_relax.sh' to use --relax-backend omm-cuda." >&2
+    fi
+  elif [[ -x "third_party/omm_relax/bin/omm-relax" ]]; then
+    printf 'Using pre-built optional omm-cuda relax binary: third_party/omm_relax/bin/omm-relax\n'
+  else
+    printf 'Note: usable nvcc (with cuda_runtime.h headers) not found; skipping optional omm-cuda relax binary build (install CUDA toolkit / nvcc or run "bash third_party/omm_relax/build_omm_relax.sh" if using --relax-backend omm-cuda).\n'
+  fi
+fi
+
 # Retain complete weights on a repeated install and resume interrupted downloads.
 mkdir -p params
 need_params=false

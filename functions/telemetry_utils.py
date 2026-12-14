@@ -361,8 +361,12 @@ class TrajectoryTelemetry:
         self.natural_exit_gate: str | None = None
         self.gates_bypassed: bool = False
         self.design_cache_hit: bool | None = None
+        self.design_residency: str | None = None
+        self.design_padded_capacity: int | None = None
         self.val_complex_cache_hit: bool | None = None
         self.val_monomer_cache_hit: bool | None = None
+        self.val_complex_padded_capacity: int | None = None
+        self.val_monomer_padded_capacity: int | None = None
         self.status: str = "in_progress"
 
         # Non-overlapping top-level stage durations (seconds).
@@ -420,6 +424,22 @@ class TrajectoryTelemetry:
             "n_mpnn_nonfinite_skipped": 0,
         }
         self.memory: dict[str, Any] = {}
+
+    def record_design_residency(self, seen_lengths, *, adopted, cache_enabled):
+        """Distinguish a return after retirement from a worker's first use.
+
+        These labels describe the live model only. They make no assumptions
+        about executable, autotune or disk-cache hits.
+        """
+        if self.L_binder is None or self.design_cache_hit is None:
+            return
+        if not cache_enabled:
+            self.design_residency = "uncached"
+        elif self.design_cache_hit:
+            self.design_residency = "adopted" if adopted else "resident"
+        else:
+            self.design_residency = "reentry" if self.L_binder in seen_lengths else "first_use"
+        seen_lengths.add(self.L_binder)
 
     def set_active_stage(self, stage_key: str) -> None:
         self._active_stage = str(stage_key)
@@ -494,8 +514,12 @@ class TrajectoryTelemetry:
             "natural_exit_gate": self.natural_exit_gate,
             "gates_bypassed": self.gates_bypassed,
             "design_cache_hit": self.design_cache_hit,
+            "design_residency": self.design_residency,
+            "design_padded_capacity": self.design_padded_capacity,
             "val_complex_cache_hit": self.val_complex_cache_hit,
             "val_monomer_cache_hit": self.val_monomer_cache_hit,
+            "val_complex_padded_capacity": self.val_complex_padded_capacity,
+            "val_monomer_padded_capacity": self.val_monomer_padded_capacity,
             "status": self.status,
             "start_mono_ns": self.start_mono_ns,
             "end_mono_ns": now_ns,

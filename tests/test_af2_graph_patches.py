@@ -240,6 +240,7 @@ class Af2GraphPatchesUnitTests(unittest.TestCase):
                 "FREEBINDCRAFT_METAL_FAST_KERNELS": "0",
                 "FREEBINDCRAFT_EXTRA_MSA_SKIP": "1",
                 "FREEBINDCRAFT_FAST_OPM": "0",
+                "FREEBINDCRAFT_SKIP_DEAD_DROPOUT": "0",
             },
             clear=False,
         ):
@@ -271,7 +272,7 @@ class Af2GraphPatchesUnitTests(unittest.TestCase):
             first = gp.enable_af2_graph_patches()
             second = gp.enable_af2_graph_patches()
             self.assertEqual(first, second)
-            self.assertEqual(first, {"extra_msa_skip": True, "fast_opm": True})
+            self.assertEqual(first, {"skip_dead_dropout": True, "extra_msa_skip": True, "fast_opm": True})
             self.assertEqual(gp._FAST_OPM_MAX_NSEQ, 8)
 
         self.assertIs(modules.EmbeddingsAndEvoformer.__call__, orig_mono_evo)

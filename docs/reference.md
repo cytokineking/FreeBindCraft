@@ -69,11 +69,21 @@
 | `BINDCRAFT_TMOL_TIMEOUT_SECONDS` | No timeout | Positive finite worker request timeout. |
 | `BINDCRAFT_TMOL_DEVICE` | Automatic | Worker device policy (auto, cuda or cpu). |
 | `BINDCRAFT_TMOL_MPS_MEMORY_FRACTION` | Unset | Override PyTorch MPS memory fraction. |
-| `FREEBINDCRAFT_ASYNC_TMOL` | Auto (on for Apple Silicon and single-worker CUDA >= 40 GiB VRAM; off on packed or < 40 GiB CUDA) | Overlap background `tmol` relax and interface scoring with monomer AF2 validation (`1`/`0`). |
+| `FREEBINDCRAFT_ASYNC_TMOL` | Auto (on for Apple Silicon and single-worker non-MPS CUDA `>= 40 GiB` total & `>= 3.0 GiB` live free VRAM, `+0.5 GiB` with GPU OpenMM; off on packed, active MPS, or `< 40 GiB` CUDA) | Overlap background `tmol` relax and interface scoring with monomer AF2 validation (`1`/`0`; ordinary `1` does not bypass multi-worker or MPS exclusions). |
+| `FREEBINDCRAFT_ASYNC_TMOL_CROSS_TRAJ` | Auto (on for eligible Apple Silicon and single-worker non-MPS CUDA `>= 40 GiB` & `>= 3.0 GiB` free VRAM when `FREEBINDCRAFT_ASYNC_TMOL` is active) | Overlap `tmol` relaxation/scoring across intra-trajectory candidates and across the start of the next trajectory's AF2 design (`1`/`0`). |
+| `FREEBINDCRAFT_TMOL_FUSED_RELAX_SCORE` | 1 | Reuse relaxed poses in memory for `tmol` interface energy scoring while still writing requested PDBs, avoiding an intermediate disk reload (`1`/`0`). |
+| `FREEBINDCRAFT_TMOL_RELEASE_BETWEEN_STAGES` | `auto` (resolves on) | Release cached `tmol` worker memory between major workflow stages (`auto`/`1`/`0`). |
+| `FREEBINDCRAFT_TMOL_CACHE_POLICY` | `auto` (`pressure` on CUDA, `always` otherwise) | Control PyTorch CUDA cache clearing policy inside the persistent `tmol` worker (`auto`, `pressure`, `periodic`, or `always`). |
+| `FREEBINDCRAFT_TMOL_CUDA_CACHE_MAX_RESERVED_MIB` | `1536` on `>= 40 GiB` CUDA; `768` otherwise | Reserved PyTorch CUDA memory threshold (MiB) triggering cache release under `pressure` policy. |
+| `FREEBINDCRAFT_TMOL_GC_INTERVAL` | 16 | Request interval for periodic `tmol` worker garbage collection (`periodic` policy / worker hygiene). |
 | `FREEBINDCRAFT_ASYNC_TMOL_MPS_OFFLOAD` | `auto` | Control `tmol` MPS offload during Apple Silicon async overlap (`auto`, `1`, or `0` for CPU-only). |
-| `FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE` | 4 on Apple Silicon / >= 40 GiB CUDA, 2 otherwise | Bounded PoseStack chunk size for batched `tmol` relaxation. |
+| `FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE` | 8 on >= 80 GiB CUDA; 4 on Apple Silicon or 40–<80 GiB CUDA; 2 on < 40 GiB CUDA | Bounded PoseStack chunk size for batched `tmol` relaxation. |
 | `FREEBINDCRAFT_SCORE_ALT_THREADS` | Auto | Parallel FreeSASA/DSSP/SC thread count during batched interface scoring. |
-| `FREEBINDCRAFT_AF2_GRAPH_PATCHES` | 1 (off under `--no-fast-kernels`) | Master toggle for shared pure-JAX AF2 graph patches (`extra_msa_skip` and `fast_opm`). |
+| `FREEBINDCRAFT_PAD_DESIGN` | `auto` (CUDA-only, `4stage` protocol, when `distinct_lengths > slots`; off for fixed lengths and incompatible modes such as `fix_pos`, `redesign`, `use_mlm`, `num_seq != 1`, `debug`, or `backprop`/`add_prev`) | Adaptive length padding during AF2 design to reuse compiled shapes across nearby binder lengths (`auto`, `on`, or `off`). |
+| `FREEBINDCRAFT_PAD_VALIDATION` | `auto` (independently planned when `distinct_lengths > slots`; off for fixed lengths) | Adaptive length padding during AF2 complex/binder validation (`auto`, `on`, or `off`). |
+| `FREEBINDCRAFT_PAD_MPNN` | `off` (opt-in) | Optional length padding for ProteinMPNN sequence generation (`off`, `auto`, or `on`). |
+| `FREEBINDCRAFT_AF2_GRAPH_PATCHES` | 1 (off under `--no-fast-kernels`) | Master toggle for shared pure-JAX AF2 graph patches (`extra_msa_skip`, `fast_opm`, and `skip_dead_dropout`). |
+| `FREEBINDCRAFT_SKIP_DEAD_DROPOUT` | 1 (off under `--no-fast-kernels`) | Omit zero-rate inference dropout ops inside AlphaFold2 graphs (`1`/`0`). |
 | `FREEBINDCRAFT_EXTRA_MSA_SKIP` | 1 on CUDA; memory-guarded on Metal (> 36 GiB with live headroom) | Static zero-mask `extra_msa_stack` fast path. |
 | `FREEBINDCRAFT_FAST_OPM`, `FREEBINDCRAFT_FAST_OPM_MAX_NSEQ` | 1, 8 | Shared shallow-MSA bilinear outer product mean and sequence-count cap. |
 | `FREEBINDCRAFT_LEAN_STOPPED_RECYCLE` | `on` on Metal, `off` on CUDA | Lean `prev`-only non-final stopped recycles (`0`/`off`, `1`/`on`, or `always`). |
@@ -81,7 +91,7 @@
 | `FREEBINDCRAFT_ASYNC_STEP_PIPELINE` | 1 | Overlap single-model AF2 design and semigreedy GPU steps with host scalar log drains (`1`/`0`). |
 | `TMOL_PYTHON` | Conda worker if present, else running Python | Interpreter override. |
 | `OPENMM_PLATFORM_ORDER` | Activated Linux/Docker: CUDA. Apple launcher: OpenCL | Ordered platforms. Unconfigured GPU path tries Metal/OpenCL/CUDA on Darwin and OpenCL/CUDA elsewhere. |
-| `BINDCRAFT_RUNTIME_LRU_SLOTS` | `3` on `>= 44 GiB` effective GPU VRAM, `2` otherwise | Bounded LRU slot count for cached AF2 design/validation runtimes (`FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS` accepted as legacy alias). |
+| `BINDCRAFT_RUNTIME_LRU_SLOTS` | `3` on `>= 44 GiB` effective GPU VRAM, `2` otherwise (AF2 design clamped to `1` slot on `< 42 GiB` effective VRAM when crossing into expanded `v2.3.0` unchunked tiers) | Bounded LRU slot count for cached AF2 design/validation runtimes (`FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS` accepted as legacy alias). |
 | `BINDCRAFT_DISABLE_BG_COMPILE` | Off | Set to `1` to disable post-Step-1 background validation precompilation. |
 
 ## CUDA environment
@@ -92,14 +102,21 @@
 | `FREEBINDCRAFT_CUDA_FLASH_ATTN` | Automatic | cuEquivariance, then cuDNN. Overrides include cueq, cudnn and 0. |
 | `FREEBINDCRAFT_CUDA_FLASH_QKVG` | On | Fused attention projections. |
 | `FREEBINDCRAFT_CUDA_TRI_MUL` | On | Triangle multiplication. |
+| `FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS` | On (`val_aligned8`) | Fused triangle-multiplication post-projection bias on aligned validation shapes (`val_aligned8`, `all`, or `off`). |
+| `FREEBINDCRAFT_CUDA_FUSED_LN` | On (`sm_80+` BF16 CUDA with Pallas Triton) | Master switch for fused CUDA LayerNorm (`1`/`0`). |
+| `FREEBINDCRAFT_CUDA_LN_SCOPE` | `val` | Dispatch scope for fused CUDA LayerNorm (`val` for validation only, `all`, or `off`). |
+| `FREEBINDCRAFT_CUDA_LN_IMPL` | `pallas` | Fused CUDA LayerNorm backend (`pallas` or `stock`). |
 | `FREEBINDCRAFT_CUDA_FAST_OPM` | On | Shallow-MSA outer product mean. |
 | `FREEBINDCRAFT_CUDA_UNCHUNKED_PREP` | On when eligible | VRAM-gated unchunked preparation. |
-| `FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN` | Tier-dependent: 384/512/768/1024/1280 | Override maximum gradient unchunked length (effective BFC tiers `< 14.5 / 14.5 / 22 / 42 / 68 GiB`). Also caps forward when set alone without a forward override. |
+| `FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN` | Tier-dependent: 384/448/512/640/768/960/1024/1280 | Override maximum gradient unchunked length (clamped `>= 384`; single-worker non-MPS `cuEquivariance` effective BFC tiers `< 10.5 / 10.5 / 14.5 / 17.0 / 22.0 / 34.5 / 42.0 / 68.0 GiB`; multi-worker packing, cuDNN fallback, and active NVIDIA MPS even at `w=1` retain conservative `384/512/768/1024/1280`). Also caps forward when set alone without a forward override. |
 | `BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN` | Tier-dependent: 384/640/1024/1280/1536/2048 | Override maximum forward/validation-only unchunked length (effective BFC tiers `< 10 / 10 / 15 / 28 / 48 / 68 GiB`; also accepts `FREEBINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN` as fallback alias). |
-| `FREEBINDCRAFT_CUDA_FLASH_CHUNKS` | On | Keep `cueq_tri_attn` Flash active above the unchunked cap using `{32, 64, 128}` chunks instead of `subbatch_size=4`. |
+| `FREEBINDCRAFT_CUDA_FLASH_CHUNKS` | On (`cuEquivariance` BF16) | Keep `cueq_tri_attn` Flash active above the unchunked cap using `{32, 64, 128}` chunks instead of `subbatch_size=4`. |
 | `FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE` | VRAM-tiered auto in `{32, 64, 128}` | Explicit Flash-safe chunk override (`32`, `64`, or `128`; invalid values warn and fall back to auto). |
-| `BINDCRAFT_CUDA_VAL_KERNEL` | `off` | Optional validation kernel override (`val_cueq` opts into cuEquivariance Triton triangle multiplication on Blackwell `sm_120+`; default `val_scan` stays on across all CUDA GPUs). |
+| `BINDCRAFT_CUDA_VAL_KERNEL` | `off` | Optional validation kernel override (`val_cueq` opts into cuEquivariance Triton triangle multiplication on Blackwell `sm_120+`; default `val_scan` stays on across all CUDA GPUs, controllable via `BINDCRAFT_VAL_SINGLE_TRUNK_SCAN`). |
 | `CUDA_MPS_PIPE_DIRECTORY` | `/tmp/nvidia-mps` | Control pipe directory probed fail-closed for NVIDIA CUDA MPS flagship worker packing (`docs/platforms.md#nvidia-cuda-mps`). |
+| `BINDCRAFT_CUDA_MPS_ACTIVE` | Auto-probed | Explicit override (`1`/`0`) for NVIDIA MPS detection (setting `0` restores single-worker expanded unchunked tiers and async `tmol` when an unrelated MPS daemon is present on another GPU). |
+| `BINDCRAFT_OMM_RELAX_BIN` | `third_party/omm_relax/bin/omm-relax` | Explicit path override for the optional `omm-cuda` relaxation binary (no fallthrough or auto-build when set). |
+| `BINDCRAFT_OMM_RELAX_AUTO_BUILD` | `1` (enabled) | Automatically compile or refresh the vendored `omm-relax` binary on first `omm-cuda` use when missing, stale, or mismatched to the host GPU architecture (`0` to require a pre-built binary). |
 | `FREEBINDCRAFT_CUDA_COMPILATION_CACHE` | On | Persistent XLA cache (4 GiB LRU bounded when managed). |
 | `FREEBINDCRAFT_CUDA_CACHE_THRESHOLDS` | On (`0` s / `-1` B) | Persist fast-compiling and small XLA executables (`FREEBINDCRAFT_CUDA_CACHE_MIN_COMPILE_SECS`, `FREEBINDCRAFT_CUDA_CACHE_MIN_ENTRY_SIZE_BYTES`). |
 | `FREEBINDCRAFT_CUDA_SELFTEST_CACHE` | On when caches enabled | Reuse self-test results. |

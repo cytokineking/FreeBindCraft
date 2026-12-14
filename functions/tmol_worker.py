@@ -13,6 +13,7 @@ on Linux CUDA) without pulling in JAX, OpenMM, or ColabDesign.
 import argparse
 import contextlib
 import gc
+import inspect
 import json
 import math
 import os
@@ -53,11 +54,23 @@ _DEFAULT_BETA2016_FA_LJREP = 0.55
 # memory well inside the 1.5 GiB tmol reserve (METAL_TMOL_HELPER_GB = 1.5).
 DEFAULT_SCORE_BATCH_CHUNK_SIZE = 8
 
-# Default relax PoseStack chunk sizes (<= 2 on < 40 GiB / unknown CUDA so 5-model pTM
-# validation never breaches the 1.5 GiB tmol VRAM reserve; 4 on >= 40 GiB CUDA or Apple Silicon).
+# Default relax PoseStack chunk sizes:
+# - <= 2 on < 40 GiB / unknown CUDA so 5-model pTM validation stays well inside VRAM limits
+# - 4 on Apple Silicon unified memory and 40-79 GiB CUDA GPUs
+# - 8 on >= 80 GiB CUDA (measured 2.28x vs bs=1 and 1.11x vs bs=4 on 20-pose RTX PRO 6000
+#   while keeping peak reserved VRAM <= 0.91 GiB and fitting 5-model validation in 1 chunk)
 DEFAULT_RELAX_BATCH_CHUNK_SIZE_SMALL_CUDA = 2
 DEFAULT_RELAX_BATCH_CHUNK_SIZE_LARGE = 4
+DEFAULT_RELAX_BATCH_CHUNK_SIZE_XLARGE_CUDA = 8
 CUDA_LARGE_VRAM_THRESHOLD_GIB = 40.0
+CUDA_XLARGE_VRAM_THRESHOLD_GIB = 80.0
+
+# Pressure-triggered CUDA caching-allocator cleanup limits for persistent serve_loop.
+DEFAULT_CUDA_CACHE_MAX_RESERVED_MIB_LARGE = 1536.0
+DEFAULT_CUDA_CACHE_MAX_RESERVED_MIB_SMALL = 768.0
+DEFAULT_CUDA_GC_INTERVAL = 16
+_SERVE_REQUEST_COUNT = 0
+_FAST_RELAX_SUPPORTS_RELEASE_BETWEEN_STAGES = None
 
 # Per-array transient scratch budget for vectorized SASA matrices so combined peak
 # scratch stays strictly <= 32 MiB even on large or dense interfaces.
@@ -1610,6 +1623,147 @@ def _compute_separated_dg_batch(
     return dg_list, e_sep_list
 
 
+def _fast_relax_supports_release_between_stages():
+    """Return True if installed ``tmol.fast_relax`` accepts ``release_between_stages``."""
+    global _FAST_RELAX_SUPPORTS_RELEASE_BETWEEN_STAGES
+    if _FAST_RELAX_SUPPORTS_RELEASE_BETWEEN_STAGES is None:
+        try:
+            sig = inspect.signature(tmol.fast_relax)
+            _FAST_RELAX_SUPPORTS_RELEASE_BETWEEN_STAGES = (
+                "release_between_stages" in sig.parameters
+            )
+        except Exception:
+            _FAST_RELAX_SUPPORTS_RELEASE_BETWEEN_STAGES = False
+    return bool(_FAST_RELAX_SUPPORTS_RELEASE_BETWEEN_STAGES)
+
+
+def _resolve_release_between_stages(pose_stack, torch_device):
+    """Decide whether ``tmol.fast_relax`` drops scorer/CUDA-graph state between stages.
+
+    Defaults to ``True`` (tmol stock default), which measured 4.5-6.7% faster on
+    RTX PRO 6000 Blackwell than retaining state across stages; still honors
+    explicit ``FREEBINDCRAFT_TMOL_RELEASE_BETWEEN_STAGES=0/1`` for experiments.
+    """
+    raw = os.environ.get("FREEBINDCRAFT_TMOL_RELEASE_BETWEEN_STAGES", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def _round_coords_array_pdb_3dec(coords_np):
+    """Round a coordinate array to exact PDB ``%8.3f`` 3-decimal float32 precision."""
+    arr = np.asarray(coords_np, dtype=np.float64)
+    out = arr.astype(np.float32, copy=True)
+    finite = np.isfinite(arr)
+    if np.any(finite):
+        vals = arr[finite]
+        out[finite] = np.fromiter(
+            (float(f"{float(v):8.3f}") for v in vals),
+            dtype=np.float32,
+            count=int(vals.size),
+        )
+    return out
+
+
+def _round_coords_pdb_3dec(coords):
+    """Round PoseStack coordinates to exact PDB ``%8.3f`` 3-decimal float32 precision."""
+    c_np = coords.detach().cpu().numpy()
+    rounded = _round_coords_array_pdb_3dec(c_np)
+    return torch.from_numpy(rounded).to(device=coords.device, dtype=coords.dtype)
+
+
+def _extract_ca_coord_indices(pose_stack, pose_idx=0):
+    """Return ordered flat coordinate indices of all standard CA atoms in ``pose_idx``."""
+    bti = pose_stack.block_type_ind[pose_idx].detach().cpu().numpy()
+    bco = pose_stack.block_coord_offset[pose_idx].detach().cpu().numpy()
+    pbt = getattr(pose_stack, "packed_block_types", None)
+    active_bts = pbt.active_block_types if pbt is not None else None
+    ca_indices = []
+    for blk in range(int(bti.shape[0])):
+        bt_id = int(bti[blk])
+        if bt_id < 0:
+            continue
+        bt = active_bts[bt_id] if active_bts is not None else pose_stack.block_type(pose_idx, blk)
+        atom_to_idx = getattr(bt, "atom_to_idx", None)
+        if atom_to_idx is not None:
+            ca_loc = atom_to_idx.get("CA")
+        else:
+            ca_loc = next((i for i, a in enumerate(bt.atoms) if a.name == "CA"), None)
+        if ca_loc is not None:
+            ca_indices.append(int(bco[blk]) + int(ca_loc))
+    return np.asarray(ca_indices, dtype=np.intp)
+
+
+def _kabsch_align_pose_coords(ref_coords_np, mov_coords_np, ref_ca_idx, mov_ca_idx):
+    """Rigidly Kabsch-align ``mov_coords_np`` onto ``ref_coords_np`` over matched CA atoms."""
+    n_ca = min(int(ref_ca_idx.size), int(mov_ca_idx.size))
+    if n_ca < 3:
+        return mov_coords_np.copy()
+    ref_ca = np.asarray(ref_coords_np[ref_ca_idx[:n_ca]], dtype=np.float64)
+    mov_ca = np.asarray(mov_coords_np[mov_ca_idx[:n_ca]], dtype=np.float64)
+    valid = np.all(np.isfinite(ref_ca), axis=1) & np.all(np.isfinite(mov_ca), axis=1)
+    if int(np.count_nonzero(valid)) < 3:
+        return mov_coords_np.copy()
+    fixed = ref_ca[valid]
+    moving = mov_ca[valid]
+    c_fixed = np.mean(fixed, axis=0)
+    c_moving = np.mean(moving, axis=0)
+    p = moving - c_moving
+    q = fixed - c_fixed
+    cov = p.T @ q
+    u_mat, _s, vt_mat = np.linalg.svd(cov)
+    rot_t = u_mat @ vt_mat
+    if np.linalg.det(rot_t) < 0.0:
+        vt_adj = vt_mat.copy()
+        vt_adj[-1, :] *= -1.0
+        rot_t = u_mat @ vt_adj
+    tran = c_fixed - (c_moving @ rot_t)
+    # Match Bio.PDB.Superimposer (rotran cast to float32 before applying to atom coords).
+    rot_f32 = rot_t.astype(np.float32)
+    tran_f32 = tran.astype(np.float32)
+    aligned = mov_coords_np.astype(np.float32, copy=True)
+    finite_rows = np.all(np.isfinite(aligned), axis=1)
+    aligned[finite_rows] = (aligned[finite_rows] @ rot_f32) + tran_f32
+    return aligned
+
+
+def _align_and_round_pose_stack(
+    relaxed_pose,
+    ref_pose_stack=None,
+    *,
+    align_to_input=False,
+    round_pdb_coords=True,
+):
+    """Optionally apply exact PDB ``%8.3f`` rounding and Bio.PDB-precision CA Kabsch alignment."""
+    if not align_to_input and not round_pdb_coords:
+        return relaxed_pose
+
+    coords_np = relaxed_pose.coords.detach().cpu().numpy()
+    if round_pdb_coords:
+        coords_np = _round_coords_array_pdb_3dec(coords_np)
+
+    if align_to_input and ref_pose_stack is not None:
+        n_poses = int(relaxed_pose.n_poses)
+        ref_all = ref_pose_stack.coords.detach().cpu().numpy()
+        aligned_poses = np.empty_like(coords_np, dtype=np.float32)
+        for i in range(n_poses):
+            ref_ca_idx = _extract_ca_coord_indices(ref_pose_stack, pose_idx=i)
+            mov_ca_idx = _extract_ca_coord_indices(relaxed_pose, pose_idx=i)
+            aligned_poses[i] = _kabsch_align_pose_coords(
+                ref_all[i], coords_np[i], ref_ca_idx, mov_ca_idx
+            )
+        if round_pdb_coords:
+            coords_np = _round_coords_array_pdb_3dec(aligned_poses)
+        else:
+            coords_np = aligned_poses.astype(np.float32)
+
+    out_pose = relaxed_pose.clone()
+    out_pose.coords = torch.from_numpy(coords_np).to(
+        device=relaxed_pose.coords.device, dtype=relaxed_pose.coords.dtype
+    )
+    return out_pose
+
+
 def _run_fast_relax_stack(
     pose_stack,
     sfxn,
@@ -1622,6 +1776,7 @@ def _run_fast_relax_stack(
     t0 = time.perf_counter()
     orig_fa_ljrep = float(sfxn.get_weight(tmol.ScoreType.fa_ljrep))
     orig_constraint = float(sfxn.get_weight(tmol.ScoreType.constraint))
+    minimizer = None
 
     try:
         if constrain_coords:
@@ -1642,15 +1797,32 @@ def _run_fast_relax_stack(
         move_map.move_all_root_jumps = False
         minimizer = tmol.KinematicRelaxMinimizer(move_map=move_map)
 
+        fr_kwargs = {
+            "minimizer": minimizer,
+            "num_repeats": int(num_repeats),
+            "ramp_constraints": bool(constrain_coords),
+            "verbose": bool(verbose),
+        }
+        if _fast_relax_supports_release_between_stages():
+            fr_kwargs["release_between_stages"] = _resolve_release_between_stages(
+                pose_stack, getattr(pose_stack, "device", None)
+            )
+
         relaxed_pose = tmol.fast_relax(
             pose_stack,
             sfxn,
-            minimizer=minimizer,
-            num_repeats=int(num_repeats),
-            ramp_constraints=bool(constrain_coords),
-            verbose=bool(verbose),
+            **fr_kwargs,
         )
     finally:
+        # Always release any retained scorer/CUDA-graph/L-BFGS state immediately after
+        # FastRelax returns so VRAM never accumulates across requests.
+        if minimizer is not None:
+            release_hook = getattr(minimizer, "release_retained_state", None)
+            if callable(release_hook):
+                try:
+                    release_hook()
+                except Exception:
+                    pass
         # tmol.fast_relax ramps fa_ljrep down to 0.022 and modifies constraint on the
         # process-wide memoized ScoreFunction without its own try/finally.
         sfxn.set_weight(tmol.ScoreType.fa_ljrep, orig_fa_ljrep)
@@ -1706,15 +1878,28 @@ def run_tmol_relax(
         }
 
 
+_CUDA_DEVICE_VRAM_GIB_CACHE = {}
+
+
 def _query_cuda_device_vram_gib(torch_device):
-    """Return total CUDA VRAM in GiB for ``torch_device``, or None if unavailable."""
+    """Return process-cached total CUDA VRAM in GiB for ``torch_device``, or None if unavailable."""
     if torch_device is None or torch_device.type != "cuda":
         return None
+    dev_idx = torch_device.index
+    if dev_idx is None:
+        try:
+            dev_idx = int(torch.cuda.current_device())
+        except Exception:
+            dev_idx = 0
+    if dev_idx in _CUDA_DEVICE_VRAM_GIB_CACHE:
+        return _CUDA_DEVICE_VRAM_GIB_CACHE[dev_idx]
     try:
         props = torch.cuda.get_device_properties(torch_device)
         total_bytes = getattr(props, "total_memory", 0)
         if total_bytes and total_bytes > 0:
-            return float(total_bytes) / (1024.0 ** 3)
+            val = float(total_bytes) / (1024.0 ** 3)
+            _CUDA_DEVICE_VRAM_GIB_CACHE[dev_idx] = val
+            return val
     except Exception:
         return None
     return None
@@ -1751,6 +1936,8 @@ def _resolve_relax_batch_size(torch_device=None, max_batch_size=None):
 
     if torch_device is not None and torch_device.type == "cuda":
         vram_gib = _query_cuda_device_vram_gib(torch_device)
+        if vram_gib is not None and vram_gib >= CUDA_XLARGE_VRAM_THRESHOLD_GIB:
+            return DEFAULT_RELAX_BATCH_CHUNK_SIZE_XLARGE_CUDA
         if vram_gib is not None and vram_gib >= CUDA_LARGE_VRAM_THRESHOLD_GIB:
             return DEFAULT_RELAX_BATCH_CHUNK_SIZE_LARGE
         return DEFAULT_RELAX_BATCH_CHUNK_SIZE_SMALL_CUDA
@@ -1849,7 +2036,7 @@ def run_tmol_relax_batch(
                 del single_poses, batch_pose, relaxed_batch
 
             if chunk_start + chunk_limit < len(input_pdbs):
-                _release_device_cache()
+                _maybe_release_device_cache(device=torch_device)
 
         elapsed = time.perf_counter() - t0
         return {
@@ -1862,6 +2049,258 @@ def run_tmol_relax_batch(
             "final_energies": final_energies,
             "relax_seconds": elapsed,
         }
+
+
+def _score_pose_stack_single(
+    pose_stack,
+    sfxn,
+    *,
+    pdb_file=None,
+    binder_chain="B",
+    target_chain="A",
+    pack_separated=True,
+    hbond_energy_cutoff=-0.1,
+    seed=0,
+    torch_device=None,
+    mps_flag=None,
+    t0=None,
+):
+    """Score an already-built single-pose ``PoseStack`` with exact ``run_tmol_score`` semantics."""
+    t_start = time.perf_counter() if t0 is None else t0
+    dev = torch_device if torch_device is not None else pose_stack.device
+    if mps_flag is None:
+        mps_flag = dev.type == "cpu" and mps_offload_active()
+
+    bpm = sfxn.render_block_pair_scoring_module(pose_stack)
+    pair_terms = bpm(pose_stack.coords, sum_terms=False, apply_weights=True)
+    pair_total = pair_terms.sum(dim=0)
+    e_bound = float(pair_total.sum().item())
+    if not math.isfinite(e_bound):
+        raise RuntimeError(f"Non-finite tmol complex score: {e_bound}")
+
+    mask_a, mask_b = _resolve_chain_masks(
+        pose_stack, binder_chain=binder_chain, target_chain=target_chain
+    )
+    per_res = per_residue_block_pair_energies(pair_total)
+    binder_score = float(per_res[mask_b].sum().item())
+    if not math.isfinite(binder_score):
+        raise RuntimeError(f"Non-finite tmol binder_score: {binder_score}")
+
+    interchain_links = _find_interchain_covalent_links(pose_stack, mask_a, mask_b)
+    if interchain_links:
+        print(
+            f"[tmol-Score] WARN: Interchain covalent bond (e.g. disulfide) crosses "
+            f"binder-target interface ({interchain_links}); scoring unbound chains "
+            "separately instead of 500 A rigid translation.",
+            file=sys.stderr,
+        )
+        interface_dG, e_sep = _compute_monomer_separated_dg(
+            pdb_file,
+            binder_chain,
+            sfxn,
+            e_bound,
+            pair_total,
+            mask_a,
+            mask_b,
+            pack_separated=bool(pack_separated),
+            seed=int(seed),
+            torch_device=dev,
+        )
+    else:
+        interface_dG, e_sep = _compute_separated_dg(
+            pose_stack,
+            sfxn,
+            e_bound,
+            pair_total,
+            mask_a,
+            mask_b,
+            pack_separated=bool(pack_separated),
+            seed=int(seed),
+        )
+        if not math.isfinite(e_sep):
+            raise RuntimeError(f"Non-finite tmol separated_energy: {e_sep}")
+        if not math.isfinite(interface_dG):
+            raise RuntimeError(f"Non-finite tmol interface_dG: {interface_dG}")
+
+    interface_hbonds = _count_interface_hbonds(
+        pose_stack,
+        sfxn,
+        pair_terms,
+        mask_a,
+        mask_b,
+        cutoff=float(hbond_energy_cutoff),
+    )
+    interface_delta_unsat_hbonds = _count_buried_unsat_hbonds(
+        pose_stack,
+        sfxn,
+        mask_a,
+        mask_b,
+    )
+
+    elapsed = time.perf_counter() - t_start
+    return {
+        "device": dev.type,
+        "mps_offload": mps_flag,
+        "bound_energy": e_bound,
+        "separated_energy": e_sep,
+        "binder_score": binder_score,
+        "interface_dG": interface_dG,
+        "interface_interface_hbonds": interface_hbonds,
+        "interface_delta_unsat_hbonds": int(interface_delta_unsat_hbonds),
+        "interchain_covalent_links": len(interchain_links),
+        "score_seconds": elapsed,
+    }
+
+
+def _score_pose_stack_batch_chunk(
+    batch_pose,
+    single_poses,
+    chunk_pdbs,
+    sfxn,
+    *,
+    binder_chain="B",
+    target_chain="A",
+    pack_separated=True,
+    hbond_energy_cutoff=-0.1,
+    seed=0,
+    torch_device=None,
+    mps_flag=None,
+):
+    """Score an already-built multi-pose ``PoseStack`` chunk with exact batch semantics."""
+    t_chunk = time.perf_counter()
+    dev = torch_device if torch_device is not None else batch_pose.device
+    if mps_flag is None:
+        mps_flag = dev.type == "cpu" and mps_offload_active()
+    n_chunk = int(batch_pose.n_poses)
+
+    bpm = sfxn.render_block_pair_scoring_module(batch_pose)
+    pair_terms = bpm(batch_pose.coords, sum_terms=False, apply_weights=True)
+    pair_total = pair_terms.sum(dim=0)
+    e_bound_list = [float(v) for v in pair_total.sum(dim=(-2, -1)).tolist()]
+    for eb in e_bound_list:
+        if not math.isfinite(eb):
+            raise RuntimeError(f"Non-finite tmol complex score: {eb}")
+
+    mask_a, mask_b = _resolve_chain_masks(
+        batch_pose, binder_chain=binder_chain, target_chain=target_chain
+    )
+    per_res = per_residue_block_pair_energies(pair_total)
+    binder_scores = [float(v) for v in (per_res * mask_b).sum(dim=-1).tolist()]
+    for bs in binder_scores:
+        if not math.isfinite(bs):
+            raise RuntimeError(f"Non-finite tmol binder_score: {bs}")
+
+    links_per_pose = [
+        _find_interchain_covalent_links(batch_pose, mask_a, mask_b, pose_idx=i)
+        for i in range(n_chunk)
+    ]
+    normal_indices = [i for i, links in enumerate(links_per_pose) if not links]
+    covalent_indices = [i for i, links in enumerate(links_per_pose) if links]
+
+    dg_per_pose = [None] * n_chunk
+    esep_per_pose = [None] * n_chunk
+
+    if normal_indices:
+        if len(normal_indices) == n_chunk:
+            norm_pose = batch_pose
+            norm_eb = e_bound_list
+            norm_pt = pair_total
+            norm_ma = mask_a
+            norm_mb = mask_b
+        else:
+            if single_poses is not None:
+                norm_single = [single_poses[i] for i in normal_indices]
+            else:
+                norm_single = [batch_pose.split(i) for i in normal_indices]
+            norm_pose = PoseStackBuilder.from_poses(norm_single, dev)
+            norm_eb = [e_bound_list[i] for i in normal_indices]
+            norm_idx_t = torch.as_tensor(normal_indices, dtype=torch.long, device=dev)
+            norm_width = int(norm_pose.max_n_blocks)
+            norm_pt = pair_total.index_select(0, norm_idx_t)[:, :norm_width, :norm_width]
+            norm_ma, norm_mb = _resolve_chain_masks(
+                norm_pose, binder_chain=binder_chain, target_chain=target_chain
+            )
+
+        norm_dgs, norm_eseps = _compute_separated_dg_batch(
+            norm_pose,
+            sfxn,
+            norm_eb,
+            norm_pt,
+            norm_ma,
+            norm_mb,
+            pack_separated=bool(pack_separated),
+            seed=int(seed),
+        )
+        for local_k, pose_i in enumerate(normal_indices):
+            es = norm_eseps[local_k]
+            dg = norm_dgs[local_k]
+            if not math.isfinite(es):
+                raise RuntimeError(f"Non-finite tmol separated_energy: {es}")
+            if not math.isfinite(dg):
+                raise RuntimeError(f"Non-finite tmol interface_dG: {dg}")
+            dg_per_pose[pose_i] = dg
+            esep_per_pose[pose_i] = es
+
+    for pose_i in covalent_indices:
+        print(
+            f"[tmol-Score] WARN: Interchain covalent bond (e.g. disulfide) crosses "
+            f"binder-target interface ({links_per_pose[pose_i]}); scoring unbound chains "
+            "separately instead of 500 A rigid translation.",
+            file=sys.stderr,
+        )
+        dg_i, esep_i = _compute_monomer_separated_dg(
+            chunk_pdbs[pose_i],
+            binder_chain,
+            sfxn,
+            e_bound_list[pose_i],
+            pair_total[pose_i : pose_i + 1],
+            mask_a[pose_i : pose_i + 1],
+            mask_b[pose_i : pose_i + 1],
+            pack_separated=bool(pack_separated),
+            seed=int(seed),
+            torch_device=dev,
+        )
+        dg_per_pose[pose_i] = dg_i
+        esep_per_pose[pose_i] = esep_i
+
+    chunk_shared_per_pose = (time.perf_counter() - t_chunk) / float(n_chunk)
+    chunk_results = []
+    for i in range(n_chunk):
+        t_pose_post = time.perf_counter()
+        hb_i = _count_interface_hbonds(
+            batch_pose,
+            sfxn,
+            pair_terms,
+            mask_a,
+            mask_b,
+            cutoff=float(hbond_energy_cutoff),
+            pose_idx=i,
+        )
+        unsat_i = _count_buried_unsat_hbonds(
+            batch_pose,
+            sfxn,
+            mask_a,
+            mask_b,
+            pose_idx=i,
+        )
+        pose_score_seconds = chunk_shared_per_pose + (time.perf_counter() - t_pose_post)
+        chunk_results.append(
+            {
+                "device": dev.type,
+                "mps_offload": mps_flag,
+                "bound_energy": e_bound_list[i],
+                "separated_energy": esep_per_pose[i],
+                "binder_score": binder_scores[i],
+                "interface_dG": dg_per_pose[i],
+                "interface_interface_hbonds": hb_i,
+                "interface_delta_unsat_hbonds": int(unsat_i),
+                "interchain_covalent_links": len(links_per_pose[i]),
+                "score_seconds": pose_score_seconds,
+            }
+        )
+
+    del pair_terms, pair_total, bpm
+    return chunk_results
 
 
 def run_tmol_score(
@@ -1885,86 +2324,18 @@ def run_tmol_score(
             packer_seed=int(seed),
         )
         sfxn = _get_clean_beta2016_score_function(torch_device)
-
-        bpm = sfxn.render_block_pair_scoring_module(pose_stack)
-        pair_terms = bpm(pose_stack.coords, sum_terms=False, apply_weights=True)
-        pair_total = pair_terms.sum(dim=0)
-        e_bound = float(pair_total.sum().item())
-        if not math.isfinite(e_bound):
-            raise RuntimeError(f"Non-finite tmol complex score: {e_bound}")
-
-        mask_a, mask_b = _resolve_chain_masks(
-            pose_stack, binder_chain=binder_chain, target_chain=target_chain
-        )
-        per_res = per_residue_block_pair_energies(pair_total)
-        binder_score = float(per_res[mask_b].sum().item())
-        if not math.isfinite(binder_score):
-            raise RuntimeError(f"Non-finite tmol binder_score: {binder_score}")
-
-        interchain_links = _find_interchain_covalent_links(pose_stack, mask_a, mask_b)
-        if interchain_links:
-            print(
-                f"[tmol-Score] WARN: Interchain covalent bond (e.g. disulfide) crosses "
-                f"binder-target interface ({interchain_links}); scoring unbound chains "
-                "separately instead of 500 A rigid translation.",
-                file=sys.stderr,
-            )
-            interface_dG, e_sep = _compute_monomer_separated_dg(
-                pdb_file,
-                binder_chain,
-                sfxn,
-                e_bound,
-                pair_total,
-                mask_a,
-                mask_b,
-                pack_separated=bool(pack_separated),
-                seed=int(seed),
-                torch_device=torch_device,
-            )
-        else:
-            interface_dG, e_sep = _compute_separated_dg(
-                pose_stack,
-                sfxn,
-                e_bound,
-                pair_total,
-                mask_a,
-                mask_b,
-                pack_separated=bool(pack_separated),
-                seed=int(seed),
-            )
-            if not math.isfinite(e_sep):
-                raise RuntimeError(f"Non-finite tmol separated_energy: {e_sep}")
-            if not math.isfinite(interface_dG):
-                raise RuntimeError(f"Non-finite tmol interface_dG: {interface_dG}")
-
-        interface_hbonds = _count_interface_hbonds(
+        return _score_pose_stack_single(
             pose_stack,
             sfxn,
-            pair_terms,
-            mask_a,
-            mask_b,
-            cutoff=float(hbond_energy_cutoff),
+            pdb_file=pdb_file,
+            binder_chain=binder_chain,
+            target_chain=target_chain,
+            pack_separated=pack_separated,
+            hbond_energy_cutoff=hbond_energy_cutoff,
+            seed=seed,
+            torch_device=torch_device,
+            t0=t0,
         )
-        interface_delta_unsat_hbonds = _count_buried_unsat_hbonds(
-            pose_stack,
-            sfxn,
-            mask_a,
-            mask_b,
-        )
-
-        elapsed = time.perf_counter() - t0
-        return {
-            "device": torch_device.type,
-            "mps_offload": torch_device.type == "cpu" and mps_offload_active(),
-            "bound_energy": e_bound,
-            "separated_energy": e_sep,
-            "binder_score": binder_score,
-            "interface_dG": interface_dG,
-            "interface_interface_hbonds": interface_hbonds,
-            "interface_delta_unsat_hbonds": int(interface_delta_unsat_hbonds),
-            "interchain_covalent_links": len(interchain_links),
-            "score_seconds": elapsed,
-        }
 
 
 def run_tmol_score_batch(
@@ -2018,7 +2389,6 @@ def run_tmol_score_batch(
 
         for chunk_start in range(0, len(pdb_files), chunk_limit):
             chunk_pdbs = list(pdb_files[chunk_start : chunk_start + chunk_limit])
-            t_chunk = time.perf_counter()
             if len(chunk_pdbs) == 1:
                 all_results.append(
                     run_tmol_score(
@@ -2044,134 +2414,24 @@ def run_tmol_score_batch(
                 for p in chunk_pdbs
             ]
             batch_pose = PoseStackBuilder.from_poses(single_poses, torch_device)
-            n_chunk = len(chunk_pdbs)
-
-            bpm = sfxn.render_block_pair_scoring_module(batch_pose)
-            pair_terms = bpm(batch_pose.coords, sum_terms=False, apply_weights=True)
-            pair_total = pair_terms.sum(dim=0)
-            e_bound_list = [float(v) for v in pair_total.sum(dim=(-2, -1)).tolist()]
-            for eb in e_bound_list:
-                if not math.isfinite(eb):
-                    raise RuntimeError(f"Non-finite tmol complex score: {eb}")
-
-            mask_a, mask_b = _resolve_chain_masks(
-                batch_pose, binder_chain=binder_chain, target_chain=target_chain
-            )
-            per_res = per_residue_block_pair_energies(pair_total)
-            binder_scores = [float(v) for v in (per_res * mask_b).sum(dim=-1).tolist()]
-            for bs in binder_scores:
-                if not math.isfinite(bs):
-                    raise RuntimeError(f"Non-finite tmol binder_score: {bs}")
-
-            links_per_pose = [
-                _find_interchain_covalent_links(batch_pose, mask_a, mask_b, pose_idx=i)
-                for i in range(n_chunk)
-            ]
-            normal_indices = [i for i, links in enumerate(links_per_pose) if not links]
-            covalent_indices = [i for i, links in enumerate(links_per_pose) if links]
-
-            dg_per_pose = [None] * n_chunk
-            esep_per_pose = [None] * n_chunk
-
-            if normal_indices:
-                if len(normal_indices) == n_chunk:
-                    norm_pose = batch_pose
-                    norm_eb = e_bound_list
-                    norm_pt = pair_total
-                    norm_ma = mask_a
-                    norm_mb = mask_b
-                else:
-                    norm_pose = PoseStackBuilder.from_poses(
-                        [single_poses[i] for i in normal_indices], torch_device
-                    )
-                    norm_eb = [e_bound_list[i] for i in normal_indices]
-                    norm_idx_t = torch.as_tensor(normal_indices, dtype=torch.long, device=torch_device)
-                    norm_width = int(norm_pose.max_n_blocks)
-                    norm_pt = pair_total.index_select(0, norm_idx_t)[:, :norm_width, :norm_width]
-                    norm_ma, norm_mb = _resolve_chain_masks(
-                        norm_pose, binder_chain=binder_chain, target_chain=target_chain
-                    )
-
-                norm_dgs, norm_eseps = _compute_separated_dg_batch(
-                    norm_pose,
+            all_results.extend(
+                _score_pose_stack_batch_chunk(
+                    batch_pose,
+                    single_poses,
+                    chunk_pdbs,
                     sfxn,
-                    norm_eb,
-                    norm_pt,
-                    norm_ma,
-                    norm_mb,
-                    pack_separated=bool(pack_separated),
-                    seed=int(seed),
-                )
-                for local_k, pose_i in enumerate(normal_indices):
-                    es = norm_eseps[local_k]
-                    dg = norm_dgs[local_k]
-                    if not math.isfinite(es):
-                        raise RuntimeError(f"Non-finite tmol separated_energy: {es}")
-                    if not math.isfinite(dg):
-                        raise RuntimeError(f"Non-finite tmol interface_dG: {dg}")
-                    dg_per_pose[pose_i] = dg
-                    esep_per_pose[pose_i] = es
-
-            for pose_i in covalent_indices:
-                print(
-                    f"[tmol-Score] WARN: Interchain covalent bond (e.g. disulfide) crosses "
-                    f"binder-target interface ({links_per_pose[pose_i]}); scoring unbound chains "
-                    "separately instead of 500 A rigid translation.",
-                    file=sys.stderr,
-                )
-                dg_i, esep_i = _compute_monomer_separated_dg(
-                    chunk_pdbs[pose_i],
-                    binder_chain,
-                    sfxn,
-                    e_bound_list[pose_i],
-                    pair_total[pose_i : pose_i + 1],
-                    mask_a[pose_i : pose_i + 1],
-                    mask_b[pose_i : pose_i + 1],
-                    pack_separated=bool(pack_separated),
-                    seed=int(seed),
+                    binder_chain=binder_chain,
+                    target_chain=target_chain,
+                    pack_separated=pack_separated,
+                    hbond_energy_cutoff=hbond_energy_cutoff,
+                    seed=seed,
                     torch_device=torch_device,
+                    mps_flag=mps_flag,
                 )
-                dg_per_pose[pose_i] = dg_i
-                esep_per_pose[pose_i] = esep_i
-
-            chunk_shared_per_pose = (time.perf_counter() - t_chunk) / float(n_chunk)
-            for i in range(n_chunk):
-                t_pose_post = time.perf_counter()
-                hb_i = _count_interface_hbonds(
-                    batch_pose,
-                    sfxn,
-                    pair_terms,
-                    mask_a,
-                    mask_b,
-                    cutoff=float(hbond_energy_cutoff),
-                    pose_idx=i,
-                )
-                unsat_i = _count_buried_unsat_hbonds(
-                    batch_pose,
-                    sfxn,
-                    mask_a,
-                    mask_b,
-                    pose_idx=i,
-                )
-                pose_score_seconds = chunk_shared_per_pose + (time.perf_counter() - t_pose_post)
-                all_results.append(
-                    {
-                        "device": torch_device.type,
-                        "mps_offload": mps_flag,
-                        "bound_energy": e_bound_list[i],
-                        "separated_energy": esep_per_pose[i],
-                        "binder_score": binder_scores[i],
-                        "interface_dG": dg_per_pose[i],
-                        "interface_interface_hbonds": hb_i,
-                        "interface_delta_unsat_hbonds": int(unsat_i),
-                        "interchain_covalent_links": len(links_per_pose[i]),
-                        "score_seconds": pose_score_seconds,
-                    }
-                )
-
-            del batch_pose, single_poses, pair_terms, pair_total, bpm
+            )
+            del batch_pose, single_poses
             if chunk_start + chunk_limit < len(pdb_files):
-                _release_device_cache()
+                _maybe_release_device_cache(device=torch_device)
 
         elapsed = time.perf_counter() - t0
         return {
@@ -2180,6 +2440,386 @@ def run_tmol_score_batch(
             "n_poses": len(pdb_files),
             "results": all_results,
             "score_seconds": elapsed,
+        }
+
+
+def run_tmol_relax_and_score(
+    input_pdb,
+    output_pdb,
+    *,
+    num_repeats=1,
+    constrain_coords=True,
+    constraint_weight=1.0,
+    binder_chain="B",
+    target_chain="A",
+    pack_separated=True,
+    hbond_energy_cutoff=-0.1,
+    seed=0,
+    align_to_input=False,
+    round_pdb_coords=True,
+    device=None,
+    verbose=False,
+    mps_offload=None,
+):
+    """Fused relax + interface score reusing the relaxed ``PoseStack`` in memory.
+
+    Rounds relaxed coordinates to exact PDB ``%8.3f`` 3-decimal float32 precision
+    before writing ``output_pdb`` and scoring in memory so ``beta_nov16`` metrics
+    match re-reading ``output_pdb`` bit-for-bit (0.00 REU).
+    """
+    with _mps_offload_override(mps_offload):
+        t0 = time.perf_counter()
+        torch_device = select_tmol_device(device)
+        pose_stack = tmol.pose_stack_from_file(str(input_pdb), torch_device)
+        sfxn = _get_clean_beta2016_score_function(torch_device)
+        mps_flag = torch_device.type == "cpu" and mps_offload_active()
+
+        relaxed_pose, initial_energies, final_energies, _ = _run_fast_relax_stack(
+            pose_stack,
+            sfxn,
+            num_repeats=num_repeats,
+            constrain_coords=constrain_coords,
+            constraint_weight=constraint_weight,
+            verbose=verbose,
+        )
+        relaxed_pose = _align_and_round_pose_stack(
+            relaxed_pose,
+            ref_pose_stack=pose_stack if align_to_input else None,
+            align_to_input=bool(align_to_input),
+            round_pdb_coords=bool(round_pdb_coords),
+        )
+        tmol.file_from_pose_stack(relaxed_pose, str(output_pdb), format="pdb")
+        t_after_relax = time.perf_counter()
+        relax_seconds = t_after_relax - t0
+
+        score_res = _score_pose_stack_single(
+            relaxed_pose,
+            sfxn,
+            pdb_file=output_pdb,
+            binder_chain=binder_chain,
+            target_chain=target_chain,
+            pack_separated=pack_separated,
+            hbond_energy_cutoff=hbond_energy_cutoff,
+            seed=seed,
+            torch_device=torch_device,
+            mps_flag=mps_flag,
+            t0=t_after_relax,
+        )
+        total_seconds = time.perf_counter() - t0
+        relax_meta = {
+            "device": torch_device.type,
+            "mps_offload": mps_flag,
+            "minimizer_type": "kinematic",
+            "num_repeats": int(num_repeats),
+            "initial_energy": initial_energies[0],
+            "final_energy": final_energies[0],
+            "relax_seconds": relax_seconds,
+            "aligned_to_input": bool(align_to_input),
+        }
+        return {
+            "device": torch_device.type,
+            "mps_offload": mps_flag,
+            "aligned_to_input": bool(align_to_input),
+            "relax": relax_meta,
+            "score": score_res,
+            "relax_seconds": relax_seconds,
+            "score_seconds": score_res["score_seconds"],
+            "total_seconds": total_seconds,
+        }
+
+
+def run_tmol_relax_and_score_batch(
+    input_pdbs,
+    output_pdbs,
+    *,
+    num_repeats=1,
+    constrain_coords=True,
+    constraint_weight=1.0,
+    binder_chain="B",
+    target_chain="A",
+    pack_separated=True,
+    hbond_energy_cutoff=-0.1,
+    seed=0,
+    align_to_input=False,
+    round_pdb_coords=True,
+    device=None,
+    verbose=False,
+    mps_offload=None,
+    max_batch_size=None,
+    score_max_batch_size=DEFAULT_SCORE_BATCH_CHUNK_SIZE,
+):
+    """Fused batched relax + interface score reusing relaxed ``PoseStack`` chunks in memory."""
+    if len(input_pdbs) != len(output_pdbs):
+        raise ValueError(
+            f"Mismatched batch lengths: {len(input_pdbs)} inputs vs {len(output_pdbs)} outputs"
+        )
+    if not input_pdbs:
+        raise ValueError("input_pdbs must not be empty")
+    if max_batch_size is not None and int(max_batch_size) < 1:
+        raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size!r}")
+    score_chunk_limit = int(score_max_batch_size)
+    if score_chunk_limit < 1:
+        raise ValueError(
+            f"score_max_batch_size must be >= 1, got {score_max_batch_size!r}"
+        )
+
+    if len(input_pdbs) == 1:
+        _resolve_relax_batch_size(None, max_batch_size=max_batch_size)
+        single = run_tmol_relax_and_score(
+            input_pdbs[0],
+            output_pdbs[0],
+            num_repeats=num_repeats,
+            constrain_coords=constrain_coords,
+            constraint_weight=constraint_weight,
+            binder_chain=binder_chain,
+            target_chain=target_chain,
+            pack_separated=pack_separated,
+            hbond_energy_cutoff=hbond_energy_cutoff,
+            seed=seed,
+            align_to_input=align_to_input,
+            round_pdb_coords=round_pdb_coords,
+            device=device,
+            verbose=verbose,
+            mps_offload=mps_offload,
+        )
+        r_meta = single["relax"]
+        return {
+            "device": single["device"],
+            "mps_offload": single["mps_offload"],
+            "aligned_to_input": single["aligned_to_input"],
+            "n_poses": 1,
+            "relax": {
+                "device": r_meta["device"],
+                "mps_offload": r_meta["mps_offload"],
+                "minimizer_type": r_meta["minimizer_type"],
+                "num_repeats": r_meta["num_repeats"],
+                "n_poses": 1,
+                "initial_energies": [r_meta["initial_energy"]],
+                "final_energies": [r_meta["final_energy"]],
+                "relax_seconds": r_meta["relax_seconds"],
+                "aligned_to_input": single["aligned_to_input"],
+            },
+            "score": {
+                "device": single["device"],
+                "mps_offload": single["mps_offload"],
+                "n_poses": 1,
+                "results": [single["score"]],
+                "score_seconds": single["score_seconds"],
+            },
+            "relax_seconds": single["relax_seconds"],
+            "score_seconds": single["score_seconds"],
+            "total_seconds": single["total_seconds"],
+        }
+
+    with _mps_offload_override(mps_offload):
+        t0 = time.perf_counter()
+        torch_device = select_tmol_device(device)
+        chunk_limit = _resolve_relax_batch_size(torch_device, max_batch_size=max_batch_size)
+        sfxn = _get_clean_beta2016_score_function(torch_device)
+        mps_flag = torch_device.type == "cpu" and mps_offload_active()
+        initial_energies = []
+        final_energies = []
+        score_results = []
+        relax_seconds_total = 0.0
+        score_seconds_total = 0.0
+
+        # When relax chunk_limit < score_chunk_limit (e.g. relax chunk=1 or 2 while scoring
+        # up to 8 together), accumulate relaxed single poses up to score_chunk_limit so
+        # batched scoring preserves full PoseStack vectorization without disk re-reads.
+        pending_score_poses = []
+        pending_score_pdbs = []
+
+        def _flush_pending_scores():
+            nonlocal score_seconds_total
+            if not pending_score_poses:
+                return
+            ts0 = time.perf_counter()
+            if len(pending_score_poses) == 1:
+                score_results.append(
+                    _score_pose_stack_single(
+                        pending_score_poses[0],
+                        sfxn,
+                        pdb_file=pending_score_pdbs[0],
+                        binder_chain=binder_chain,
+                        target_chain=target_chain,
+                        pack_separated=pack_separated,
+                        hbond_energy_cutoff=hbond_energy_cutoff,
+                        seed=seed,
+                        torch_device=torch_device,
+                        mps_flag=mps_flag,
+                        t0=ts0,
+                    )
+                )
+            else:
+                score_batch_pose = PoseStackBuilder.from_poses(
+                    pending_score_poses, torch_device
+                )
+                score_results.extend(
+                    _score_pose_stack_batch_chunk(
+                        score_batch_pose,
+                        pending_score_poses,
+                        pending_score_pdbs,
+                        sfxn,
+                        binder_chain=binder_chain,
+                        target_chain=target_chain,
+                        pack_separated=pack_separated,
+                        hbond_energy_cutoff=hbond_energy_cutoff,
+                        seed=seed,
+                        torch_device=torch_device,
+                        mps_flag=mps_flag,
+                    )
+                )
+                del score_batch_pose
+            score_seconds_total += time.perf_counter() - ts0
+            pending_score_poses.clear()
+            pending_score_pdbs.clear()
+
+        for chunk_start in range(0, len(input_pdbs), chunk_limit):
+            chunk_in = list(input_pdbs[chunk_start : chunk_start + chunk_limit])
+            chunk_out = list(output_pdbs[chunk_start : chunk_start + chunk_limit])
+            tr0 = time.perf_counter()
+
+            if len(chunk_in) == 1:
+                pose_stack = tmol.pose_stack_from_file(str(chunk_in[0]), torch_device)
+                relaxed_pose, init_e, final_e, _ = _run_fast_relax_stack(
+                    pose_stack,
+                    sfxn,
+                    num_repeats=num_repeats,
+                    constrain_coords=constrain_coords,
+                    constraint_weight=constraint_weight,
+                    verbose=verbose,
+                )
+                relaxed_pose = _align_and_round_pose_stack(
+                    relaxed_pose,
+                    ref_pose_stack=pose_stack if align_to_input else None,
+                    align_to_input=bool(align_to_input),
+                    round_pdb_coords=bool(round_pdb_coords),
+                )
+                tmol.file_from_pose_stack(relaxed_pose, str(chunk_out[0]), format="pdb")
+                relax_seconds_total += time.perf_counter() - tr0
+                initial_energies.extend(init_e)
+                final_energies.extend(final_e)
+                del pose_stack
+
+                if score_chunk_limit <= 1:
+                    ts0 = time.perf_counter()
+                    score_results.append(
+                        _score_pose_stack_single(
+                            relaxed_pose,
+                            sfxn,
+                            pdb_file=chunk_out[0],
+                            binder_chain=binder_chain,
+                            target_chain=target_chain,
+                            pack_separated=pack_separated,
+                            hbond_energy_cutoff=hbond_energy_cutoff,
+                            seed=seed,
+                            torch_device=torch_device,
+                            mps_flag=mps_flag,
+                            t0=ts0,
+                        )
+                    )
+                    score_seconds_total += time.perf_counter() - ts0
+                    del relaxed_pose
+                else:
+                    pending_score_poses.append(relaxed_pose)
+                    pending_score_pdbs.append(chunk_out[0])
+                    if len(pending_score_poses) >= score_chunk_limit:
+                        _flush_pending_scores()
+            else:
+                single_poses = [
+                    tmol.pose_stack_from_file(str(p), torch_device) for p in chunk_in
+                ]
+                batch_pose = PoseStackBuilder.from_poses(single_poses, torch_device)
+                relaxed_batch, init_e, final_e, _ = _run_fast_relax_stack(
+                    batch_pose,
+                    sfxn,
+                    num_repeats=num_repeats,
+                    constrain_coords=constrain_coords,
+                    constraint_weight=constraint_weight,
+                    verbose=verbose,
+                )
+                relaxed_batch = _align_and_round_pose_stack(
+                    relaxed_batch,
+                    ref_pose_stack=batch_pose if align_to_input else None,
+                    align_to_input=bool(align_to_input),
+                    round_pdb_coords=bool(round_pdb_coords),
+                )
+                split_relaxed = []
+                for idx, out_pdb in enumerate(chunk_out):
+                    pose_i = relaxed_batch.split(idx)
+                    tmol.file_from_pose_stack(pose_i, str(out_pdb), format="pdb")
+                    if len(chunk_in) > score_chunk_limit or pending_score_poses or (
+                        chunk_limit < score_chunk_limit and len(input_pdbs) > chunk_limit
+                    ):
+                        split_relaxed.append(pose_i)
+                    else:
+                        del pose_i
+                relax_seconds_total += time.perf_counter() - tr0
+                initial_energies.extend(init_e)
+                final_energies.extend(final_e)
+                del single_poses, batch_pose
+
+                # Common fast path (e.g. 2-model MPNN validation): score the already-built
+                # relaxed_batch PoseStack directly with zero PoseStackBuilder rebuild!
+                if not split_relaxed:
+                    ts0 = time.perf_counter()
+                    score_results.extend(
+                        _score_pose_stack_batch_chunk(
+                            relaxed_batch,
+                            None,
+                            chunk_out,
+                            sfxn,
+                            binder_chain=binder_chain,
+                            target_chain=target_chain,
+                            pack_separated=pack_separated,
+                            hbond_energy_cutoff=hbond_energy_cutoff,
+                            seed=seed,
+                            torch_device=torch_device,
+                            mps_flag=mps_flag,
+                        )
+                    )
+                    score_seconds_total += time.perf_counter() - ts0
+                    del relaxed_batch
+                else:
+                    del relaxed_batch
+                    for pose_i, out_pdb in zip(split_relaxed, chunk_out):
+                        pending_score_poses.append(pose_i)
+                        pending_score_pdbs.append(out_pdb)
+                        if len(pending_score_poses) >= score_chunk_limit:
+                            _flush_pending_scores()
+                    del split_relaxed
+
+            if chunk_start + chunk_limit < len(input_pdbs):
+                _maybe_release_device_cache(device=torch_device)
+
+        _flush_pending_scores()
+        total_seconds = time.perf_counter() - t0
+        return {
+            "device": torch_device.type,
+            "mps_offload": mps_flag,
+            "aligned_to_input": bool(align_to_input),
+            "n_poses": len(input_pdbs),
+            "relax": {
+                "device": torch_device.type,
+                "mps_offload": mps_flag,
+                "minimizer_type": "kinematic",
+                "num_repeats": int(num_repeats),
+                "n_poses": len(input_pdbs),
+                "initial_energies": initial_energies,
+                "final_energies": final_energies,
+                "relax_seconds": relax_seconds_total,
+                "aligned_to_input": bool(align_to_input),
+            },
+            "score": {
+                "device": torch_device.type,
+                "mps_offload": mps_flag,
+                "n_poses": len(input_pdbs),
+                "results": score_results,
+                "score_seconds": score_seconds_total,
+            },
+            "relax_seconds": relax_seconds_total,
+            "score_seconds": score_seconds_total,
+            "total_seconds": total_seconds,
         }
 
 
@@ -2297,12 +2937,160 @@ def _configure_runtime_limits():
 
 
 def _release_device_cache():
-    """Collect unreachable tensors and empty CUDA/MPS allocator caches between jobs."""
+    """Collect unreachable tensors and empty CUDA/MPS allocator caches unconditionally."""
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     elif hasattr(torch, "mps") and torch.backends.mps.is_available():
         torch.mps.empty_cache()
+
+
+def _resolve_cache_policy(device=None):
+    """Resolve persistent worker cache-release policy (``'pressure'``, ``'periodic'``, or ``'always'``)."""
+    raw = os.environ.get("FREEBINDCRAFT_TMOL_CACHE_POLICY", "auto").strip().lower()
+    if raw in ("always", "pressure", "periodic"):
+        return raw
+    if raw and raw != "auto":
+        raise ValueError(
+            f"Invalid FREEBINDCRAFT_TMOL_CACHE_POLICY={raw!r}; expected auto, pressure, periodic, or always"
+        )
+    dev_type = None
+    if isinstance(device, torch.device):
+        dev_type = device.type
+    elif isinstance(device, str) and device.strip():
+        dev_type = device.strip().lower()
+    if dev_type == "cuda" or (dev_type in (None, "auto") and torch.cuda.is_available()):
+        return "pressure"
+    return "always"
+
+
+def _resolve_cuda_cache_max_reserved_bytes(device=None):
+    """Return max PyTorch CUDA reserved bytes before forcing ``gc.collect`` + ``empty_cache``."""
+    raw = os.environ.get("FREEBINDCRAFT_TMOL_CUDA_CACHE_MAX_RESERVED_MIB", "").strip()
+    if raw:
+        try:
+            mib = float(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid FREEBINDCRAFT_TMOL_CUDA_CACHE_MAX_RESERVED_MIB={raw!r}"
+            ) from exc
+        if not math.isfinite(mib) or mib <= 0.0:
+            raise ValueError(
+                f"FREEBINDCRAFT_TMOL_CUDA_CACHE_MAX_RESERVED_MIB must be > 0, got {raw!r}"
+            )
+        return int(mib * 1024.0 * 1024.0)
+    torch_dev = (
+        device
+        if isinstance(device, torch.device)
+        else (torch.device("cuda") if torch.cuda.is_available() else None)
+    )
+    vram_gib = _query_cuda_device_vram_gib(torch_dev) if torch_dev is not None else None
+    default_mib = (
+        DEFAULT_CUDA_CACHE_MAX_RESERVED_MIB_LARGE
+        if (vram_gib is not None and vram_gib >= CUDA_LARGE_VRAM_THRESHOLD_GIB)
+        else DEFAULT_CUDA_CACHE_MAX_RESERVED_MIB_SMALL
+    )
+    return int(default_mib * 1024.0 * 1024.0)
+
+
+def _resolve_cuda_gc_interval():
+    """Return request interval for periodic ``gc.collect()`` under pressure/periodic cache policy."""
+    raw = os.environ.get("FREEBINDCRAFT_TMOL_GC_INTERVAL", "").strip()
+    if not raw:
+        return DEFAULT_CUDA_GC_INTERVAL
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid FREEBINDCRAFT_TMOL_GC_INTERVAL={raw!r}; expected non-negative integer"
+        ) from exc
+    if val < 0:
+        raise ValueError(f"FREEBINDCRAFT_TMOL_GC_INTERVAL must be >= 0, got {raw!r}")
+    return val
+
+
+def _maybe_release_device_cache(*, force=False, device=None):
+    """Pressure-triggered / periodic cache cleanup replacing unconditional per-RPC flushes.
+
+    On CUDA under the default ``pressure`` policy, avoids the ~50-150 ms per-RPC
+    ``gc.collect()`` + ``torch.cuda.empty_cache()`` stall while keeping PyTorch's
+    caching allocator strictly bounded below ``FREEBINDCRAFT_TMOL_CUDA_CACHE_MAX_RESERVED_MIB``
+    and running periodic Python GC every ``FREEBINDCRAFT_TMOL_GC_INTERVAL`` requests.
+    """
+    global _SERVE_REQUEST_COUNT
+    if force:
+        _release_device_cache()
+        return {"released": True, "gc_ran": True, "reason": "forced"}
+
+    _SERVE_REQUEST_COUNT += 1
+    policy = _resolve_cache_policy(device=device)
+    if policy == "always":
+        _release_device_cache()
+        return {"released": True, "gc_ran": True, "reason": "always"}
+
+    gc_interval = _resolve_cuda_gc_interval()
+    if torch.cuda.is_available():
+        torch_dev = (
+            device
+            if isinstance(device, torch.device) and device.type == "cuda"
+            else torch.device("cuda")
+        )
+        max_reserved = _resolve_cuda_cache_max_reserved_bytes(device=torch_dev)
+        try:
+            reserved = int(torch.cuda.memory_reserved(torch_dev))
+        except TypeError:
+            reserved = int(torch.cuda.memory_reserved())
+        vram_gib = _query_cuda_device_vram_gib(torch_dev)
+        small_vram_gpu = vram_gib is None or vram_gib < CUDA_LARGE_VRAM_THRESHOLD_GIB
+        if policy == "pressure" and reserved > max_reserved:
+            _release_device_cache()
+            return {
+                "released": True,
+                "gc_ran": True,
+                "reason": "vram_pressure",
+                "reserved_bytes": reserved,
+            }
+        if gc_interval > 0 and (_SERVE_REQUEST_COUNT % gc_interval == 0):
+            gc.collect()
+            try:
+                reserved_after = int(torch.cuda.memory_reserved(torch_dev))
+            except TypeError:
+                reserved_after = int(torch.cuda.memory_reserved())
+            if policy == "periodic" or small_vram_gpu or reserved_after > max_reserved:
+                torch.cuda.empty_cache()
+                return {
+                    "released": True,
+                    "gc_ran": True,
+                    "reason": "periodic",
+                    "reserved_bytes": reserved_after,
+                }
+            return {
+                "released": False,
+                "gc_ran": True,
+                "reason": "periodic_gc_only",
+                "reserved_bytes": reserved_after,
+            }
+        # On <40 GiB GPUs, empty_cache() costs ~0.08 ms while preventing up to 768 MiB
+        # of idle PyTorch cache retention alongside tight JAX / unchunked VRAM budgets.
+        if small_vram_gpu:
+            torch.cuda.empty_cache()
+            return {
+                "released": True,
+                "gc_ran": False,
+                "reason": "small_vram_empty_cache",
+                "reserved_bytes": reserved,
+            }
+        return {
+            "released": False,
+            "gc_ran": False,
+            "reason": "below_threshold",
+            "reserved_bytes": reserved,
+        }
+
+    if gc_interval > 0 and (_SERVE_REQUEST_COUNT % gc_interval == 0):
+        _release_device_cache()
+        return {"released": True, "gc_ran": True, "reason": "periodic_non_cuda"}
+    return {"released": False, "gc_ran": False, "reason": "skip_non_cuda"}
 
 
 def _handle_serve_request(req):
@@ -2325,6 +3113,7 @@ def _handle_serve_request(req):
             "result": run_tmol_check(pdb_file=req.get("pdb"), device=req.get("device")),
         }
     if cmd == "relax":
+        failed = False
         try:
             res = run_tmol_relax(
                 input_pdb=req["input"],
@@ -2337,9 +3126,13 @@ def _handle_serve_request(req):
                 mps_offload=req.get("mps_offload"),
             )
             return {"ok": True, "result": res}
+        except Exception:
+            failed = True
+            raise
         finally:
-            _release_device_cache()
+            _maybe_release_device_cache(force=failed, device=req.get("device"))
     if cmd == "relax_batch":
+        failed = False
         try:
             res = run_tmol_relax_batch(
                 input_pdbs=req["inputs"],
@@ -2353,9 +3146,13 @@ def _handle_serve_request(req):
                 max_batch_size=req.get("max_batch_size"),
             )
             return {"ok": True, "result": res}
+        except Exception:
+            failed = True
+            raise
         finally:
-            _release_device_cache()
+            _maybe_release_device_cache(force=failed, device=req.get("device"))
     if cmd == "score":
+        failed = False
         try:
             res = run_tmol_score(
                 pdb_file=req["input"],
@@ -2368,9 +3165,13 @@ def _handle_serve_request(req):
                 mps_offload=req.get("mps_offload"),
             )
             return {"ok": True, "result": res}
+        except Exception:
+            failed = True
+            raise
         finally:
-            _release_device_cache()
+            _maybe_release_device_cache(force=failed, device=req.get("device"))
     if cmd == "score_batch":
+        failed = False
         try:
             res = run_tmol_score_batch(
                 pdb_files=req["inputs"],
@@ -2384,8 +3185,67 @@ def _handle_serve_request(req):
                 mps_offload=req.get("mps_offload"),
             )
             return {"ok": True, "result": res}
+        except Exception:
+            failed = True
+            raise
         finally:
-            _release_device_cache()
+            _maybe_release_device_cache(force=failed, device=req.get("device"))
+    if cmd == "relax_and_score":
+        failed = False
+        try:
+            res = run_tmol_relax_and_score(
+                input_pdb=req["input"],
+                output_pdb=req["output"],
+                num_repeats=req.get("num_repeats", 1),
+                constrain_coords=req.get("constrain_coords", True),
+                constraint_weight=req.get("constraint_weight", 1.0),
+                binder_chain=req.get("binder_chain", "B"),
+                target_chain=req.get("target_chain", "A"),
+                pack_separated=req.get("pack_separated", True),
+                hbond_energy_cutoff=req.get("hbond_cutoff", -0.1),
+                seed=req.get("seed", 0),
+                align_to_input=req.get("align_to_input", False),
+                round_pdb_coords=req.get("round_pdb_coords", True),
+                device=req.get("device"),
+                verbose=req.get("verbose", False),
+                mps_offload=req.get("mps_offload"),
+            )
+            return {"ok": True, "result": res}
+        except Exception:
+            failed = True
+            raise
+        finally:
+            _maybe_release_device_cache(force=failed, device=req.get("device"))
+    if cmd == "relax_and_score_batch":
+        failed = False
+        try:
+            res = run_tmol_relax_and_score_batch(
+                input_pdbs=req["inputs"],
+                output_pdbs=req["outputs"],
+                num_repeats=req.get("num_repeats", 1),
+                constrain_coords=req.get("constrain_coords", True),
+                constraint_weight=req.get("constraint_weight", 1.0),
+                binder_chain=req.get("binder_chain", "B"),
+                target_chain=req.get("target_chain", "A"),
+                pack_separated=req.get("pack_separated", True),
+                hbond_energy_cutoff=req.get("hbond_cutoff", -0.1),
+                seed=req.get("seed", 0),
+                align_to_input=req.get("align_to_input", False),
+                round_pdb_coords=req.get("round_pdb_coords", True),
+                device=req.get("device"),
+                verbose=req.get("verbose", False),
+                mps_offload=req.get("mps_offload"),
+                max_batch_size=req.get("max_batch_size"),
+                score_max_batch_size=req.get(
+                    "score_max_batch_size", DEFAULT_SCORE_BATCH_CHUNK_SIZE
+                ),
+            )
+            return {"ok": True, "result": res}
+        except Exception:
+            failed = True
+            raise
+        finally:
+            _maybe_release_device_cache(force=failed, device=req.get("device"))
     raise ValueError(f"Unknown worker command: {cmd!r}")
 
 
@@ -2489,6 +3349,46 @@ def main(argv=None):
     p_score_batch.add_argument("--max-batch-size", type=int, default=DEFAULT_SCORE_BATCH_CHUNK_SIZE)
     p_score_batch.add_argument("--result-json", required=True)
 
+    p_rs = subparsers.add_parser("relax-and-score")
+    p_rs.add_argument("--input", required=True)
+    p_rs.add_argument("--output", required=True)
+    p_rs.add_argument("--num-repeats", type=int, default=1)
+    p_rs.add_argument("--no-constrain-coords", action="store_true")
+    p_rs.add_argument("--constraint-weight", type=float, default=1.0)
+    p_rs.add_argument("--binder-chain", default="B")
+    p_rs.add_argument("--target-chain", default="A")
+    p_rs.add_argument("--no-pack-separated", action="store_true")
+    p_rs.add_argument("--hbond-cutoff", type=float, default=-0.1)
+    p_rs.add_argument("--seed", type=int, default=0)
+    p_rs.add_argument("--align-to-input", action="store_true")
+    p_rs.add_argument("--no-round-pdb-coords", action="store_true")
+    p_rs.add_argument("--device", default=None)
+    p_rs.add_argument("--no-mps-offload", action="store_true")
+    p_rs.add_argument("--verbose", action="store_true")
+    p_rs.add_argument("--result-json", required=True)
+
+    p_rs_batch = subparsers.add_parser("relax-and-score-batch")
+    p_rs_batch.add_argument("--inputs", nargs="+", required=True)
+    p_rs_batch.add_argument("--outputs", nargs="+", required=True)
+    p_rs_batch.add_argument("--num-repeats", type=int, default=1)
+    p_rs_batch.add_argument("--no-constrain-coords", action="store_true")
+    p_rs_batch.add_argument("--constraint-weight", type=float, default=1.0)
+    p_rs_batch.add_argument("--binder-chain", default="B")
+    p_rs_batch.add_argument("--target-chain", default="A")
+    p_rs_batch.add_argument("--no-pack-separated", action="store_true")
+    p_rs_batch.add_argument("--hbond-cutoff", type=float, default=-0.1)
+    p_rs_batch.add_argument("--seed", type=int, default=0)
+    p_rs_batch.add_argument("--align-to-input", action="store_true")
+    p_rs_batch.add_argument("--no-round-pdb-coords", action="store_true")
+    p_rs_batch.add_argument("--device", default=None)
+    p_rs_batch.add_argument("--no-mps-offload", action="store_true")
+    p_rs_batch.add_argument("--max-batch-size", type=int, default=None)
+    p_rs_batch.add_argument(
+        "--score-max-batch-size", type=int, default=DEFAULT_SCORE_BATCH_CHUNK_SIZE
+    )
+    p_rs_batch.add_argument("--verbose", action="store_true")
+    p_rs_batch.add_argument("--result-json", required=True)
+
     p_check = subparsers.add_parser("check")
     p_check.add_argument("--pdb", default=None)
     p_check.add_argument("--device", default=None)
@@ -2548,6 +3448,46 @@ def main(argv=None):
             seed=args.seed,
             max_batch_size=args.max_batch_size,
             mps_offload=(False if args.no_mps_offload else None),
+        )
+        _write_json(args.result_json, result)
+    elif args.command == "relax-and-score":
+        result = run_tmol_relax_and_score(
+            input_pdb=args.input,
+            output_pdb=args.output,
+            num_repeats=args.num_repeats,
+            constrain_coords=not args.no_constrain_coords,
+            constraint_weight=args.constraint_weight,
+            binder_chain=args.binder_chain,
+            target_chain=args.target_chain,
+            pack_separated=not args.no_pack_separated,
+            hbond_energy_cutoff=args.hbond_cutoff,
+            seed=args.seed,
+            align_to_input=args.align_to_input,
+            round_pdb_coords=not args.no_round_pdb_coords,
+            device=args.device,
+            verbose=args.verbose,
+            mps_offload=(False if args.no_mps_offload else None),
+        )
+        _write_json(args.result_json, result)
+    elif args.command == "relax-and-score-batch":
+        result = run_tmol_relax_and_score_batch(
+            input_pdbs=args.inputs,
+            output_pdbs=args.outputs,
+            num_repeats=args.num_repeats,
+            constrain_coords=not args.no_constrain_coords,
+            constraint_weight=args.constraint_weight,
+            binder_chain=args.binder_chain,
+            target_chain=args.target_chain,
+            pack_separated=not args.no_pack_separated,
+            hbond_energy_cutoff=args.hbond_cutoff,
+            seed=args.seed,
+            align_to_input=args.align_to_input,
+            round_pdb_coords=not args.no_round_pdb_coords,
+            device=args.device,
+            verbose=args.verbose,
+            mps_offload=(False if args.no_mps_offload else None),
+            max_batch_size=args.max_batch_size,
+            score_max_batch_size=args.score_max_batch_size,
         )
         _write_json(args.result_json, result)
     elif args.command == "check":

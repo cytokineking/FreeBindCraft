@@ -7,6 +7,7 @@
 The scheduler is independent of JAX. Its checkpoint reconciles progress with
 the accepted filenames reported by the driver.
 """
+from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -135,6 +136,36 @@ class TrajectoryLengthScheduler:
         pos = self._allowed_bins.index(index)
         self._next_bin = self._allowed_bins[(pos + 1) % len(self._allowed_bins)]
         return self.current['length']
+
+    def preview_lengths(self, limit=1, *, include_active=False):
+        """Return upcoming *visits*, independent of attempts left at the active length.
+
+        A success can shorten the current visit but cannot change the next bin.
+        Simulate only on copies so neither claims nor checkpoint state change.
+        """
+        active = []
+        if include_active and self.current and not self.current['done'] and limit > 0:
+            active.append(self.current['length'])
+        regions = [deepcopy(self.bins[i]) for i in self._allowed_bins]
+        offset = self._allowed_bins.index(self._next_bin)
+        return active + [regions[(offset + step) % len(regions)].next_length()
+                         for step in range(limit - len(active))]
+
+    def eviction_candidate(self, lengths):
+        """Pick a resident design length, ordered oldest first, without advancing the schedule."""
+        oldest = next(iter(lengths))
+        horizon = 8
+        # If the oldest entry cannot recur within the preview, it wins even
+        # if other entries are absent too. Avoid simulating large bins then.
+        for index in self._allowed_bins:
+            region = self.bins[index]
+            remaining = region.high - region.low + 1 - len(region.visited)
+            if oldest in region.visited and remaining * len(self._allowed_bins) >= horizon:
+                return oldest
+
+        future = self.preview_lengths(horizon)
+        # An absent entry ranks furthest. max() keeps the oldest on ties.
+        return max(lengths, key=lambda n: future.index(n) if n in future else len(future))
 
     def record(self, accepted_outputs, *, recovering_legacy=False):
         """Record one attempted trajectory, including zero-output failures."""

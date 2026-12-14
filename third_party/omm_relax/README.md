@@ -14,16 +14,19 @@ This directory vendors the native CUDA AlphaFold2 Amber99SB relaxation engine (`
 
 ## Building
 
-On a CUDA host with `nvcc` installed:
+`install_linux.sh` builds `omm-relax` automatically whenever `nvcc` is installed on the host, the project `Dockerfile` pre-builds a portable multi-architecture binary (`sm_80`–`sm_120` + PTX) in a build stage, and `bindcraft.py` compiles or refreshes it automatically on first `--relax-backend omm-cuda` / `--trajectory-relax-backend omm-cuda` use (set `BINDCRAFT_OMM_RELAX_AUTO_BUILD=0` to disable automatic builds).
+
+To build manually on a CUDA host with `nvcc` installed:
 
 ```bash
 bash third_party/omm_relax/build_omm_relax.sh
 ```
 
-Target specific CUDA architectures or output path:
+Target specific CUDA architectures, portable multi-GPU coverage, or a custom output path:
 
 ```bash
-bash third_party/omm_relax/build_omm_relax.sh --archs="80,86,89,90"
+bash third_party/omm_relax/build_omm_relax.sh --archs=portable
+bash third_party/omm_relax/build_omm_relax.sh --archs="80,86,89,90,100,120"
 bash third_party/omm_relax/build_omm_relax.sh --arch=sm_89 --out=/path/to/omm-relax
 ```
 

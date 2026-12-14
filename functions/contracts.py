@@ -10,13 +10,18 @@ module via ``bindcraft_stdlib.load_contracts()`` without triggering
 ``functions/__init__.py`` or GPU runtime initialization.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
+import subprocess
+import sys
 import tempfile
+import time
 from typing import Any, Literal, Protocol, TypedDict
 
 BackendName = Literal["pyrosetta", "openmm", "tmol"]
@@ -236,31 +241,239 @@ DEFAULT_CUDA_GPU_MEMORY_CAP: float = 0.85
 DEFAULT_METAL_GPU_MEMORY_CAP: float = 0.75
 MAX_METAL_GPU_MEMORY_CAP: float = 0.90
 
-# Empirically calibrated allocator-capped GiB tiers for O(N^2) cueq_tri_attn gradient unchunking:
-#   < 14.5 GiB -> 384 (16 GB cards, e.g. RTX A4000)
-#   14.5..22.0 -> 512 (24 GB cards, e.g. RTX 4090; measured N=512 multimer grad peak = 8.75 GiB)
-#   22.0..42.0 -> 768 (32-48 GB cards, e.g. L40/L40S; measured N=768 peak = 17.49 GiB; keeps 48 GB cards safe at 0.85 cap)
-#   42.0..68.0 -> 1024 (64-80 GB cards, e.g. H100/A100 under 0.70-0.85 BFC; measured N=1024 peak = 29.63 GiB)
-#   >= 68.0    -> 1280 (96 GB+ cards, e.g. RTX PRO 6000/H200/B200; fixes measured N=1280 chunked inversion:
-#                        17.968 -> 15.327 s, 59.61 -> 46.21 GiB unchunked)
-CUDA_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
+# Empirically calibrated allocator-capped GiB tiers for O(N^2) cueq_tri_attn gradient unchunking.
+# Verified on physical 16/24/32/48 GB NVIDIA GPUs (RTX A4000, RTX 4090, RTX 5090, 45 GiB ECC L40S)
+# under full-process campaign load (resident TrajectoryDesignRuntime + ValidationModelRuntime complex
+# val_scan & monomer + live persistent tmol CUDA worker + Trajectory-2 design grad, 0 OOMs):
+#   < 10.5 GiB -> 384  (8-12 GB cards / very tight multi-worker slices)
+#   10.5..14.5 -> 448  (16 GB cards, e.g. RTX A4000/4080S; prod 0.85+tmol = 10.64 GiB; N=448 fixes
+#                        chunked inversion 8.97->7.19 s [1.25x], 8.85->7.50 GiB isolated; full-process
+#                        peak = 9.48 GiB [10.9% BFC / 25.2% phys headroom]; N=512 OOMs full-process)
+#   14.5..16.5 -> 512  (tight 24 GB / packed slices; full-process N=512 peak ~11.4 GiB; guards N=640
+#                        full-process peak of 15.62 GiB)
+#   16.5..22.0 -> 640  (24 GB cards, e.g. RTX 4090/3090; prod 0.85+tmol = 17.31 GiB; N=640 fixes
+# Legacy conservative CUDA unchunked tiers (used under multi-worker / NVIDIA MPS packing
+# and as the residency-guard baseline below 42 GiB).
+LEGACY_CUDA_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
     (14.5, 512),
     (22.0, 768),
     (42.0, 1024),
     (68.0, 1280),
 )
 
+# Empirically calibrated allocator-capped GiB tiers for O(N^2) cueq_tri_attn gradient unchunking.
+#   < 10.5 GiB -> 384  (8-12 GB cards)
+#   10.5..14.5 -> 448  (16 GB cards, e.g. RTX A4000; prod 0.85+tmol = 10.64 GiB; N=448 fixes chunked
+#                        inversion 8.97->7.19 s [1.25x], 8.85->7.50 GiB isolated; full-process peak = 9.48 GiB)
+#   14.5..17.0 -> 512  (tight 20-24 GB slices / 16.5-16.9 GiB BFC where N=640 leaves <1 GiB headroom)
+#   17.0..22.0 -> 640  (24 GB cards, e.g. RTX 4090; prod 0.85+tmol = 17.31 GiB; N=640 fixes
+#                        chunked inversion 7.01->6.23 s [1.13x], 16.23->13.45 GiB isolated; full-process
+#                        peak = 15.62 GiB [9.8% BFC / 19.5% phys headroom]; residency-guarded to 1 slot)
+#   22.0..34.5 -> 768  (32 GB cards, e.g. RTX 5090; prod 0.85+tmol = 24.02 GiB; full-process N=768
+#                        peak = 20.12 GiB; 30 GiB/896 tier held pending dedicated 30 GiB floor qualification)
+#   34.5..42.0 -> 960  (48 GB cards, e.g. L40/L40S/RTX 6000 Ada; prod 0.85+tmol ECC L40S = 34.89 GiB;
+#                        N=960 fixes chunked inversion 21.60->18.62 s [1.16x], 34.30->27.91 GiB isolated;
+#                        full-process peak = 30.54 GiB [12.5% BFC / 17.2% phys headroom]; residency-guarded)
+#   42.0..68.0 -> 1024 (64-80 GB cards, e.g. H100/A100 under 0.70-0.85 BFC; measured N=1024 peak = 29.63 GiB)
+#   >= 68.0    -> 1280 (96 GB+ cards, e.g. RTX PRO 6000/H200/B200; fixes measured N=1280 chunked inversion:
+#                        17.968 -> 15.327 s, 59.61 -> 46.21 GiB unchunked)
+CUDA_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
+    (10.5, 448),
+    (14.5, 512),
+    (17.0, 640),
+    (22.0, 768),
+    (34.5, 960),
+    (42.0, 1024),
+    (68.0, 1280),
+)
 
-def recommended_cuda_unchunked_max_len(effective_vram_gib: float) -> int:
+_NVIDIA_MPS_PROBE_CACHE: tuple[float, bool] | None = None
+_NVIDIA_MPS_PROBE_TTL_S: float = 5.0
+
+
+def detect_cuda_workers_per_gpu(environ: Mapping[str, str] | None = None) -> int:
+    """Return active/configured workers sharing the current CUDA GPU (default 1)."""
+    env = os.environ if environ is None else environ
+    for env_key in (
+        "BINDCRAFT_GPU_CO_TENANTS",
+        "FREEBINDCRAFT_WORKERS_PER_GPU",
+        "BINDCRAFT_WORKERS_PER_GPU",
+    ):
+        raw = str(env.get(env_key, "") or "").strip()
+        if not raw or raw.lower() == "auto":
+            continue
+        try:
+            parsed = int(raw)
+        except ValueError:
+            continue
+        if parsed >= 1:
+            return parsed
+    return 1
+
+
+def reset_nvidia_mps_probe_cache() -> None:
+    """Clear the TTL-cached live NVIDIA MPS probe result (for tests or state changes)."""
+    global _NVIDIA_MPS_PROBE_CACHE
+    _NVIDIA_MPS_PROBE_CACHE = None
+
+
+def _probe_live_nvidia_mps_proc_and_pipe() -> bool:
+    """Fast zero-subprocess Linux check for active NVIDIA MPS daemon process or control pipe."""
+    try:
+        if os.path.isdir("/proc"):
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/comm", "r", encoding="utf-8", errors="ignore") as fh:
+                        comm = fh.read().strip().lower()
+                    if "nvidia-cuda-mps" in comm:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    try:
+        st = os.stat("/tmp/nvidia-mps/control")
+        if stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def is_nvidia_mps_active(
+    environ: Mapping[str, str] | None = None,
+    *,
+    probe_nvidia_smi: bool = True,
+) -> bool:
+    """Return True when NVIDIA CUDA MPS packing is active (never True for Apple Metal MPS)."""
+    global _NVIDIA_MPS_PROBE_CACHE
+    if sys.platform == "darwin":
+        return False
+    env = os.environ if environ is None else environ
+    explicit = str(env.get("BINDCRAFT_CUDA_MPS_ACTIVE", "") or "").strip().lower()
+    if explicit in ("1", "true", "t", "yes", "y", "on"):
+        return True
+    if explicit in ("0", "false", "f", "no", "n", "off"):
+        return False
+    if str(env.get("CUDA_MPS_PIPE_DIRECTORY", "") or "").strip():
+        return True
+    if str(env.get("CUDA_MPS_LOG_DIRECTORY", "") or "").strip():
+        return True
+    # Only skip live probing for caller-supplied synthetic env dicts (never for None or os.environ).
+    if not probe_nvidia_smi or (environ is not None and environ is not os.environ):
+        return False
+    now = time.monotonic()
+    cached = _NVIDIA_MPS_PROBE_CACHE
+    if cached is not None and (now - cached[0]) < _NVIDIA_MPS_PROBE_TTL_S:
+        return cached[1]
+    detected = _probe_live_nvidia_mps_proc_and_pipe()
+    if not detected and shutil.which("nvidia-smi") is not None:
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-compute-apps=process_name", "--format=csv,noheader"],
+                text=True,
+                timeout=3,
+                stderr=subprocess.DEVNULL,
+            )
+            detected = "nvidia-cuda-mps" in out.lower()
+        except Exception:
+            detected = False
+    _NVIDIA_MPS_PROBE_CACHE = (now, detected)
+    return detected
+
+
+def cuda_expanded_tiers_allowed(
+    environ: Mapping[str, str] | None = None,
+    *,
+    workers_per_gpu: int | None = None,
+    mps_active: bool | None = None,
+    probe_nvidia_smi: bool = True,
+) -> bool:
+    """Return True iff single-tenant non-MPS CUDA execution permits expanded unchunked tiers."""
+    wpg = detect_cuda_workers_per_gpu(environ) if workers_per_gpu is None else int(workers_per_gpu)
+    if wpg > 1:
+        return False
+    mps = (
+        is_nvidia_mps_active(environ, probe_nvidia_smi=probe_nvidia_smi)
+        if mps_active is None
+        else bool(mps_active)
+    )
+    return not mps
+
+
+def legacy_cuda_unchunked_max_len(effective_vram_gib: float) -> int:
+    """Return legacy conservative unchunked length cap (384/512/768/1024/1280)."""
+    vram = float(effective_vram_gib)
+    if math.isnan(vram) or vram <= 0.0:
+        return 384
+    cap = 384
+    for min_gib, max_len in LEGACY_CUDA_UNCHUNKED_TIERS_GIB:
+        if vram >= min_gib:
+            cap = max_len
+    return cap
+
+
+def recommended_cuda_unchunked_max_len(
+    effective_vram_gib: float,
+    *,
+    allow_expanded: bool = True,
+) -> int:
     """Return conservative unchunked length cap for O(N^2) cueq_tri_attn by allocator-capped GiB."""
     vram = float(effective_vram_gib)
     if math.isnan(vram) or vram <= 0.0:
         return 384
+    if not allow_expanded:
+        return legacy_cuda_unchunked_max_len(vram)
     cap = 384
     for min_gib, max_len in CUDA_UNCHUNKED_TIERS_GIB:
         if vram >= min_gib:
             cap = max_len
     return cap
+
+
+CUDA_TIGHT_VRAM_PAD_CEILING_GIB: float = 40.0
+CUDA_EXPANDED_TIER_SINGLE_SLOT_CEILING_GIB: float = 42.0
+
+
+def is_expanded_cuda_unchunked_tier(total_len: int, effective_vram_gib: float) -> bool:
+    """Return True when ``total_len`` enters an expanded tier above the legacy cap on ``< 42 GiB``."""
+    vram = float(effective_vram_gib)
+    if math.isnan(vram) or vram <= 0.0 or vram >= CUDA_EXPANDED_TIER_SINGLE_SLOT_CEILING_GIB:
+        return False
+    n = int(total_len)
+    return n > legacy_cuda_unchunked_max_len(vram)
+
+
+def effective_design_lru_slots(
+    base_design_slots: int,
+    *,
+    effective_vram_gib: float | None = None,
+    max_total_len: int | None = None,
+    backend: str | None = None,
+) -> int:
+    """Authoritative effective AF2 design LRU slot resolver shared across live, warmup, and admission.
+
+    Caps design residency to ``1`` slot on CUDA GPUs with ``effective_vram_gib < 42.0 GiB``
+    whenever ``max_total_len`` enters an expanded unchunked tier (above the legacy cap).
+    """
+    slots = max(1, int(base_design_slots))
+    if slots <= 1:
+        return slots
+    if backend is not None and str(backend).strip().lower() not in ("gpu", "cuda"):
+        return slots
+    if effective_vram_gib is None or max_total_len is None:
+        return slots
+    try:
+        vram = float(effective_vram_gib)
+    except (TypeError, ValueError):
+        return slots
+    if not math.isfinite(vram) or vram <= 0.0 or vram >= CUDA_EXPANDED_TIER_SINGLE_SLOT_CEILING_GIB:
+        return slots
+    if is_expanded_cuda_unchunked_tier(int(max_total_len), vram):
+        return 1
+    return slots
 
 
 # Empirically calibrated allocator-capped GiB tiers for O(N^2) cueq_tri_attn forward/validation-only unchunking.
@@ -307,13 +520,18 @@ def recommended_cuda_flash_chunk_size(total_len: int, effective_vram_gib: float)
     (~3.5 GiB) and 48-block remat pair carries (~18 KiB * N^2).
     """
     n = max(1, int(total_len))
-    if effective_vram_gib <= 0.0:
+    vram = float(effective_vram_gib)
+    if math.isnan(vram) or vram <= 0.0:
         return 32
     base_gib = 3.5 + (18432.0 * n * n) / float(1024 ** 3)
-    headroom_gib = float(effective_vram_gib) - base_gib
-    if headroom_gib >= 12.0 and n <= 1536 and effective_vram_gib >= 22.0:
+    headroom_gib = vram - base_gib
+    if headroom_gib >= 12.0 and n <= 1536 and vram >= 22.0:
         return 128
-    if headroom_gib >= 4.5 and n <= 2048 and effective_vram_gib >= 10.0:
+    # Guard tight <17.0 GiB slices at N > 576 (e.g. N=640 at 16.5 GiB) against the
+    # measured sb=64 chunked VRAM inversion (16.23 GiB isolated peak) by dropping to 32.
+    if n > 576 and vram < 17.0:
+        return 32
+    if headroom_gib >= 4.5 and n <= 2048 and vram >= 10.0:
         return 64
     return 32
 

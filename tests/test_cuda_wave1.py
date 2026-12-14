@@ -312,19 +312,34 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
                 prev_chunk = chunk
 
         # Spot-check key physical cliffs:
-        # 16 GB (~12 GiB): cap=384; N=385 -> 64, N=513 -> 32
-        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(12.0), 384)
-        self.assertEqual(contracts.recommended_cuda_flash_chunk_size(385, 12.0), 64)
+        # 8-12 GB / tight slice (< 10.5 GiB): cap=384; N=385 -> 32
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(10.0), 384)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(10.4), 384)
+        # 16 GB (~10.5-14.4 GiB; measured RTX A4000 prod 0.85+tmol = 10.64 GiB): cap=448; N=449 -> 64, N=513 -> 32
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(10.5), 448)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(12.0), 448)
+        self.assertEqual(contracts.recommended_cuda_flash_chunk_size(449, 12.0), 64)
         self.assertEqual(contracts.recommended_cuda_flash_chunk_size(513, 12.0), 32)
-        # 24 GB tight (14.5 GiB): cap=512; N=513 -> 64, N=1025 -> 32
+        # 24 GB tight (14.5..16.9 GiB): cap=512; N=513 -> 64, N=640@16.5 -> 32 (guards sb=64 inversion), N=1025 -> 32
         self.assertEqual(contracts.recommended_cuda_unchunked_max_len(14.5), 512)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(16.5), 512)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(16.9), 512)
         self.assertEqual(contracts.recommended_cuda_flash_chunk_size(513, 14.5), 64)
+        self.assertEqual(contracts.recommended_cuda_flash_chunk_size(640, 16.5), 32)
         self.assertEqual(contracts.recommended_cuda_flash_chunk_size(1025, 14.5), 32)
-        # 32 GB (22.0 GiB): cap=768; N=1025 -> 32
+        # 24 GB (17.0..21.9 GiB; measured RTX 4090 prod 0.85+tmol = 17.31 GiB): cap=640; N=641 -> 64
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(17.0), 640)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(18.0), 640)
+        self.assertEqual(contracts.recommended_cuda_flash_chunk_size(641, 18.0), 64)
+        # 32 GB (22.0..34.4 GiB; measured RTX 5090 prod 0.85+tmol = 24.02 GiB; 30 GiB/896 held): cap=768
         self.assertEqual(contracts.recommended_cuda_unchunked_max_len(22.0), 768)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(27.2), 768)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(30.0), 768)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(33.6), 768)
         self.assertEqual(contracts.recommended_cuda_flash_chunk_size(1025, 22.0), 32)
-        # 48 GB (40.0 GiB): cap=768; N=1025 -> 128
-        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(40.0), 768)
+        # 48 GB (34.5..41.9 GiB; measured 45 GiB ECC L40S prod 0.85+tmol = 34.89 GiB): cap=960; N=1025 -> 128
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(34.5), 960)
+        self.assertEqual(contracts.recommended_cuda_unchunked_max_len(40.0), 960)
         self.assertEqual(contracts.recommended_cuda_flash_chunk_size(1025, 40.0), 128)
         # 80 GB (effective BFC 55-67.7 GiB): cap=1024; N=1025 -> 128
         self.assertEqual(contracts.recommended_cuda_unchunked_max_len(60.0), 1024)
@@ -382,8 +397,8 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             def restart(self, **kwargs):
                 pass
 
-        # Even on 16 GB cards (eff VRAM = 12 GiB -> max_len = 384), _cuda_prep_model MUST install!
-        with patch.object(cuda_utils, "_effective_gpu_vram_gib", return_value=12.0):
+        # Even at cap=384 (eff VRAM = 10.0 GiB -> grad_cap = 384, val_cap = 640), _cuda_prep_model MUST install!
+        with patch.object(cuda_utils, "_effective_gpu_vram_gib", return_value=10.0):
             got = cuda_utils.enable_cuda_unchunked_prep(require_cuda=False)
             self.assertEqual(got, 384)
             self.assertTrue(getattr(cls, "_fbc_cuda_unchunked_patched", False))
@@ -397,17 +412,17 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             self.assertEqual(d384._model["prev_fn"], ("prev_fn", None))
             self.assertEqual(d384.build_calls, [None])
 
-            # N=385 is in the 16 GB split band (grad_cap=384 < 385 <= val_cap=640):
-            # grad_fn uses Flash chunk 64 while forward fn/prev_fn stay unchunked (None).
+            # N=385 is in the 10.0 GiB split band (grad_cap=384 < 385 <= val_cap=640):
+            # grad_fn uses Flash chunk 32 while forward fn/prev_fn stay unchunked (None).
             d385 = _Dummy([235, 150], _Cfg(bf16=True))
             d385._prep_model()
-            self.assertEqual(d385._cfg.model.global_config.subbatch_size, 64)
-            self.assertEqual(d385._model["grad_fn"], ("grad_fn", 64))
+            self.assertEqual(d385._cfg.model.global_config.subbatch_size, 32)
+            self.assertEqual(d385._model["grad_fn"], ("grad_fn", 32))
             self.assertEqual(d385._model["fn"], ("fn", None))
             self.assertEqual(d385._model["prev_fn"], ("prev_fn", None))
             self.assertIs(d385._model["_fbc_prev_fn_compiled"], False)
             self.assertNotIn("_fbc_fori_predict_cache", d385._model)
-            self.assertEqual(d385.build_calls, [64, None])
+            self.assertEqual(d385.build_calls, [32, None])
 
             # Above val_cap=640 (N=641): single clean build chunks grad_fn, fn, and prev_fn together
             d641 = _Dummy([441, 200], _Cfg(bf16=True))
@@ -441,7 +456,7 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
                             warnings.simplefilter("always")
                             d_bad = _Dummy([235, 150], _Cfg(bf16=True))
                             d_bad._prep_model()
-                        self.assertEqual(d_bad._cfg.model.global_config.subbatch_size, 64)
+                        self.assertEqual(d_bad._cfg.model.global_config.subbatch_size, 32)
                         self.assertTrue(
                             any("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE" in str(w.message) for w in caught),
                             f"Expected warning for invalid chunk size {bad_val!r}",
@@ -536,15 +551,15 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             self.assertEqual(obj._fbc_cuda_subbatch_size, None)
             self.assertEqual(shared_cfg.model.global_config.subbatch_size, 4)
 
-            # Same side / same policy (N=384 <= 384) must NOT needlessly rebuild
+            # Same side / same policy (N=448 <= 448 on 12.0 GiB) must NOT needlessly rebuild
             obj._model["_fbc_fori_predict_cache"] = {"warm": True}
-            obj._lengths = [234, 150]
+            obj._lengths = [298, 150]
             obj._prep_model()
             self.assertEqual(obj.build_history, [None])
             self.assertIn("_fbc_fori_predict_cache", obj._model)
 
-            # 2. Cross into split band (384 < N=385 <= 640) -> grad chunk 64, fwd unchunked None on 12 GiB
-            obj._lengths = [235, 150]
+            # 2. Cross into split band (448 < N=449 <= 640) -> grad chunk 64, fwd unchunked None on 12 GiB
+            obj._lengths = [299, 150]
             obj._prep_model()
             self.assertEqual(obj._cfg.model.global_config.subbatch_size, 64)
             self.assertEqual(obj._model["runner"].config.model.global_config.subbatch_size, 64)
@@ -830,7 +845,7 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             self.assertTrue(enabled.get("flash_chunks"))
             self.assertNotIn("unchunked_prep", enabled)
             self.assertTrue(
-                set(enabled.keys()).issubset({"xla_cache", "flash_attn", "tri_mul", "fast_opm", "extra_msa_skip", "flash_chunks", "val_scan"}),
+                set(enabled.keys()).issubset({"xla_cache", "flash_attn", "tri_mul", "fused_ln", "fast_opm", "extra_msa_skip", "skip_dead_dropout", "flash_chunks", "val_scan"}),
                 f"Unexpected extra kernel flags reported: {sorted(enabled.keys())}",
             )
 
@@ -852,7 +867,7 @@ class TestWave1FlashSafeCliffChunks(unittest.TestCase):
             self.assertEqual(enabled.get("unchunked_prep"), 1024)
             self.assertNotIn("flash_chunks", enabled)
             self.assertTrue(
-                set(enabled.keys()).issubset({"xla_cache", "flash_attn", "tri_mul", "fast_opm", "extra_msa_skip", "unchunked_prep", "val_scan"}),
+                set(enabled.keys()).issubset({"xla_cache", "flash_attn", "tri_mul", "fused_ln", "fast_opm", "extra_msa_skip", "skip_dead_dropout", "unchunked_prep", "val_scan"}),
                 f"Unexpected extra kernel flags reported: {sorted(enabled.keys())}",
             )
 

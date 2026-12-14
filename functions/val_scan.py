@@ -312,30 +312,199 @@ def can_use_single_trunk_scan(
     return True
 
 
+def _resolve_cuda_ln_policy(
+    *,
+    environ: Mapping[str, str] | None = None,
+    is_cuda: bool | None = None,
+    role: str = "val",
+) -> tuple[str, str]:
+    """Return ``(cuda_ln_mode, cuda_ln_scope)`` safely for cache and policy signatures."""
+    env = os.environ if environ is None else environ
+    try:
+        cuda_mod = sys.modules.get("functions.cuda_utils")
+        if cuda_mod is None and (is_cuda is True or (is_cuda is None and _is_cuda_backend())):
+            from . import cuda_utils as cuda_mod
+        if cuda_mod is not None:
+            scope = cuda_mod.active_cuda_layernorm_scope(env=env)
+            mode = cuda_mod.active_cuda_layernorm_mode(
+                env=env, is_cuda=is_cuda, role=role
+            )
+            return mode, scope
+    except Exception:
+        pass
+    return "stock", "off"
+
+
+def _cuda_ln_val_ctx(active: bool):
+    """Return ``cuda_utils.cuda_layernorm_val_context(active)`` or a zero-overhead nullcontext."""
+    from contextlib import nullcontext
+
+    cuda_mod = sys.modules.get("functions.cuda_utils")
+    if cuda_mod is None:
+        if not active:
+            return nullcontext()
+        try:
+            from . import cuda_utils as cuda_mod
+        except Exception:
+            return nullcontext()
+    ctx_fn = getattr(cuda_mod, "cuda_layernorm_val_context", None)
+    return ctx_fn(bool(active)) if callable(ctx_fn) else nullcontext()
+
+
+def resolve_validation_static_no_dropout(
+    model,
+    inputs: Mapping[str, Any] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    allow_missing_opt: bool = False,
+) -> bool:
+    """Return True iff validation-only ``model`` should specialize ``use_dropout=False`` statically.
+
+    Design models (``fbc_val_only=False`` or unset) ALWAYS return ``False`` so Stage 1-4
+    transitions (``dropout: True -> False``) reuse their compiled executable with zero recompiles.
+    Fails closed when ``model`` registers ``model.pre`` callbacks (which may mutate
+    ``use_dropout``/``opt['dropout']``) or when ``opt['dropout']`` is absent (unless
+    ``allow_missing_opt=True`` is explicitly set by a normalized precompile path).
+    """
+    if not is_validation_only_model(model):
+        return False
+    callbacks = getattr(model, "_callbacks", None) or {}
+    model_cbs = callbacks.get("model") if isinstance(callbacks, Mapping) else None
+    if isinstance(model_cbs, Mapping) and model_cbs.get("pre"):
+        return False
+    from . import af2_graph_patches
+
+    if not af2_graph_patches.is_dead_dropout_skip_active():
+        return False
+    if environ is not None:
+        if str(environ.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() in _FALSE_ENV_VALUES:
+            return False
+        if not af2_graph_patches.skip_dead_dropout_enabled(environ=environ):
+            return False
+    if inputs is not None:
+        opt = inputs.get("opt") if isinstance(inputs, Mapping) else None
+        if not isinstance(opt, Mapping) or "dropout" not in opt:
+            return False
+        val = opt["dropout"]
+        jax_mod = sys.modules.get("jax")
+        if jax_mod is not None and isinstance(val, jax_mod.core.Tracer):
+            return False
+        return not bool(val)
+    model_opt = getattr(model, "opt", None)
+    if isinstance(model_opt, Mapping) and "dropout" in model_opt:
+        val = model_opt["dropout"]
+        jax_mod = sys.modules.get("jax")
+        if jax_mod is not None and isinstance(val, jax_mod.core.Tracer):
+            return False
+        return not bool(val)
+    return bool(allow_missing_opt)
+
+
 def resolve_validation_policy_signature(
     advanced_settings: Mapping[str, Any] | None = None,
     *,
     backend: str | None = None,
     environ: Mapping[str, str] | None = None,
-) -> tuple[bool, bool, str | None, int, bool]:
+) -> tuple[bool, bool, str | None, int, bool, bool, bool, str, str]:
     """Return canonical validation-policy tuple for resident models and disk shape keys."""
     from . import af2_kernels_pallas
 
+    env = os.environ if environ is None else environ
     is_cuda = (
         str(backend).lower() in ("gpu", "cuda")
         if backend is not None
         else _is_cuda_backend()
     )
     use_scan = val_single_trunk_scan_enabled(
-        advanced_settings=advanced_settings, environ=environ, is_cuda=is_cuda
+        advanced_settings=advanced_settings, environ=env, is_cuda=is_cuda
     )
     use_scalars = val_device_scalars_enabled(
-        advanced_settings=advanced_settings, environ=environ
+        advanced_settings=advanced_settings, environ=env
     )
     val_tm = af2_kernels_pallas.active_validation_tri_mul_backend()
-    val_tm_min_n = af2_kernels_pallas._val_trimul_min_n(environ=environ)
-    val_strict = af2_kernels_pallas.active_validation_strict_backend(environ=environ)
-    return (use_scan, use_scalars, val_tm, val_tm_min_n, val_strict)
+    val_tm_min_n = af2_kernels_pallas._val_trimul_min_n(environ=env)
+    val_strict = af2_kernels_pallas.active_validation_strict_backend(environ=env)
+    skip_dead_dropout = (
+        str(env.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _FALSE_ENV_VALUES
+        and str(env.get("FREEBINDCRAFT_SKIP_DEAD_DROPOUT", "1")).strip().lower() not in _FALSE_ENV_VALUES
+        and not (is_cuda and _cuda_fast_kernels_disabled(environ=env))
+    )
+    raw_tm_pb = str(env.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
+    trimul_post_bias = (
+        "off"
+        if (
+            not is_cuda
+            or _cuda_fast_kernels_disabled(environ=env)
+            or str(env.get("FREEBINDCRAFT_CUDA_TRI_MUL", "1")).strip().lower() in _FALSE_ENV_VALUES
+            or raw_tm_pb in _FALSE_ENV_VALUES
+        )
+        else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
+    )
+    cuda_ln_mode, cuda_ln_scope = _resolve_cuda_ln_policy(
+        environ=env, is_cuda=is_cuda, role="val"
+    )
+    return (
+        use_scan,
+        use_scalars,
+        val_tm,
+        val_tm_min_n,
+        val_strict,
+        skip_dead_dropout,
+        trimul_post_bias,
+        cuda_ln_mode,
+        cuda_ln_scope,
+    )
+
+
+def resolve_design_graph_policy_signature(
+    *,
+    backend: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[bool, bool, str, str, str]:
+    """Return canonical design graph-policy tuple ``(a1_env, a1_active, a2_post_bias, ln_mode, ln_scope)``.
+
+    Ensures resident ``TrajectoryDesignRuntime`` models and disk/compile keys invalidate
+    immediately whenever A1 (dead-dropout skip), A2 (tri-mul post-bias), or CUDA Pallas
+    LayerNorm scope/backend policies toggle.
+    """
+    env = os.environ if environ is None else environ
+    is_cuda = (
+        str(backend).lower() in ("gpu", "cuda")
+        if backend is not None
+        else _is_cuda_backend()
+    )
+    a1_env = (
+        str(env.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _FALSE_ENV_VALUES
+        and str(env.get("FREEBINDCRAFT_SKIP_DEAD_DROPOUT", "1")).strip().lower() not in _FALSE_ENV_VALUES
+        and not (is_cuda and _cuda_fast_kernels_disabled(environ=env))
+    )
+    a1_active = False
+    try:
+        gp_mod = sys.modules.get("functions.af2_graph_patches")
+        if gp_mod is None:
+            from . import af2_graph_patches as gp_mod
+        a1_active = (
+            bool(gp_mod.is_dead_dropout_skip_active())
+            if environ is None
+            else bool(getattr(gp_mod, "_SKIP_DEAD_DROPOUT_ENABLED", False) and a1_env)
+        )
+    except Exception:
+        a1_active = False
+    raw_tm_pb = str(env.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
+    a2_post_bias = (
+        "off"
+        if (
+            not is_cuda
+            or _cuda_fast_kernels_disabled(environ=env)
+            or str(env.get("FREEBINDCRAFT_CUDA_TRI_MUL", "1")).strip().lower() in _FALSE_ENV_VALUES
+            or raw_tm_pb in _FALSE_ENV_VALUES
+        )
+        else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
+    )
+    cuda_ln_mode, cuda_ln_scope = _resolve_cuda_ln_policy(
+        environ=env, is_cuda=is_cuda, role="design"
+    )
+    return (a1_env, a1_active, a2_post_bias, cuda_ln_mode, cuda_ln_scope)
 
 
 def is_val_single_trunk_scan_active() -> bool:
@@ -432,11 +601,61 @@ def configure_validation_scan(model, advanced_settings: Mapping[str, Any] | None
     }
 
 
-def compute_device_ipsae(pae_matrix, target_len: int, binder_len: int, pae_cutoff: float = 10.0) -> dict[str, Any]:
+def compute_device_ipsae(
+    pae_matrix,
+    target_len: int | None = None,
+    binder_len: int | None = None,
+    pae_cutoff: float = 10.0,
+    *,
+    seq_mask=None,
+    binder_mask=None,
+) -> dict[str, Any]:
     """Pure-JAX device-side ``ipSAE_d0res`` reduction matching ``functions/ipsae_utils.py``."""
     import jax.numpy as jnp
 
     pae = jnp.asarray(pae_matrix, dtype=jnp.float32)
+    cutoff = jnp.asarray(pae_cutoff, dtype=jnp.float32)
+
+    if seq_mask is not None and binder_mask is not None:
+        if pae.ndim != 2 or int(pae.shape[0]) != int(pae.shape[1]):
+            raise ValueError(f"PAE matrix must be square 2D, got {pae.shape}")
+        s_mask = jnp.asarray(seq_mask, dtype=jnp.float32) > jnp.float32(0.0)
+        b_mask = (jnp.asarray(binder_mask, dtype=jnp.float32) > jnp.float32(0.0)) & s_mask
+        t_mask = s_mask & (~b_mask)
+
+        def _direction_max_masked(row_m, col_m):
+            pair_m = row_m[:, None] & col_m[None, :]
+            valid = pair_m & (pae < cutoff)
+            safe_pae = jnp.where(valid, pae, jnp.float32(0.0))
+            n0res = jnp.sum(valid, axis=1).astype(jnp.float32)
+            l_eff = jnp.maximum(jnp.float32(27.0), n0res)
+            d0res = jnp.maximum(
+                jnp.float32(1.0),
+                jnp.float32(1.24) * jnp.power(l_eff - jnp.float32(15.0), jnp.float32(1.0 / 3.0)) - jnp.float32(1.8),
+            )
+            ptm_vals = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(safe_pae / d0res[:, None]))
+            row_sum = jnp.sum(jnp.where(valid, ptm_vals, jnp.float32(0.0)), axis=1)
+            row_mean = jnp.where(
+                row_m & (n0res > jnp.float32(0.0)),
+                row_sum / jnp.maximum(n0res, jnp.float32(1.0)),
+                jnp.float32(0.0),
+            )
+            return jnp.max(row_mean), valid
+
+        ipsae_binder, valid_bt = _direction_max_masked(b_mask, t_mask)
+        ipsae_target, _ = _direction_max_masked(t_mask, b_mask)
+        ipsae = jnp.maximum(ipsae_binder, ipsae_target)
+        n0dom = (
+            jnp.sum(jnp.any(valid_bt, axis=1)).astype(jnp.int32)
+            + jnp.sum(jnp.any(valid_bt, axis=0)).astype(jnp.int32)
+        )
+        return {
+            "ipSAE": ipsae,
+            "ipSAE_binder": ipsae_binder,
+            "ipSAE_target": ipsae_target,
+            "n0dom": n0dom,
+        }
+
     t_len = int(target_len)
     b_len = int(binder_len)
     total_len = t_len + b_len
@@ -444,8 +663,6 @@ def compute_device_ipsae(pae_matrix, target_len: int, binder_len: int, pae_cutof
         raise ValueError(
             f"PAE matrix shape {pae.shape} does not match target_len ({t_len}) + binder_len ({b_len}) = {total_len}"
         )
-
-    cutoff = jnp.asarray(pae_cutoff, dtype=jnp.float32)
 
     def _direction_max(sub_pae):
         if int(sub_pae.shape[0]) == 0 or int(sub_pae.shape[1]) == 0:
@@ -486,6 +703,8 @@ def compute_device_confidence_scalars(
     target_len: int | None = None,
     binder_len: int | None = None,
     pae_cutoff: float = 10.0,
+    seq_mask=None,
+    binder_mask=None,
 ) -> dict[str, Any]:
     """Compute device-side validation scalar reductions (``pLDDT``, ``pTM``, ``i_pTM``, ``ipSAE``)."""
     import jax.numpy as jnp
@@ -496,7 +715,22 @@ def compute_device_confidence_scalars(
         scalars["pLDDT"] = jnp.float32(1.0) - jnp.asarray(losses["plddt"], dtype=jnp.float32)
     elif "plddt" in aux:
         plddt_arr = jnp.asarray(aux["plddt"], dtype=jnp.float32)
-        if binder_len is not None and int(binder_len) > 0 and int(plddt_arr.shape[0]) >= int(binder_len):
+        if binder_mask is not None or seq_mask is not None:
+            s_mask = (
+                jnp.asarray(seq_mask, dtype=jnp.float32)
+                if seq_mask is not None
+                else jnp.ones_like(plddt_arr, dtype=jnp.float32)
+            )
+            if binder_mask is not None:
+                b_mask = jnp.asarray(binder_mask, dtype=jnp.float32) * s_mask
+                use_mask = jnp.where(jnp.sum(b_mask) > jnp.float32(0.0), b_mask, s_mask)
+            else:
+                use_mask = s_mask
+            denom = jnp.maximum(jnp.sum(use_mask), jnp.float32(1.0))
+            scalars["pLDDT"] = jnp.sum(
+                jnp.where(use_mask > jnp.float32(0.0), plddt_arr, jnp.float32(0.0))
+            ) / denom
+        elif binder_len is not None and int(binder_len) > 0 and int(plddt_arr.shape[0]) >= int(binder_len):
             scalars["pLDDT"] = jnp.mean(plddt_arr[-int(binder_len):])
         else:
             scalars["pLDDT"] = jnp.mean(plddt_arr)
@@ -511,14 +745,23 @@ def compute_device_confidence_scalars(
         if "i_pae" in losses:
             scalars["i_pAE"] = jnp.asarray(losses["i_pae"], dtype=jnp.float32)
 
-    if (
-        "pae" in aux
-        and target_len is not None
-        and binder_len is not None
-        and int(target_len) > 0
-        and int(binder_len) > 0
-    ):
-        scalars.update(compute_device_ipsae(aux["pae"], int(target_len), int(binder_len), pae_cutoff=pae_cutoff))
+    if "pae" in aux:
+        if seq_mask is not None and binder_mask is not None:
+            scalars.update(
+                compute_device_ipsae(
+                    aux["pae"],
+                    pae_cutoff=pae_cutoff,
+                    seq_mask=seq_mask,
+                    binder_mask=binder_mask,
+                )
+            )
+        elif (
+            target_len is not None
+            and binder_len is not None
+            and int(target_len) > 0
+            and int(binder_len) > 0
+        ):
+            scalars.update(compute_device_ipsae(aux["pae"], int(target_len), int(binder_len), pae_cutoff=pae_cutoff))
     return scalars
 
 
@@ -531,7 +774,7 @@ def _normalize_carry_prev(next_prev, ref_prev, jax_mod):
     )
 
 
-def _prepare_colabdesign_pass_inputs(model, params, inputs, key):
+def _prepare_colabdesign_pass_inputs(model, params, inputs, key, *, static_no_dropout: bool = False):
     """Run exact ColabDesign per-pass sequence/template/pre-callback prep and RNG progression."""
     import jax
     import jax.numpy as jnp
@@ -559,13 +802,17 @@ def _prepare_colabdesign_pass_inputs(model, params, inputs, key):
 
     update_aatype(seq["pseudo"][0].argmax(-1), inp)
     inp["msa_mask"] = jnp.where(inp["seq_mask"], inp["msa_mask"], 0)
+    if getattr(model, "_fbc_padded_validation", False):
+        from .af2_padding import mask_padded_pass_inputs
+
+        mask_padded_pass_inputs(inp)
     inp["seq"] = aux["seq"]
 
     inp["mask_template_interchain"] = opt["template"]["rm_ic"]
     if a["use_templates"]:
         model._update_template(inp, key_get())
 
-    inp["use_dropout"] = opt["dropout"]
+    inp["use_dropout"] = False if static_no_dropout else opt["dropout"]
     if "batch" not in inp:
         inp["batch"] = None
 
@@ -586,7 +833,7 @@ def _prepare_colabdesign_pass_inputs(model, params, inputs, key):
     return inp, seq, aux, mlm, model_key, post_key
 
 
-def _build_real_af2_trunk_and_heads(model, runner):
+def _build_real_af2_trunk_and_heads(model, runner, *, static_no_dropout: bool = False):
     """Build Haiku-path-identical split ``(trunk_step, heads_step)`` from ColabDesign ``RunModel``.
 
     ``trunk_step`` executes ``EmbeddingsAndEvoformer`` + ``StructureModule`` (+
@@ -701,7 +948,7 @@ def _build_real_af2_trunk_and_heads(model, runner):
 
     def _trunk_step(params, model_params, inp, key):
         pass_inp, _seq, _aux_pre, _mlm, model_key, _post_key = _prepare_colabdesign_pass_inputs(
-            model, params, inp, key
+            model, params, inp, key, static_no_dropout=static_no_dropout
         )
         new_prev, trunk_aux = trunk_apply(model_params, model_key, pass_inp)
         return new_prev, trunk_aux
@@ -729,7 +976,7 @@ def _build_real_af2_trunk_and_heads(model, runner):
         # atom14/37 masks, prev=prev_before_final) and aux_pre (seq + seq_pseudo) match
         # stock ColabDesign _model byte-for-byte for heads, losses, and read-only callbacks.
         final_inp, seq_full, aux_pre, mlm, _model_key, post_key = _prepare_colabdesign_pass_inputs(
-            model, params, final_pre_inp, final_key
+            model, params, final_pre_inp, final_key, static_no_dropout=static_no_dropout
         )
 
         reps = {
@@ -804,6 +1051,7 @@ def build_single_trunk_validation_fns(
     *,
     include_device_scalars: bool = False,
     pae_cutoff: float = 10.0,
+    static_no_dropout: bool = False,
     cdu_mod=None,
 ) -> dict[str, Any]:
     """Build single-trunk ``trunk_fn`` + ``heads_fn`` + JITted ``predict_fn`` for validation.
@@ -825,7 +1073,9 @@ def build_single_trunk_validation_fns(
         heads_step = model_dict["heads_step"]
         split_mode = "custom_split"
     elif active_runner is not None:
-        trunk_step, heads_step = _build_real_af2_trunk_and_heads(model, active_runner)
+        trunk_step, heads_step = _build_real_af2_trunk_and_heads(
+            model, active_runner, static_no_dropout=static_no_dropout
+        )
         split_mode = "af2_split"
     else:
         full_fn = model_dict["fn"]
@@ -847,12 +1097,20 @@ def build_single_trunk_validation_fns(
             else None
         )
 
+        val_ln_active = is_validation_only_model(model)
+
         def _invoke_one(prev_state, atom_pos_state, pass_key):
             inp = dict(shared_inputs)
             inp["prev"] = prev_state
             if use_initial_atom_pos:
                 inp["initial_atom_pos"] = atom_pos_state
-            return trunk_step(params, model_params, inp, pass_key)
+            with _cuda_ln_val_ctx(val_ln_active):
+                if static_no_dropout:
+                    from . import af2_graph_patches
+
+                    with af2_graph_patches.static_dropout_off_context(True):
+                        return trunk_step(params, model_params, inp, pass_key)
+                return trunk_step(params, model_params, inp, pass_key)
 
         _, sample_aux = jax_mod.eval_shape(_invoke_one, init_prev, init_atom_pos, keys_arr[0])
         init_aux = jax_mod.tree_util.tree_map(
@@ -864,6 +1122,10 @@ def build_single_trunk_validation_fns(
             prev_carry, atom_pos_carry, _prev_aux, _prev_in_prev, _prev_in_atom_pos = carry
             next_prev, step_aux = _invoke_one(prev_carry, atom_pos_carry, pass_key)
             next_prev = jax_mod.lax.stop_gradient(_normalize_carry_prev(next_prev, prev_carry, jax_mod))
+            if getattr(model, "_fbc_padded_validation", False):
+                from .af2_padding import mask_padded_prev
+
+                next_prev = mask_padded_prev(next_prev, shared_inputs["seq_mask"])
             if use_initial_atom_pos:
                 next_atom_pos = next_prev["prev_pos"]
                 if next_atom_pos.dtype != atom_pos_carry.dtype:
@@ -920,17 +1182,23 @@ def build_single_trunk_validation_fns(
             )
         if include_device_scalars:
             aux = dict(aux)
+            is_padded = bool(getattr(model, "_fbc_padded_validation", False))
             aux["val_scalars"] = compute_device_confidence_scalars(
                 aux,
-                target_len=getattr(model, "_target_len", None),
-                binder_len=getattr(model, "_binder_len", None),
+                target_len=None if is_padded else getattr(model, "_target_len", None),
+                binder_len=None if is_padded else getattr(model, "_binder_len", None),
                 pae_cutoff=pae_cutoff,
+                seq_mask=shared_inputs.get("seq_mask") if is_padded else None,
+                binder_mask=shared_inputs.get("_fbc_pad_binder_mask") if is_padded else None,
             )
         return loss, aux
 
+    val_ln_active_outer = is_validation_only_model(model)
+
     def _predict_single_trunk(params, model_params, shared_inputs, init_prev, keys_arr):
-        trunk_res = trunk_fn(params, model_params, shared_inputs, init_prev, keys_arr)
-        return heads_fn(params, model_params, shared_inputs, trunk_res)
+        with _cuda_ln_val_ctx(val_ln_active_outer):
+            trunk_res = trunk_fn(params, model_params, shared_inputs, init_prev, keys_arr)
+            return heads_fn(params, model_params, shared_inputs, trunk_res)
 
     return {
         "mode": split_mode,
@@ -1167,9 +1435,10 @@ def build_validation_scan_cache_sig(
     *,
     is_static_empty: bool,
     include_scalars: bool | None = None,
+    static_no_dropout: bool | None = None,
 ) -> tuple:
     """Return canonical in-memory cache key for ``model._model['_fbc_single_trunk_scan_cache']``."""
-    from . import af2_kernels_pallas
+    from . import af2_graph_patches, af2_kernels_pallas
 
     model_dict = getattr(model, "_model", None) or {}
     a = getattr(model, "_args", None) or {}
@@ -1178,17 +1447,38 @@ def build_validation_scan_cache_sig(
         if include_scalars is None
         else bool(include_scalars)
     )
+    resolved_static_no_dropout = (
+        resolve_validation_static_no_dropout(model, None)
+        if static_no_dropout is None
+        else bool(static_no_dropout)
+    )
     raw_fn = getattr(model_dict.get("fn"), "_fbc_compile_lock_orig", model_dict.get("fn"))
     active_runner = _resolve_active_runner(model_dict)
     keep_sidechains = bool(getattr(model, "protocol", "") == "partial" and a.get("use_sidechains", False))
+    raw_tm_pb = str(os.environ.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
+    trimul_post_bias = "off" if raw_tm_pb in _FALSE_ENV_VALUES else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
+    cuda_ln_mode, cuda_ln_scope = _resolve_cuda_ln_policy(
+        role="val" if is_validation_only_model(model) else "design"
+    )
+    if getattr(model, "_fbc_padded_validation", False):
+        len_sig = (
+            "padded",
+            getattr(model, "_fbc_pad_target_len", None),
+            getattr(model, "_fbc_padded_capacity", None),
+            getattr(model, "_fbc_cap_seq_len", None),
+        )
+    else:
+        len_sig = (
+            getattr(model, "_target_len", None),
+            getattr(model, "_binder_len", None),
+            tuple(getattr(model, "_lengths", ()) or ()),
+        )
     return (
         id(active_runner),
         id(raw_fn),
         id(model_dict.get("trunk_step")),
         id(model_dict.get("heads_step")),
-        getattr(model, "_target_len", None),
-        getattr(model, "_binder_len", None),
-        tuple(getattr(model, "_lengths", ()) or ()),
+        *len_sig,
         bool(a.get("use_initial_atom_pos", False)),
         bool(a.get("use_dgram", False)),
         bool(a.get("use_templates", False)),
@@ -1203,6 +1493,11 @@ def build_validation_scan_cache_sig(
         af2_kernels_pallas.active_validation_tri_mul_backend(),
         int(af2_kernels_pallas._val_trimul_min_n()),
         af2_kernels_pallas.active_validation_strict_backend(),
+        resolved_static_no_dropout,
+        af2_graph_patches.is_dead_dropout_skip_active(),
+        trimul_post_bias,
+        cuda_ln_mode,
+        cuda_ln_scope,
     )
 
 
@@ -1211,6 +1506,7 @@ def get_or_build_validation_scan_bundle(
     *,
     is_static_empty: bool,
     include_scalars: bool | None = None,
+    static_no_dropout: bool | None = None,
     shape_key: object = None,
     cache_dir: str | None = None,
     cdu_mod=None,
@@ -1227,10 +1523,16 @@ def get_or_build_validation_scan_bundle(
         if include_scalars is None
         else bool(include_scalars)
     )
+    resolved_static_no_dropout = (
+        resolve_validation_static_no_dropout(model, None)
+        if static_no_dropout is None
+        else bool(static_no_dropout)
+    )
     cache_sig = build_validation_scan_cache_sig(
         model,
         is_static_empty=is_static_empty,
         include_scalars=resolved_scalars,
+        static_no_dropout=resolved_static_no_dropout,
     )
     scan_cache = model._model.setdefault("_fbc_single_trunk_scan_cache", {})
     bundle = scan_cache.get(cache_sig)
@@ -1238,6 +1540,7 @@ def get_or_build_validation_scan_bundle(
         bundle = build_single_trunk_validation_fns(
             model,
             include_device_scalars=resolved_scalars,
+            static_no_dropout=resolved_static_no_dropout,
             cdu_mod=cdu,
         )
         scan_cache[cache_sig] = bundle
@@ -1370,14 +1673,23 @@ def _model_can_stage_val_cueq(model) -> bool:
     return True
 
 
-def _sync_single_pass_val_policy(model) -> tuple[str | None, bool, int]:
-    """Ensure single-pass validation callables (``fn``/``prev_fn``) match active ``val_cueq`` policy."""
-    from . import af2_kernels_pallas
+def _sync_single_pass_val_policy(model) -> tuple:
+    """Ensure single-pass validation callables (``fn``/``prev_fn``) match active val kernel policy."""
+    from . import af2_graph_patches, af2_kernels_pallas
 
+    raw_tm_pb = str(os.environ.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
+    trimul_post_bias = "off" if raw_tm_pb in _FALSE_ENV_VALUES else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
+    cuda_ln_mode, cuda_ln_scope = _resolve_cuda_ln_policy(
+        role="val" if is_validation_only_model(model) else "design"
+    )
     cur_policy = (
         af2_kernels_pallas.active_validation_tri_mul_backend(),
         af2_kernels_pallas.active_validation_strict_backend(),
         af2_kernels_pallas._val_trimul_min_n(),
+        af2_graph_patches.is_dead_dropout_skip_active(),
+        trimul_post_bias,
+        cuda_ln_mode,
+        cuda_ln_scope,
     )
     prev_policy = getattr(model, "_fbc_single_pass_val_policy", None)
     if prev_policy is not None and prev_policy != cur_policy:
@@ -1405,6 +1717,19 @@ def _refresh_model_fwd_callables_for_pg4(model) -> None:
             if "_fbc_fwd_runner" in model_dict:
                 model_dict["_fbc_fwd_runner"] = fresh["runner"]
         model_dict["_fbc_prev_fn_compiled"] = False
+
+
+def _finalize_validation_aux(model, aux):
+    """Crop padded validation outputs back to exact logical lengths before returning."""
+    if getattr(model, "_fbc_padded_validation", False):
+        from .af2_padding import crop_validation_aux
+
+        return crop_validation_aux(
+            aux,
+            real_total=int(model._fbc_real_total_len),
+            real_binder_len=int(model._fbc_real_binder_len),
+        )
+    return aux
 
 
 def install_validation_recycle_hooks(cdu_mod=None) -> bool:
@@ -1458,7 +1783,15 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                     num_recycles = self.opt["num_recycles"]
                 num_recycles = int(num_recycles)
                 if num_recycles < 0:
-                    return orig_recycle(self, model_params, num_recycles=num_recycles, backprop=backprop)
+                    from . import af2_padding
+
+                    if af2_padding.is_padded_model(self):
+                        raise RuntimeError(
+                            f"Unsupported negative num_recycles={num_recycles} on padded AF2 model; "
+                            "original recycle fallback cannot enforce per-recycle padding masks."
+                        )
+                    out_orig = orig_recycle(self, model_params, num_recycles=num_recycles, backprop=backprop)
+                    return _finalize_validation_aux(self, out_orig)
                 cycles = num_recycles + 1
 
                 jax_runtime_err = getattr(getattr(jax_mod, "errors", None), "JaxRuntimeError", None)
@@ -1476,9 +1809,11 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                     shared_inputs, is_static_empty, extra_msa_ctx = prepare_static_empty_extra_msa_call(
                         cdu, self, shared_raw
                     )
+                    static_no_dropout = resolve_validation_static_no_dropout(self, shared_inputs)
                     bundle, bundle_cache_sig = get_or_build_validation_scan_bundle(
                         self,
                         is_static_empty=is_static_empty,
+                        static_no_dropout=static_no_dropout,
                         cdu_mod=cdu,
                     )
                     keys_arr = jax_mod.device_put(
@@ -1526,6 +1861,7 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                                 pg4_bundle, _ = get_or_build_validation_scan_bundle(
                                     self,
                                     is_static_empty=is_static_empty,
+                                    static_no_dropout=static_no_dropout,
                                     cdu_mod=cdu,
                                 )
                                 loss, aux = pg4_bundle["predict_fn"](
@@ -1549,7 +1885,7 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                     self._inputs["prev"] = aux["prev"]
                     if a["use_initial_atom_pos"]:
                         self._inputs["initial_atom_pos"] = aux["prev"]["prev_pos"]
-                    return aux
+                    return _finalize_validation_aux(self, aux)
 
                 if (
                     not (bool(a.get("use_multimer", False)) and bool(a.get("use_dgram", False)))
@@ -1565,19 +1901,36 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                     shared_inputs, is_static_empty, extra_msa_ctx = prepare_static_empty_extra_msa_call(
                         cdu, self, shared_raw
                     )
+                    static_no_dropout = resolve_validation_static_no_dropout(self, shared_inputs)
+                    if static_no_dropout:
+                        shared_inputs = dict(shared_inputs)
+                        shared_inputs["_fbc_static_dropout_off"] = None
+                    from . import af2_graph_patches as _af2_gp
 
                     def _get_fori_fn():
                         raw_fn = getattr(self._model["fn"], "_fbc_compile_lock_orig", self._model["fn"])
                         raw_prev_fn = self._model.get("prev_fn") if use_lean else None
                         if raw_prev_fn is not None:
                             raw_prev_fn = getattr(raw_prev_fn, "_fbc_compile_lock_orig", raw_prev_fn)
+                        raw_tm_pb_f = str(os.environ.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
+                        trimul_post_bias_f = "off" if raw_tm_pb_f in _FALSE_ENV_VALUES else ("all" if raw_tm_pb_f in ("all", "force", "grad") else "val_aligned8")
+                        cuda_ln_mode_f, cuda_ln_scope_f = _resolve_cuda_ln_policy(
+                            role="val" if is_validation_only_model(self) else "design"
+                        )
                         c_sig = (
                             id(raw_fn),
                             id(raw_prev_fn) if raw_prev_fn is not None else None,
                             bool(a.get("use_initial_atom_pos", False)),
                             is_static_empty,
+                            static_no_dropout,
+                            _af2_gp.is_dead_dropout_skip_active(),
+                            trimul_post_bias_f,
                             af2_kernels_pallas.active_validation_tri_mul_backend(),
+                            int(af2_kernels_pallas._val_trimul_min_n()),
                             af2_kernels_pallas.active_validation_strict_backend(),
+                            cuda_ln_mode_f,
+                            cuda_ln_scope_f,
+                            bool(getattr(self, "_fbc_padded_validation", False)),
                         )
                         f_cache = self._model.setdefault("_fbc_fori_predict_cache", {})
                         f_fn = f_cache.get(c_sig)
@@ -1606,7 +1959,7 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                         jnp_mod.stack([self.key() for _ in range(cycles)], axis=0), dev
                     )
                     seq_before = af2_kernels_pallas.val_cueq_dispatch_seq()
-                    with extra_msa_ctx:
+                    with extra_msa_ctx, _af2_gp.static_dropout_off_context(static_no_dropout), _cuda_ln_val_ctx((not backprop) and is_validation_only_model(self)):
                         if val_cueq_permissive:
                             try:
                                 loss, aux = fori_fn(
@@ -1655,12 +2008,19 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                                 self._inputs["prev"],
                                 keys_arr,
                             )
+                    aux = dict(aux)
+                    if getattr(self, "_fbc_padded_validation", False) and "prev" in aux:
+                        from . import af2_padding as _af2_pad_fori
+
+                        aux["prev"] = _af2_pad_fori.mask_padded_prev(
+                            aux["prev"], self._inputs["seq_mask"]
+                        )
                     grad_zeros = jax_mod.tree_util.tree_map(np_mod.zeros_like, self._params)
                     aux.update({"loss": loss, "grad": grad_zeros, "num_recycles": num_recycles})
                     self._inputs["prev"] = aux["prev"]
                     if a["use_initial_atom_pos"]:
                         self._inputs["initial_atom_pos"] = aux["prev"]["prev_pos"]
-                    return aux
+                    return _finalize_validation_aux(self, aux)
 
                 mask = [0] * cycles
                 if mode == "sample":
@@ -1675,20 +2035,39 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                 def _call_single_with_val_cueq_recovery(use_prev_only: bool, call_backprop: bool):
                     if not call_backprop and is_validation_only_model(self):
                         _sync_single_pass_val_policy(self)
+                    static_no_dropout = (
+                        not call_backprop
+                        and resolve_validation_static_no_dropout(self, {"opt": self.opt})
+                    )
+
+                    def _invoke_single(prev_only: bool, bp: bool):
+                        val_ln_here = (not bp) and is_validation_only_model(self)
+                        if not static_no_dropout:
+                            with _cuda_ln_val_ctx(val_ln_here):
+                                return self._single_prev(model_params) if prev_only else self._single(model_params, backprop=bp)
+                        from . import af2_graph_patches as _af2_gp
+
+                        had_tag = "_fbc_static_dropout_off" in self._inputs
+                        prev_tag = self._inputs.get("_fbc_static_dropout_off")
+                        self._inputs["_fbc_static_dropout_off"] = None
+                        try:
+                            with _af2_gp.static_dropout_off_context(True), _cuda_ln_val_ctx(val_ln_here):
+                                return self._single_prev(model_params) if prev_only else self._single(model_params, backprop=bp)
+                        finally:
+                            if had_tag:
+                                self._inputs["_fbc_static_dropout_off"] = prev_tag
+                            else:
+                                self._inputs.pop("_fbc_static_dropout_off", None)
+
                     if not (val_cueq_permissive and not call_backprop and _model_can_stage_val_cueq(self)):
-                        if use_prev_only:
-                            return self._single_prev(model_params)
-                        return self._single(model_params, backprop=call_backprop)
+                        return _invoke_single(use_prev_only, call_backprop)
                     pass_key = self.key()
                     orig_key_fn = self.key
                     self.key = lambda _k=pass_key: _k
                     seq_b = af2_kernels_pallas.val_cueq_dispatch_seq()
                     try:
                         try:
-                            if use_prev_only:
-                                out_val = self._single_prev(model_params)
-                            else:
-                                out_val = self._single(model_params, backprop=False)
+                            out_val = _invoke_single(use_prev_only, False)
                             jax_mod.block_until_ready(out_val)
                             if af2_kernels_pallas.val_cueq_dispatch_seq() > seq_b:
                                 self._fbc_single_staged_val_cueq = True
@@ -1710,22 +2089,21 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                             af2_kernels_pallas.disable_val_cueq_on_runtime_error(reason)
                             _refresh_model_fwd_callables_for_pg4(self)
                             self._fbc_single_staged_val_cueq = False
-                            self._fbc_single_pass_val_policy = (
-                                af2_kernels_pallas.active_validation_tri_mul_backend(),
-                                af2_kernels_pallas.active_validation_strict_backend(),
-                                af2_kernels_pallas._val_trimul_min_n(),
-                            )
-                            if use_prev_only:
-                                return self._single_prev(model_params)
-                            return self._single(model_params, backprop=False)
+                            _sync_single_pass_val_policy(self)
+                            return _invoke_single(use_prev_only, False)
                     finally:
                         self.key = orig_key_fn
 
+                from . import af2_padding as _af2_pad_rec
+
+                is_padded_here = _af2_pad_rec.is_padded_model(self)
                 grad = []
                 for idx_c, m in enumerate(mask):
                     is_stopped_nonfinal = (m == 0 and idx_c < cycles - 1)
                     if is_stopped_nonfinal and cdu._should_use_lean_prev(self, backprop):
                         prev_out = _call_single_with_val_cueq_recovery(True, False)
+                        if is_padded_here:
+                            prev_out = _af2_pad_rec.mask_padded_prev(prev_out, self._inputs["seq_mask"])
                         self._inputs["prev"] = prev_out
                         if a["use_initial_atom_pos"]:
                             self._inputs["initial_atom_pos"] = prev_out["prev_pos"]
@@ -1738,16 +2116,28 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                             grad.append(aux["grad"])
                         else:
                             grad.append(jax_mod.tree_util.tree_map(lambda x, w=m: x * w, aux["grad"]))
-                    self._inputs["prev"] = aux["prev"]
+                    next_prev_py = aux["prev"]
+                    if is_padded_here:
+                        next_prev_py = _af2_pad_rec.mask_padded_prev(next_prev_py, self._inputs["seq_mask"])
+                        aux["prev"] = next_prev_py
+                    self._inputs["prev"] = next_prev_py
                     if a["use_initial_atom_pos"]:
-                        self._inputs["initial_atom_pos"] = aux["prev"]["prev_pos"]
+                        self._inputs["initial_atom_pos"] = next_prev_py["prev_pos"]
 
                 if len(grad) == 1:
                     aux["grad"] = grad[0]
                 else:
                     aux["grad"] = jax_mod.tree_util.tree_map(lambda *x: np_mod.stack(x).sum(0), *grad)
                 aux["num_recycles"] = num_recycles
-                return aux
+                return _finalize_validation_aux(self, aux)
+            from . import af2_padding as _af2_pad_fb
+
+            if _af2_pad_fb.is_padded_model(self):
+                raise RuntimeError(
+                    f"Unsupported padded original-recycle fallback "
+                    f"(recycle_mode={mode!r}, clear_prev={bool(a.get('clear_prev', True))}); "
+                    "padded AF2 models require per-recycle remasking."
+                )
             return orig_recycle(self, model_params, num_recycles=num_recycles, backprop=backprop)
 
         _fast_recycle._fbc_cached_prev = True

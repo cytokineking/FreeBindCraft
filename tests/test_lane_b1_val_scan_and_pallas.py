@@ -1697,7 +1697,7 @@ class TestGate2Iter4Fixes(unittest.TestCase):
         # Uncached bindcraft.py validation blocks both wire configure_validation_scan
         bc_src = (ROOT / "bindcraft.py").read_text(encoding="utf-8")
         self.assertIn("configure_validation_scan(complex_prediction_model, prediction_settings)", bc_src)
-        self.assertIn("configure_validation_scan(binder_prediction_model, prediction_settings)", bc_src)
+        self.assertIn("configure_validation_scan(_bpm, prediction_settings)", bc_src)
 
     def test_p2_8_strict_reconfig_resets_state_and_run_validation_tri_mul_error_handling(self):
         """[P2-8] Failed strict reconfig clears active state; run_validation_tri_mul handles missing/failing backend cleanly."""

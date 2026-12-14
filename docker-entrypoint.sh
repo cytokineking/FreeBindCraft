@@ -12,5 +12,5 @@ fi
 # Ensure /app is working directory
 cd /app
 
-# Exec passed command (required for Modal ENTRYPOINT compatibility)
+# Exec passed command so signals and container CMD overrides propagate cleanly
 exec "$@"

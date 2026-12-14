@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import atexit
 import collections
+import contextlib
+import glob
 import hashlib
 import io
 import json
@@ -23,6 +25,7 @@ import logging
 import math
 import os
 import pathlib
+import re
 import selectors
 import shutil
 import subprocess
@@ -41,9 +44,28 @@ DEFAULT_OMM_MAX_ITERATIONS: int = 0
 DEFAULT_OMM_TOLERANCE: float = 9.99976  # 2.39 * 4.184 kJ/mol/nm (AF2 AmberRelaxation)
 DEFAULT_OMM_SEED: int = 0
 DEFAULT_OMM_TIMEOUT_SECONDS: float = 600.0
+DEFAULT_OMM_BUILD_TIMEOUT_SECONDS: float = 300.0
 
 _TRUTHY = ("1", "true", "yes", "on")
 _FALSY = ("0", "false", "f", "no", "n", "off")
+
+_OMM_RELAX_SOURCE_FILES: tuple[str, ...] = (
+    "relax_main.cu",
+    "pipeline.h",
+    "cleanup.h",
+    "minimize.h",
+    "violations.h",
+    "lbfgs_gpu.cuh",
+    "relax_gpu.cuh",
+    "relax.h",
+    "amber99sb.inc",
+    "af2_violations.inc",
+    "lbfgs/lbfgs.h",
+    "lbfgs/lbfgs.cpp",
+    "lbfgs/arithmetic_ansi.h",
+)
+
+_OMM_BUILD_THREAD_LOCK = threading.Lock()
 
 
 class OmmRelaxUnavailableError(RuntimeError):
@@ -63,9 +85,287 @@ def _repo_root() -> str:
     return str(pathlib.Path(__file__).resolve().parents[1])
 
 
+def _omm_relax_vendor_dir() -> str:
+    return os.path.join(_repo_root(), "third_party", "omm_relax")
+
+
 def default_omm_relax_binary_path() -> str:
     """Return the default vendored ``omm-relax`` binary path inside the repository."""
-    return os.path.join(_repo_root(), "third_party", "omm_relax", "bin", "omm-relax")
+    return os.path.join(_omm_relax_vendor_dir(), "bin", "omm-relax")
+
+
+def omm_relax_auto_build_enabled(auto_build: bool | None = None) -> bool:
+    """Return True when on-demand compilation of vendored ``omm-relax`` is enabled."""
+    if auto_build is not None:
+        return bool(auto_build)
+    raw = os.environ.get("BINDCRAFT_OMM_RELAX_AUTO_BUILD", "").strip()
+    if not raw:
+        raw = os.environ.get("FREEBINDCRAFT_OMM_RELAX_AUTO_BUILD", "").strip()
+    if not raw:
+        return True
+    return raw.lower() not in _FALSY
+
+
+def _parse_cuda_dir_version(path: str) -> tuple[int, ...]:
+    base = os.path.basename(os.path.dirname(os.path.dirname(path)))
+    m = re.search(r"cuda-(\d+(?:\.\d+)*)", base)
+    if not m:
+        return (0,)
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
+def _nvcc_has_cuda_headers(real_nvcc: str) -> bool:
+    """Return True when the toolkit root for ``real_nvcc`` provides ``cuda_runtime.h``."""
+    cuda_root = os.path.dirname(os.path.dirname(real_nvcc))
+    if os.path.isfile(os.path.join(cuda_root, "include", "cuda_runtime.h")):
+        return True
+    if cuda_root == "/usr" and os.path.isfile("/usr/include/cuda_runtime.h"):
+        return True
+    for header in glob.glob(os.path.join(cuda_root, "targets", "*", "include", "cuda_runtime.h")):
+        if os.path.isfile(header):
+            return True
+    return False
+
+
+def _resolve_valid_auto_nvcc(cand: str | None) -> str | None:
+    """Resolve symlinks on an auto-discovered ``nvcc`` candidate and verify its CUDA headers."""
+    if not cand or not _is_executable_file(cand):
+        return None
+    real_nvcc = os.path.realpath(cand)
+    if not _is_executable_file(real_nvcc):
+        return None
+    if not _nvcc_has_cuda_headers(real_nvcc):
+        return None
+    return real_nvcc
+
+
+def find_nvcc(explicit_nvcc: str | None = None) -> str | None:
+    """Locate an executable ``nvcc`` compiler or return ``None``.
+
+    Explicit ``explicit_nvcc`` / ``OMM_RELAX_NVCC`` values are honored strictly with no
+    fallback. Auto-discovery resolves symlinks and skips wrapper/stub ``nvcc`` binaries
+    whose toolkit root lacks ``cuda_runtime.h``.
+    """
+    req = explicit_nvcc if (explicit_nvcc is not None and str(explicit_nvcc).strip()) else os.environ.get("OMM_RELAX_NVCC", "").strip()
+    if req:
+        expanded = os.path.expanduser(str(req).strip())
+        if _is_executable_file(expanded):
+            return os.path.abspath(expanded)
+        found = shutil.which(expanded)
+        return os.path.abspath(found) if found and _is_executable_file(found) else None
+
+    for path_entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not path_entry:
+            continue
+        resolved = _resolve_valid_auto_nvcc(os.path.join(path_entry, "nvcc"))
+        if resolved is not None:
+            return resolved
+
+    cuda_search_root = os.environ.get("_OMM_RELAX_CUDA_SEARCH_ROOT", "").strip() or "/usr/local"
+    candidates: list[str] = []
+    for env_key in ("CONDA_PREFIX", "CUDA_HOME", "CUDA_PATH"):
+        base = os.environ.get(env_key, "").strip()
+        if base:
+            candidates.append(os.path.join(os.path.expanduser(base), "bin", "nvcc"))
+    candidates.append(os.path.join(cuda_search_root, "cuda", "bin", "nvcc"))
+    for cand in candidates:
+        resolved = _resolve_valid_auto_nvcc(cand)
+        if resolved is not None:
+            return resolved
+
+    versioned = [
+        p
+        for p in glob.glob(os.path.join(cuda_search_root, "cuda-*", "bin", "nvcc"))
+        if _is_executable_file(p)
+    ]
+    versioned.sort(key=_parse_cuda_dir_version, reverse=True)
+    for cand in versioned:
+        resolved = _resolve_valid_auto_nvcc(cand)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _omm_relax_sources_sha256(vendor_dir: str | None = None) -> str | None:
+    """Compute path-independent SHA-256 over vendored ``omm-relax`` sources (matches build script)."""
+    vdir = vendor_dir or _omm_relax_vendor_dir()
+    lines: list[str] = []
+    for rel in _OMM_RELAX_SOURCE_FILES:
+        fpath = os.path.join(vdir, rel)
+        if not os.path.isfile(fpath):
+            return None
+        lines.append(f"{rel} {_sha256_file(fpath)}\n")
+    return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
+
+
+def _read_omm_relax_meta(binary_path: str) -> dict[str, str]:
+    meta_path = f"{binary_path}.meta"
+    meta: dict[str, str] = {}
+    if not os.path.isfile(meta_path):
+        return meta
+    try:
+        with open(meta_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                meta[k.strip()] = v.strip()
+    except OSError:
+        return {}
+    return meta
+
+
+def _probe_visible_cuda_sm_caps() -> tuple[int, ...]:
+    """Return sorted visible NVIDIA GPU SM integers (e.g. ``(89,)``, ``(100,)``, ``(120,)``), or ``()``."""
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    selected_indices: list[int] | None = None
+    selected_uuids: list[str] | None = None
+    if cvd is not None:
+        raw = cvd.strip()
+        if raw.lower() in ("none", "nodevfiles", "-1"):
+            return ()
+        if raw:
+            parts = [p.strip() for p in raw.split(",") if p.strip()]
+            if parts and all(p.isdigit() for p in parts):
+                selected_indices = [int(p) for p in parts]
+            elif parts:
+                selected_uuids = parts
+
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return ()
+    try:
+        proc = subprocess.run(
+            [smi, "--query-gpu=uuid,compute_cap", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    if proc.returncode != 0:
+        return ()
+
+    rows: list[tuple[str, int]] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "," in line:
+            uuid_part, cap_part = line.rsplit(",", 1)
+            gpu_uuid = uuid_part.strip()
+            tok = cap_part.strip().replace(".", "")
+        else:
+            gpu_uuid = ""
+            tok = line.replace(".", "")
+        if tok.isdigit():
+            rows.append((gpu_uuid, int(tok)))
+
+    if selected_indices is not None:
+        filtered = [rows[idx][1] for idx in selected_indices if 0 <= idx < len(rows)]
+        return tuple(sorted(set(filtered)))
+    if selected_uuids is not None:
+        matched = [
+            cap
+            for gpu_uuid, cap in rows
+            if gpu_uuid and any(gpu_uuid == sel or gpu_uuid.startswith(sel) for sel in selected_uuids)
+        ]
+        return tuple(sorted(set(matched)))
+    return tuple(sorted(set(cap for _, cap in rows)))
+
+
+def omm_relax_binary_needs_build(binary_path: str | None = None) -> tuple[bool, str]:
+    """Return ``(needs_build, reason)`` for the vendored ``omm-relax`` binary."""
+    default_bin = os.path.abspath(default_omm_relax_binary_path())
+    path = os.path.abspath(binary_path) if binary_path else default_bin
+    if not _is_executable_file(path):
+        return True, "missing"
+    if path != default_bin:
+        return False, "custom_binary"
+
+    vdir = _omm_relax_vendor_dir()
+    meta = _read_omm_relax_meta(path)
+    cur_sha = _omm_relax_sources_sha256(vdir)
+    if cur_sha is not None:
+        recorded_sha = meta.get("sources_sha256", "")
+        if recorded_sha:
+            if recorded_sha != cur_sha:
+                return True, "sources_changed"
+        else:
+            try:
+                bin_mtime = os.path.getmtime(path)
+                for rel in _OMM_RELAX_SOURCE_FILES:
+                    if os.path.getmtime(os.path.join(vdir, rel)) > bin_mtime + 1e-3:
+                        return True, "sources_newer_than_binary"
+            except OSError:
+                pass
+
+    archs_raw = meta.get("archs", "").strip()
+    if archs_raw and archs_raw != "native":
+        compiled_sms = {int(tok.strip()) for tok in archs_raw.split(",") if tok.strip().isdigit()}
+        ptx_raw = meta.get("ptx_arch", "").strip()
+        ptx_arch = int(ptx_raw) if ptx_raw.isdigit() else None
+        if compiled_sms:
+            for sm in _probe_visible_cuda_sm_caps():
+                if sm in compiled_sms:
+                    continue
+                if ptx_arch is not None and sm >= ptx_arch:
+                    continue
+                return True, f"arch_mismatch(gpu=sm_{sm},built={archs_raw})"
+
+    return False, "up_to_date"
+
+
+def _is_writable_target_dir(dir_path: str) -> bool:
+    cur = os.path.abspath(dir_path)
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+    return os.path.isdir(cur) and os.access(cur, os.W_OK)
+
+
+@contextlib.contextmanager
+def _omm_relax_build_lock(lock_path: str, *, timeout: float = DEFAULT_OMM_BUILD_TIMEOUT_SECONDS):
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    with _OMM_BUILD_THREAD_LOCK:
+        try:
+            from filelock import FileLock
+        except ImportError:
+            FileLock = None
+
+        if FileLock is not None:
+            fl = FileLock(lock_path, timeout=timeout)
+            with fl:
+                yield
+            return
+
+        try:
+            import fcntl
+        except ImportError:
+            yield
+            return
+
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        deadline = time.monotonic() + float(timeout)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for omm-relax build lock {lock_path}")
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def resolve_omm_relax_binary(explicit_path: str | None = None) -> str | None:
@@ -96,27 +396,216 @@ def is_omm_relax_available(explicit_path: str | None = None) -> bool:
     return resolve_omm_relax_binary(explicit_path=explicit_path) is not None
 
 
-def require_omm_relax_binary(explicit_path: str | None = None) -> str:
-    """Return the resolved ``omm-relax`` binary path or fail fast with an actionable error."""
-    resolved = resolve_omm_relax_binary(explicit_path=explicit_path)
-    if resolved is not None:
-        return resolved
+def ensure_omm_relax_binary(
+    explicit_path: str | None = None,
+    *,
+    auto_build: bool | None = None,
+    timeout: float = DEFAULT_OMM_BUILD_TIMEOUT_SECONDS,
+) -> str:
+    """Ensure an executable, up-to-date ``omm-relax`` binary is ready, compiling on demand if needed.
 
-    env_bin = os.environ.get("BINDCRAFT_OMM_RELAX_BIN", "").strip()
-    if explicit_path is not None and str(explicit_path).strip():
-        where = f"explicit path {explicit_path!r}"
-    elif env_bin:
-        where = f"BINDCRAFT_OMM_RELAX_BIN={env_bin!r}"
-    else:
-        where = f"default path {default_omm_relax_binary_path()!r}"
-
+    Explicit overrides (``explicit_path`` or ``BINDCRAFT_OMM_RELAX_BIN``) never auto-build
+    or fall through. For the default vendored repository path, when the binary is missing,
+    out of date with ``third_party/omm_relax/`` sources, or incompatible with the visible
+    GPU architecture, FreeBindCraft compiles it under a process-safe lock when ``nvcc`` is
+    available (unless disabled via ``BINDCRAFT_OMM_RELAX_AUTO_BUILD=0``).
+    """
     strict_note = " (BINDCRAFT_STRICT_BACKEND=1)" if strict_backend_enabled() else ""
-    raise OmmRelaxUnavailableError(
-        f"Relax backend 'omm-cuda' requested{strict_note}, but no executable omm-relax binary "
-        f"was found at {where}. Build it on a CUDA host with "
-        "'bash third_party/omm_relax/build_omm_relax.sh' or set BINDCRAFT_OMM_RELAX_BIN. "
-        "FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
-    )
+    env_bin = os.environ.get("BINDCRAFT_OMM_RELAX_BIN", "").strip()
+    if (explicit_path is not None and str(explicit_path).strip()) or env_bin:
+        resolved = resolve_omm_relax_binary(explicit_path=explicit_path)
+        if resolved is not None:
+            return resolved
+        where = (
+            f"explicit path {explicit_path!r}"
+            if (explicit_path is not None and str(explicit_path).strip())
+            else f"BINDCRAFT_OMM_RELAX_BIN={env_bin!r}"
+        )
+        raise OmmRelaxUnavailableError(
+            f"Relax backend 'omm-cuda' requested{strict_note}, but no executable omm-relax binary "
+            f"was found at {where}. Build it on a CUDA host with "
+            "'bash third_party/omm_relax/build_omm_relax.sh' or set BINDCRAFT_OMM_RELAX_BIN. "
+            "FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
+        )
+
+    default_bin = default_omm_relax_binary_path()
+    needs_build, reason = omm_relax_binary_needs_build(default_bin)
+    if not needs_build:
+        return default_bin
+
+    exists_now = _is_executable_file(default_bin)
+    is_arch_mismatch = reason.startswith("arch_mismatch")
+
+    def _portable_arch_spec() -> str:
+        visible_sms = _probe_visible_cuda_sm_caps()
+        if visible_sms:
+            return f"portable,{','.join(str(sm) for sm in visible_sms)}"
+        return "portable"
+
+    if not omm_relax_auto_build_enabled(auto_build):
+        if exists_now and not is_arch_mismatch:
+            logging.getLogger(__name__).warning(
+                "omm-relax binary at %s needs rebuild (%s), but BINDCRAFT_OMM_RELAX_AUTO_BUILD is disabled; using existing binary.",
+                default_bin,
+                reason,
+            )
+            return default_bin
+        if exists_now and is_arch_mismatch:
+            arch_arg = _portable_arch_spec()
+            raise OmmRelaxUnavailableError(
+                f"Relax backend 'omm-cuda' requested{strict_note}, but existing omm-relax binary "
+                f"at {default_bin!r} is incompatible with the visible GPU ({reason}) and automatic "
+                "recompilation is disabled (BINDCRAFT_OMM_RELAX_AUTO_BUILD=0). Rebuild it on a CUDA "
+                f"host with 'bash third_party/omm_relax/build_omm_relax.sh --archs={arch_arg} --force' "
+                "or set BINDCRAFT_OMM_RELAX_BIN. FreeBindCraft will not silently substitute "
+                "tmol/openmm/pyrosetta."
+            )
+        raise OmmRelaxUnavailableError(
+            f"Relax backend 'omm-cuda' requested{strict_note}, but no executable omm-relax binary "
+            f"was found at default path {default_bin!r} and automatic compilation is disabled "
+            "(BINDCRAFT_OMM_RELAX_AUTO_BUILD=0). Build it on a CUDA host with "
+            "'bash third_party/omm_relax/build_omm_relax.sh' or set BINDCRAFT_OMM_RELAX_BIN. "
+            "FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
+        )
+
+    build_script = os.path.join(_omm_relax_vendor_dir(), "build_omm_relax.sh")
+    if not os.path.isfile(build_script):
+        if exists_now and not is_arch_mismatch:
+            return default_bin
+        if exists_now and is_arch_mismatch:
+            raise OmmRelaxUnavailableError(
+                f"Relax backend 'omm-cuda' requested{strict_note}, but existing omm-relax binary "
+                f"at {default_bin!r} is incompatible with the visible GPU ({reason}) and build "
+                f"script {build_script!r} is missing. Provide a compatible binary via "
+                "BINDCRAFT_OMM_RELAX_BIN. FreeBindCraft will not silently substitute "
+                "tmol/openmm/pyrosetta."
+            )
+        raise OmmRelaxUnavailableError(
+            f"Relax backend 'omm-cuda' requested{strict_note}, but neither {default_bin!r} "
+            f"nor build script {build_script!r} exists. "
+            "FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
+        )
+
+    nvcc_path = find_nvcc()
+    if nvcc_path is None:
+        if exists_now and not is_arch_mismatch:
+            logging.getLogger(__name__).warning(
+                "omm-relax binary at %s appears stale (%s), but usable nvcc was not found; continuing with existing binary.",
+                default_bin,
+                reason,
+            )
+            return default_bin
+        if exists_now and is_arch_mismatch:
+            arch_arg = _portable_arch_spec()
+            raise OmmRelaxUnavailableError(
+                f"Relax backend 'omm-cuda' requested{strict_note}, but existing omm-relax binary "
+                f"at {default_bin!r} is incompatible with the visible GPU ({reason}) and automatic "
+                "recompilation could not find a usable 'nvcc' (with cuda_runtime.h headers). "
+                "Rebuild it on a host with the CUDA toolkit using "
+                f"'bash third_party/omm_relax/build_omm_relax.sh --archs={arch_arg} --force' "
+                "(or set OMM_RELAX_NVCC / BINDCRAFT_OMM_RELAX_BIN). "
+                "FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
+            )
+        raise OmmRelaxUnavailableError(
+            f"Relax backend 'omm-cuda' requested{strict_note}, but no executable omm-relax binary "
+            f"was found at default path {default_bin!r} and automatic build could not find a usable "
+            "'nvcc' (with cuda_runtime.h headers) on PATH, CONDA_PREFIX, CUDA_HOME, or "
+            "/usr/local/cuda*. Install the CUDA toolkit (nvcc) and run "
+            "'bash third_party/omm_relax/build_omm_relax.sh' (or set OMM_RELAX_NVCC / "
+            "BINDCRAFT_OMM_RELAX_BIN). FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
+        )
+
+    target_dir = os.path.dirname(default_bin)
+    if not _is_writable_target_dir(target_dir):
+        if exists_now and not is_arch_mismatch:
+            logging.getLogger(__name__).warning(
+                "omm-relax binary at %s needs rebuild (%s), but %s is not writable; continuing with existing binary.",
+                default_bin,
+                reason,
+                target_dir,
+            )
+            return default_bin
+        if exists_now and is_arch_mismatch:
+            arch_arg = _portable_arch_spec()
+            raise OmmRelaxUnavailableError(
+                f"Relax backend 'omm-cuda' requested{strict_note}, but existing omm-relax binary "
+                f"at {default_bin!r} is incompatible with the visible GPU ({reason}) and target "
+                f"directory {target_dir!r} is not writable for automatic recompilation. Rebuild it "
+                f"into a writable path with 'bash third_party/omm_relax/build_omm_relax.sh "
+                f"--archs={arch_arg} --out=...' and set BINDCRAFT_OMM_RELAX_BIN. "
+                "FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
+            )
+        raise OmmRelaxUnavailableError(
+            f"Relax backend 'omm-cuda' requested{strict_note}, but {default_bin!r} is missing and "
+            f"target directory {target_dir!r} is not writable for automatic compilation. Build it "
+            "into a writable path with 'bash third_party/omm_relax/build_omm_relax.sh --out=...' "
+            "and set BINDCRAFT_OMM_RELAX_BIN. FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
+        )
+
+    lock_path = os.path.join(target_dir, ".omm_relax_build.lock")
+    try:
+        with _omm_relax_build_lock(lock_path, timeout=timeout):
+            needs_build, reason = omm_relax_binary_needs_build(default_bin)
+            if not needs_build:
+                return default_bin
+
+            cmd = ["bash", build_script, f"--nvcc={nvcc_path}", f"--out={default_bin}"]
+            if reason.startswith("arch_mismatch"):
+                cmd.append(f"--archs={_portable_arch_spec()}")
+            if reason != "missing":
+                cmd.append("--force")
+
+            print(
+                f"[omm-cuda] Compiling vendored omm-relax binary ({reason}) with {nvcc_path}...",
+                flush=True,
+            )
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=float(timeout),
+                check=False,
+            )
+            elapsed = time.monotonic() - t0
+            if proc.returncode != 0 or not _is_executable_file(default_bin):
+                detail = (proc.stderr or proc.stdout or "").strip()
+                if len(detail) > 600:
+                    detail = detail[-600:]
+                raise OmmRelaxUnavailableError(
+                    f"Relax backend 'omm-cuda' requested{strict_note}, and automatic compilation of "
+                    f"vendored omm-relax failed (exit={proc.returncode}): {detail or 'no output'}. "
+                    "Re-run 'bash third_party/omm_relax/build_omm_relax.sh' to diagnose. "
+                    "FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
+                )
+            still_needs, still_reason = omm_relax_binary_needs_build(default_bin)
+            if still_needs and still_reason.startswith("arch_mismatch"):
+                raise OmmRelaxUnavailableError(
+                    f"Relax backend 'omm-cuda' requested{strict_note}, and rebuilt omm-relax at "
+                    f"{default_bin!r} is still incompatible with the visible GPU ({still_reason}). "
+                    "Verify your CUDA toolkit supports this GPU architecture or set "
+                    "BINDCRAFT_OMM_RELAX_BIN. FreeBindCraft will not silently substitute "
+                    "tmol/openmm/pyrosetta."
+                )
+            print(f"[omm-cuda] Built omm-relax in {elapsed:.1f}s: {default_bin}", flush=True)
+            return default_bin
+    except OmmRelaxUnavailableError:
+        raise
+    except (TimeoutError, subprocess.TimeoutExpired, OSError) as exc:
+        raise OmmRelaxUnavailableError(
+            f"Relax backend 'omm-cuda' requested{strict_note}, and automatic compilation of "
+            f"vendored omm-relax failed: {exc}. "
+            "FreeBindCraft will not silently substitute tmol/openmm/pyrosetta."
+        ) from exc
+
+
+def require_omm_relax_binary(
+    explicit_path: str | None = None,
+    *,
+    auto_build: bool | None = None,
+) -> str:
+    """Return the resolved ``omm-relax`` binary path, auto-compiling if needed or failing fast."""
+    return ensure_omm_relax_binary(explicit_path=explicit_path, auto_build=auto_build)
 
 
 def resolve_relax_backend(

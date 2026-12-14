@@ -8,6 +8,17 @@ ARG WITH_PYROSETTA=false
 COPY . /src
 RUN if [ "${WITH_PYROSETTA}" != "true" ]; then rm -f /src/functions/DAlphaBall.gcc; fi
 
+# Pre-build the optional vendored CUDA Amber99SB relax binary (omm-relax) for sm_80-120 + PTX
+# without adding CUDA devel toolchains into the final runtime image.
+FROM nvidia/cuda:12.9.1-devel-ubuntu22.04 AS omm-builder
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends g++ && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /omm_build
+COPY third_party/omm_relax /omm_build
+RUN bash /omm_build/build_omm_relax.sh --archs=portable --force
+
 FROM nvidia/cuda:12.9.1-base-ubuntu22.04
 
 LABEL org.opencontainers.image.vendor="Ariax Bio, LLC"
@@ -55,6 +66,7 @@ RUN conda config --set channel_priority strict && \
 # Create workdir and copy project (without DAlphaBall.gcc in default PyRosetta-free layers)
 WORKDIR /app
 COPY --from=repo-src /src /app
+COPY --from=omm-builder /omm_build/bin/ /app/third_party/omm_relax/bin/
 
 # Ensure helper binaries are executable (also handled by installer)
 RUN chmod +x /app/functions/dssp || true && \
@@ -87,7 +99,7 @@ ENV PATH=${CONDA_DIR}/envs/BindCraft/bin:${CONDA_DIR}/bin:${PATH} \
 ENV OPENMM_PLATFORM_ORDER=CUDA \
     OPENMM_DEFAULT_PLATFORM=CUDA
 
-# Modal-compatible entrypoint that execs args
+# Pass-through entrypoint that execs args
 COPY docker-entrypoint.sh /usr/local/bin/bindcraft-entrypoint.sh
 RUN chmod +x /usr/local/bin/bindcraft-entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/bindcraft-entrypoint.sh"]

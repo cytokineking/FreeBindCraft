@@ -23,6 +23,7 @@ of PyTorch initialization.
 import atexit
 import collections
 import concurrent.futures
+import copy
 import importlib.util
 import inspect
 import json
@@ -52,9 +53,19 @@ from .logging_utils import vprint
 
 DEFAULT_TMOL_SCORE_BATCH_SIZE = 8
 DEFAULT_SCORE_ALT_THREADS = 4
+DEFAULT_TMOL_TIMEOUT_SECONDS = 600.0
 CUDA_ASYNC_TMOL_MIN_VRAM_GIB = 40.0
 CUDA_OMM_CONTEXT_HEADROOM_GIB = 0.5
 CUDA_TMOL_PREWARM_MIN_FREE_VRAM_GIB = 2.5
+CUDA_CROSS_TRAJ_MIN_FREE_VRAM_GIB = 3.0
+
+_STANDARD_AA_3 = frozenset({
+    "ALA", "ARG", "ASN", "ASP", "CYS",
+    "GLN", "GLU", "GLY", "HIS", "ILE",
+    "LEU", "LYS", "MET", "PHE", "PRO",
+    "SER", "THR", "TRP", "TYR", "VAL",
+})
+_CLEAN_PDB_PREFIXES = ("ATOM", "HETATM", "MODEL", "TER", "END", "LINK", "CONECT", "SSBOND")
 
 _TMOL_AVAILABILITY_CACHE = {}
 _PERSISTENT_WORKERS = {}
@@ -67,12 +78,57 @@ _CACHED_CUDA_TOTAL_VRAM_GIB = _CUDA_VRAM_CACHE_UNSET
 _CUDA_VRAM_CACHE_LOCK = threading.Lock()
 
 
+class _PublishRevocationFence:
+    """Per-job mutual-exclusion fence serializing output publication against cancellation/revocation."""
+
+    def __init__(self, *, abort_event=None, external_lock=None):
+        self._lock = external_lock if external_lock is not None else threading.Lock()
+        self._abort_event = abort_event
+        self._revoked = False
+
+    @property
+    def lock(self):
+        return self._lock
+
+    @property
+    def revoked(self) -> bool:
+        return self._revoked
+
+    def publish(self, publish_fn, *, label: str = ""):
+        """Run ``publish_fn()`` atomically under the fence iff not revoked or aborted."""
+        with self._lock:
+            if self._revoked or (self._abort_event is not None and self._abort_event.is_set()):
+                raise _TmolWorkerAbortedError(
+                    f"tmol relax aborted before publishing {label or 'output'}"
+                )
+            return publish_fn()
+
+    def revoke(self, *, timeout: float | None = None) -> bool:
+        """Atomically latch ``revoked=True`` under the fence so no future publish can execute."""
+        if self._abort_event is not None:
+            self._abort_event.set()
+        if timeout is None:
+            acquired = self._lock.acquire()
+        else:
+            acquired = self._lock.acquire(timeout=max(0.0, float(timeout)))
+        if not acquired:
+            return False
+        try:
+            self._revoked = True
+            return True
+        finally:
+            self._lock.release()
+
+
 class _JobWorkerTracker:
     """Thread-safe record of ``_PersistentTmolWorker`` instances bound to one async job."""
 
-    def __init__(self):
+    def __init__(self, *, abort_event=None, publish_fence=None):
         self._lock = threading.Lock()
         self._workers = []
+        self.job_token = object()
+        self.abort_event = abort_event
+        self.publish_fence = publish_fence
 
     def bind(self, worker):
         if worker is None:
@@ -101,6 +157,7 @@ class _PersistentTmolWorker:
         self._stderr_lines = collections.deque(maxlen=200)
         self._stderr_thread = None
         self._abort_gen = 0
+        self._active_job_token = None
         self._prewarming = False
         self._prewarm_dispatched = False
         self._shutdown_requested = False
@@ -261,20 +318,46 @@ class _PersistentTmolWorker:
             raise RuntimeError(f"Malformed tmol worker response: {resp!r}")
         return resp
 
-    def request(self, payload, timeout=None):
-        with self._lock:
-            start_gen = self._abort_gen
+    def request(self, payload, timeout=None, *, job_token=None, abort_event=None):
+        eff_timeout = _resolve_tmol_timeout(timeout)
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+        if abort_event is not None and abort_event.is_set():
+            raise _TmolWorkerAbortedError("tmol persistent worker request aborted before lock")
+        acquired = (
+            self._lock.acquire(timeout=eff_timeout)
+            if eff_timeout is not None
+            else self._lock.acquire()
+        )
+        if not acquired:
+            raise TimeoutError(
+                f"Timed out waiting {eff_timeout:.1f}s for tmol persistent worker request lock"
+            )
+        try:
+            if abort_event is not None and abort_event.is_set():
+                raise _TmolWorkerAbortedError("tmol persistent worker request aborted while queued")
+            with self._proc_lock:
+                self._active_job_token = job_token
+                start_gen = self._abort_gen
             last_exc = None
             for attempt in range(2):
+                if abort_event is not None and abort_event.is_set():
+                    raise _TmolWorkerAbortedError("tmol persistent worker aborted")
+                rem_timeout = None
+                if deadline is not None:
+                    rem_timeout = deadline - time.monotonic()
+                    if rem_timeout <= 0.0:
+                        raise TimeoutError(
+                            f"tmol persistent worker request exceeded timeout ({eff_timeout:.1f}s)"
+                        )
                 try:
-                    resp = self._send_once(payload, timeout)
+                    resp = self._send_once(payload, rem_timeout)
                     break
                 except TimeoutError:
                     # TimeoutError subclasses OSError in Python 3; fail immediately
                     # rather than waiting through a second full timeout.
                     raise
                 except (BrokenPipeError, EOFError, OSError) as exc:
-                    if self._abort_gen != start_gen:
+                    if self._abort_gen != start_gen or (abort_event is not None and abort_event.is_set()):
                         raise _TmolWorkerAbortedError("tmol persistent worker aborted") from exc
                     last_exc = exc
                     if attempt == 0:
@@ -287,6 +370,10 @@ class _PersistentTmolWorker:
                     raise RuntimeError(f"tmol persistent worker failed: {detail}") from exc
             else:
                 raise RuntimeError(f"tmol persistent worker failed: {last_exc}")
+        finally:
+            with self._proc_lock:
+                self._active_job_token = None
+            self._lock.release()
 
         if not resp.get("ok"):
             if logging.getLogger("functions").isEnabledFor(logging.DEBUG) and resp.get("traceback"):
@@ -329,9 +416,16 @@ class _PersistentTmolWorker:
             raise RuntimeError(resp.get("error") or "tmol worker warmup failed")
         return resp["result"]
 
-    def terminate_now(self):
-        """Force-terminate and reap an in-flight worker subprocess without blocking on ``_lock``."""
+    def terminate_now(self, *, expected_token=None):
+        """Force-terminate and reap an in-flight worker subprocess without blocking on ``_lock``.
+
+        When ``expected_token`` is supplied, only terminates if that exact request token
+        currently owns the active RPC (preventing an aborted queued job from killing
+        another job's active RPC).
+        """
         with self._proc_lock:
+            if expected_token is not None and self._active_job_token is not expected_token:
+                return
             self._abort_gen += 1
             proc = self._proc
         if proc is None:
@@ -393,7 +487,7 @@ def get_tmol_worker_pid():
         return worker.pid if worker is not None else None
 
 
-def _abort_persistent_workers(workers=None, *, worker_keys=None):
+def _abort_persistent_workers(workers=None, *, worker_keys=None, expected_token=None):
     """Force-terminate persistent tmol workers so interrupt teardown never hangs.
 
     When ``workers`` and/or ``worker_keys`` are supplied, terminates only those
@@ -418,7 +512,18 @@ def _abort_persistent_workers(workers=None, *, worker_keys=None):
                     if worker is not None and worker not in targets:
                         targets.append(worker)
     for worker in targets:
-        worker.terminate_now()
+        if expected_token is not None:
+            term_fn = worker.terminate_now
+            try:
+                accepts_tok = "expected_token" in inspect.signature(term_fn).parameters
+            except (TypeError, ValueError):
+                accepts_tok = False
+            if accepts_tok:
+                term_fn(expected_token=expected_token)
+            else:
+                term_fn()
+        else:
+            worker.terminate_now()
 
 
 def shutdown_tmol_worker():
@@ -441,6 +546,15 @@ def _tmol_no_fallback_enabled():
     return _env_truthy("BINDCRAFT_TMOL_NO_FALLBACK") or _env_truthy("BINDCRAFT_STRICT_BACKEND")
 
 
+def tmol_fused_relax_score_enabled():
+    """Return True when fused ``relax_and_score[_batch]`` RPC is enabled (default True)."""
+    raw = os.environ.get("FREEBINDCRAFT_TMOL_FUSED_RELAX_SCORE", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no", "disabled")
+
+
+_tmol_fused_relax_score_enabled = tmol_fused_relax_score_enabled
+
+
 def _resolve_tmol_device(device=None):
     spec = device if device is not None else os.environ.get("BINDCRAFT_TMOL_DEVICE", "").strip() or None
     if spec is None:
@@ -455,7 +569,7 @@ def _resolve_tmol_timeout(timeout=None):
     if timeout is None:
         raw = os.environ.get("BINDCRAFT_TMOL_TIMEOUT_SECONDS", "").strip()
         if not raw:
-            return None
+            return DEFAULT_TMOL_TIMEOUT_SECONDS
         try:
             value = float(raw)
         except ValueError as exc:
@@ -579,6 +693,80 @@ def _payload_to_cli_args(command, payload):
         if payload.get("device") is not None:
             args.extend(["--device", str(payload["device"])])
         return args
+    if command == "relax_and_score":
+        args = [
+            "relax-and-score",
+            "--input",
+            payload["input"],
+            "--output",
+            payload["output"],
+            "--num-repeats",
+            str(int(payload.get("num_repeats", 1))),
+            "--constraint-weight",
+            str(float(payload.get("constraint_weight", 1.0))),
+            "--binder-chain",
+            str(payload.get("binder_chain", "B")),
+            "--target-chain",
+            str(payload.get("target_chain", "A")),
+            "--hbond-cutoff",
+            str(float(payload.get("hbond_cutoff", -0.1))),
+            "--seed",
+            str(int(payload.get("seed", 0))),
+        ]
+        if not payload.get("constrain_coords", True):
+            args.append("--no-constrain-coords")
+        if not payload.get("pack_separated", True):
+            args.append("--no-pack-separated")
+        if payload.get("align_to_input"):
+            args.append("--align-to-input")
+        if payload.get("round_pdb_coords") is False:
+            args.append("--no-round-pdb-coords")
+        if payload.get("device") is not None:
+            args.extend(["--device", str(payload["device"])])
+        if payload.get("mps_offload") is False:
+            args.append("--no-mps-offload")
+        if payload.get("verbose"):
+            args.append("--verbose")
+        return args
+    if command == "relax_and_score_batch":
+        args = [
+            "relax-and-score-batch",
+            "--inputs",
+            *[str(p) for p in payload["inputs"]],
+            "--outputs",
+            *[str(p) for p in payload["outputs"]],
+            "--num-repeats",
+            str(int(payload.get("num_repeats", 1))),
+            "--constraint-weight",
+            str(float(payload.get("constraint_weight", 1.0))),
+            "--binder-chain",
+            str(payload.get("binder_chain", "B")),
+            "--target-chain",
+            str(payload.get("target_chain", "A")),
+            "--hbond-cutoff",
+            str(float(payload.get("hbond_cutoff", -0.1))),
+            "--seed",
+            str(int(payload.get("seed", 0))),
+            "--score-max-batch-size",
+            str(int(payload.get("score_max_batch_size", DEFAULT_TMOL_SCORE_BATCH_SIZE))),
+        ]
+        if not payload.get("constrain_coords", True):
+            args.append("--no-constrain-coords")
+        if not payload.get("pack_separated", True):
+            args.append("--no-pack-separated")
+        if payload.get("align_to_input"):
+            args.append("--align-to-input")
+        if payload.get("round_pdb_coords") is False:
+            args.append("--no-round-pdb-coords")
+        if payload.get("device") is not None:
+            args.extend(["--device", str(payload["device"])])
+        if payload.get("mps_offload") is False:
+            args.append("--no-mps-offload")
+        if payload.get("max_batch_size") is not None:
+            args.extend(["--max-batch-size", str(int(payload["max_batch_size"]))])
+        if payload.get("verbose"):
+            args.append("--verbose")
+        return args
     raise ValueError(f"Unknown worker command: {command!r}")
 
 
@@ -589,9 +777,19 @@ def _invoke_tmol_worker(command, payload, timeout=None, persistent=None):
     if _use_persistent_worker(persistent):
         worker = _get_persistent_worker(python_exe)
         tracker = getattr(_ASYNC_TMOL_JOB_TLS, "tracker", None)
+        job_token = getattr(tracker, "job_token", None) if tracker is not None else None
+        abort_ev = getattr(tracker, "abort_event", None) if tracker is not None else None
         if tracker is not None:
             tracker.bind(worker)
-        return worker.request({"cmd": command, **payload}, timeout=resolved_timeout)
+        try:
+            return worker.request(
+                {"cmd": command, **payload},
+                timeout=resolved_timeout,
+                job_token=job_token,
+                abort_event=abort_ev,
+            )
+        except TypeError:
+            return worker.request({"cmd": command, **payload}, timeout=resolved_timeout)
     return _run_tmol_worker_subprocess(
         _payload_to_cli_args(command, payload),
         tmol_python=python_exe,
@@ -706,6 +904,31 @@ def _run_tmol_worker_subprocess(worker_args, tmol_python=None, timeout=None):
 def _capture_residue_bfactors(pdb_file_path):
     """Record original per-residue B-factors (CA or first atom) keyed by (chain, residue_id)."""
     bfactors = {}
+    has_ca = set()
+    try:
+        with open(pdb_file_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("ENDMDL"):
+                    break
+                if not line.startswith("ATOM  ") or len(line) < 66:
+                    continue
+                resname = line[17:20].strip()
+                if resname not in _STANDARD_AA_3:
+                    continue
+                chain_id = line[21:22]
+                resseq = int(line[22:26])
+                icode = line[26:27]
+                key = (chain_id, (" ", resseq, icode))
+                atom_name = line[12:16].strip()
+                if atom_name == "CA":
+                    bfactors[key] = float(line[60:66])
+                    has_ca.add(key)
+                elif key not in has_ca and key not in bfactors:
+                    bfactors[key] = float(line[60:66])
+        if bfactors:
+            return bfactors
+    except Exception:
+        bfactors = {}
     parser = PDBParser(QUIET=True)
     try:
         structure = parser.get_structure("original", pdb_file_path)
@@ -720,6 +943,33 @@ def _capture_residue_bfactors(pdb_file_path):
     except Exception:
         return {}
     return bfactors
+
+
+def _fast_restore_bfactors_and_clean(pdb_file_path, bfactors):
+    """Single-pass PDB clean + B-factor restore preserving coordinate columns byte-for-byte."""
+    try:
+        with open(pdb_file_path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+        out_lines = []
+        for line in lines:
+            if not line.startswith(_CLEAN_PDB_PREFIXES):
+                continue
+            if bfactors and line.startswith("ATOM  ") and len(line) >= 66:
+                chain_id = line[21:22]
+                resseq = int(line[22:26])
+                icode = line[26:27]
+                val = bfactors.get((chain_id, (" ", resseq, icode)))
+                if val is not None:
+                    bf_str = f"{val:6.2f}"
+                    if len(bf_str) != 6:
+                        raise ValueError(f"B-factor {val!r} overflows PDB width")
+                    line = line[:60] + bf_str + line[66:]
+            out_lines.append(line)
+        with open(pdb_file_path, "w", encoding="utf-8") as fh:
+            fh.writelines(out_lines)
+        return True
+    except Exception:
+        return False
 
 
 def _restore_residue_bfactors(pdb_file_path, bfactors):
@@ -779,7 +1029,7 @@ def _prepare_single_relax_item(src_pdb, dst_pdb):
     }
 
 
-def _finalize_single_relax_item(item):
+def _finalize_single_relax_item(item, *, already_aligned=False):
     """Validate, re-concatenate, align, restore B-factors, clean, and move relaxed PDB."""
     work_out = item["work_out"]
     if not work_out or not os.path.isfile(work_out) or os.path.getsize(work_out) == 0:
@@ -793,11 +1043,31 @@ def _finalize_single_relax_item(item):
             work_out, src_chains, dest_chain_id=dest_chain, output_path=work_out
         )
 
-    biopython_align_all_ca(item["src_pdb"], work_out)
-    _restore_residue_bfactors(work_out, item["original_bfactors"])
-    clean_pdb(work_out)
-    shutil.move(work_out, item["dst_pdb"])
-    item["work_out"] = None
+    if already_aligned:
+        if not _fast_restore_bfactors_and_clean(work_out, item["original_bfactors"]):
+            _restore_residue_bfactors(work_out, item["original_bfactors"])
+            clean_pdb(work_out)
+    else:
+        biopython_align_all_ca(item["src_pdb"], work_out)
+        if not _fast_restore_bfactors_and_clean(work_out, item["original_bfactors"]):
+            _restore_residue_bfactors(work_out, item["original_bfactors"])
+            clean_pdb(work_out)
+    tracker = getattr(_ASYNC_TMOL_JOB_TLS, "tracker", None)
+    publish_fence = getattr(tracker, "publish_fence", None) if tracker is not None else None
+    if publish_fence is not None:
+        def _publish_move():
+            shutil.move(work_out, item["dst_pdb"])
+            item["work_out"] = None
+
+        publish_fence.publish(_publish_move, label=item["basename"])
+    else:
+        abort_ev = getattr(tracker, "abort_event", None) if tracker is not None else None
+        if abort_ev is not None and abort_ev.is_set():
+            raise _TmolWorkerAbortedError(
+                f"tmol relax aborted before publishing {item['basename']}"
+            )
+        shutil.move(work_out, item["dst_pdb"])
+        item["work_out"] = None
 
 
 def _cleanup_relax_item(item):
@@ -988,6 +1258,7 @@ def tmol_relax_batch(
         f"(subprocess={use_subprocess})"
     )
     items = []
+    published_any = False
     try:
         for src, dst in pairs:
             items.append(_prepare_single_relax_item(src, dst))
@@ -1558,6 +1829,505 @@ def tmol_score_interface_batch_subprocess(pdb_files, binder_chain="B", **kwargs)
     )
 
 
+def tmol_relax_and_score(
+    pdb_file_path,
+    output_pdb_path,
+    *,
+    binder_chain="B",
+    target_chain="A",
+    sasa_engine="auto",
+    use_subprocess=True,
+    fallback_to_openmm=None,
+    fallback_to_alt=None,
+    num_repeats=1,
+    constrain_coords=True,
+    constraint_weight=1.0,
+    pack_separated=True,
+    hbond_energy_cutoff=-0.1,
+    timeout=None,
+    device=None,
+    seed=0,
+    perf_report=None,
+    persistent=None,
+    mps_offload=None,
+):
+    """Fused single-structure tmol FastRelax + interface scoring in one worker RPC.
+
+    Aligns to input CA coordinates and applies exact PDB ``%8.3f`` rounding inside
+    the worker before writing ``output_pdb_path`` and scoring the in-memory
+    ``PoseStack`` directly, eliminating a second RPC round-trip, disk re-read,
+    PoseStack rebuild, and redundant Biopython PDB parse/write passes while
+    preserving exact 0.00 REU score parity with the written PDB.
+    """
+    t0 = time.time()
+    allow_relax_fallback = (
+        (not _tmol_no_fallback_enabled())
+        if fallback_to_openmm is None
+        else bool(fallback_to_openmm)
+    )
+    allow_score_fallback = (
+        (not _tmol_no_fallback_enabled())
+        if fallback_to_alt is None
+        else bool(fallback_to_alt)
+    )
+    resolved_device = _resolve_tmol_device(device)
+    resolved_timeout = _resolve_tmol_timeout(timeout)
+    src_pdb = os.path.abspath(pdb_file_path)
+    dst_pdb = os.path.abspath(output_pdb_path)
+    basename = os.path.basename(src_pdb)
+
+    item = None
+    published = False
+    try:
+        item = _prepare_single_relax_item(src_pdb, dst_pdb)
+        # Multi-chain targets requiring post-relax chain re-concatenation must be scored
+        # on the canonical post-chain-restore PDB rather than pre-restore worker chains.
+        if item["reconcat_spec"] is not None:
+            _cleanup_relax_item(item)
+            item = None
+            relax_meta = tmol_relax(
+                src_pdb,
+                dst_pdb,
+                use_subprocess=use_subprocess,
+                fallback_to_openmm=allow_relax_fallback,
+                num_repeats=num_repeats,
+                constrain_coords=constrain_coords,
+                constraint_weight=constraint_weight,
+                timeout=resolved_timeout,
+                device=resolved_device,
+                perf_report=perf_report,
+                persistent=persistent,
+                mps_offload=mps_offload,
+            )
+            score_tuple = tmol_score_interface(
+                dst_pdb,
+                binder_chain=binder_chain,
+                target_chain=target_chain,
+                sasa_engine=sasa_engine,
+                use_subprocess=use_subprocess,
+                fallback_to_alt=allow_score_fallback,
+                pack_separated=pack_separated,
+                hbond_energy_cutoff=hbond_energy_cutoff,
+                timeout=resolved_timeout,
+                device=resolved_device,
+                seed=seed,
+                persistent=persistent,
+                mps_offload=mps_offload,
+            )
+            return relax_meta, score_tuple
+        if use_subprocess:
+            payload = {
+                "input": item["work_in"],
+                "output": item["work_out"],
+                "num_repeats": int(num_repeats),
+                "constrain_coords": bool(constrain_coords),
+                "constraint_weight": float(constraint_weight),
+                "binder_chain": str(binder_chain),
+                "target_chain": str(target_chain),
+                "pack_separated": bool(pack_separated),
+                "hbond_cutoff": float(hbond_energy_cutoff),
+                "seed": int(seed),
+                "align_to_input": True,
+                "round_pdb_coords": True,
+                "device": resolved_device,
+                "verbose": logging.getLogger("functions").isEnabledFor(logging.DEBUG),
+            }
+            if mps_offload is not None:
+                payload["mps_offload"] = bool(mps_offload)
+            fused = _invoke_tmol_worker(
+                "relax_and_score", payload, timeout=resolved_timeout, persistent=persistent
+            )
+        else:
+            from . import tmol_worker
+
+            fused = tmol_worker.run_tmol_relax_and_score(
+                item["work_in"],
+                item["work_out"],
+                num_repeats=num_repeats,
+                constrain_coords=constrain_coords,
+                constraint_weight=constraint_weight,
+                binder_chain=binder_chain,
+                target_chain=target_chain,
+                pack_separated=pack_separated,
+                hbond_energy_cutoff=hbond_energy_cutoff,
+                seed=seed,
+                align_to_input=True,
+                round_pdb_coords=True,
+                device=resolved_device,
+                verbose=logging.getLogger("functions").isEnabledFor(logging.DEBUG),
+                mps_offload=mps_offload,
+            )
+
+        _verify_tmol_device(fused, resolved_device)
+        relax_meta = fused["relax"]
+        tmol_score_res = fused["score"]
+        _verify_tmol_device(relax_meta, resolved_device)
+        _verify_tmol_device(tmol_score_res, resolved_device)
+
+        _finalize_single_relax_item(item, already_aligned=bool(fused.get("aligned_to_input", True)))
+        published = True
+        t_alt0 = time.monotonic()
+        interface_scores, interface_AA, interface_residues_pdb_ids_str = (
+            alt.pr_alternative_score_interface(
+                dst_pdb,
+                binder_chain=binder_chain,
+                target_chain=target_chain,
+                sasa_engine=sasa_engine,
+            )
+        )
+        alt_score_s = time.monotonic() - t_alt0
+        _merge_tmol_score_result(interface_scores, tmol_score_res)
+
+        elapsed = time.time() - t0
+        worker_score_s = float(fused.get("score_seconds", 0.0))
+        relax_meta = dict(relax_meta)
+        relax_meta["tmol_score_seconds"] = worker_score_s
+        relax_meta["alt_score_seconds"] = alt_score_s
+        relax_meta["score_seconds"] = worker_score_s + alt_score_s
+        if isinstance(perf_report, dict):
+            perf_report.update(relax_meta)
+            perf_report["total_seconds"] = elapsed
+            perf_report["fused_relax_score"] = True
+            perf_report["used_fallback"] = False
+        vprint(
+            f"[tmol-RelaxScore] Completed {basename} in {elapsed:.2f}s "
+            f"(dG={interface_scores['interface_dG']}, binder_score={interface_scores['binder_score']})"
+        )
+        return relax_meta, (interface_scores, interface_AA, interface_residues_pdb_ids_str)
+    except _TmolWorkerAbortedError:
+        raise
+    except Exception as exc:
+        if item is not None:
+            _cleanup_relax_item(item)
+            item = None
+        if published or not (allow_relax_fallback or allow_score_fallback):
+            raise
+        vprint(
+            f"[tmol-RelaxScore] WARN: fused relax+score failed for {basename} ({exc}); "
+            "falling back to separate relax + score."
+        )
+        relax_meta = tmol_relax(
+            src_pdb,
+            dst_pdb,
+            use_subprocess=use_subprocess,
+            fallback_to_openmm=allow_relax_fallback,
+            num_repeats=num_repeats,
+            constrain_coords=constrain_coords,
+            constraint_weight=constraint_weight,
+            timeout=resolved_timeout,
+            device=resolved_device,
+            perf_report=perf_report,
+            persistent=persistent,
+            mps_offload=mps_offload,
+        )
+        score_tuple = tmol_score_interface(
+            dst_pdb,
+            binder_chain=binder_chain,
+            target_chain=target_chain,
+            sasa_engine=sasa_engine,
+            use_subprocess=use_subprocess,
+            fallback_to_alt=allow_score_fallback,
+            pack_separated=pack_separated,
+            hbond_energy_cutoff=hbond_energy_cutoff,
+            timeout=resolved_timeout,
+            device=resolved_device,
+            seed=seed,
+            persistent=persistent,
+            mps_offload=mps_offload,
+        )
+        return relax_meta, score_tuple
+    finally:
+        if item is not None:
+            _cleanup_relax_item(item)
+
+
+def tmol_relax_and_score_subprocess(pdb_file_path, output_pdb_path, **kwargs):
+    """Run ``tmol_relax_and_score`` inside the isolated tmol worker subprocess."""
+    kwargs.pop("use_subprocess", None)
+    return tmol_relax_and_score(
+        pdb_file_path, output_pdb_path, use_subprocess=True, **kwargs
+    )
+
+
+def tmol_relax_and_score_batch(
+    pdb_pairs,
+    *,
+    binder_chain="B",
+    target_chain="A",
+    sasa_engine="auto",
+    use_subprocess=True,
+    fallback_to_openmm=None,
+    fallback_to_alt=None,
+    num_repeats=1,
+    constrain_coords=True,
+    constraint_weight=1.0,
+    pack_separated=True,
+    hbond_energy_cutoff=-0.1,
+    timeout=None,
+    device=None,
+    seed=0,
+    perf_report=None,
+    persistent=None,
+    mps_offload=None,
+    max_batch_size=None,
+    score_max_batch_size=DEFAULT_TMOL_SCORE_BATCH_SIZE,
+    alt_threads=None,
+):
+    """Fused batched tmol FastRelax + interface scoring in one worker RPC."""
+    pairs = [(os.path.abspath(src), os.path.abspath(dst)) for src, dst in pdb_pairs]
+    if not pairs:
+        return {}, []
+    if max_batch_size is not None and int(max_batch_size) < 1:
+        raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size!r}")
+    if len(pairs) == 1:
+        r_meta, s_tup = tmol_relax_and_score(
+            pairs[0][0],
+            pairs[0][1],
+            binder_chain=binder_chain,
+            target_chain=target_chain,
+            sasa_engine=sasa_engine,
+            use_subprocess=use_subprocess,
+            fallback_to_openmm=fallback_to_openmm,
+            fallback_to_alt=fallback_to_alt,
+            num_repeats=num_repeats,
+            constrain_coords=constrain_coords,
+            constraint_weight=constraint_weight,
+            pack_separated=pack_separated,
+            hbond_energy_cutoff=hbond_energy_cutoff,
+            timeout=timeout,
+            device=device,
+            seed=seed,
+            perf_report=perf_report,
+            persistent=persistent,
+            mps_offload=mps_offload,
+        )
+        return r_meta, [s_tup]
+
+    t0 = time.time()
+    allow_relax_fallback = (
+        (not _tmol_no_fallback_enabled())
+        if fallback_to_openmm is None
+        else bool(fallback_to_openmm)
+    )
+    allow_score_fallback = (
+        (not _tmol_no_fallback_enabled())
+        if fallback_to_alt is None
+        else bool(fallback_to_alt)
+    )
+    resolved_device = _resolve_tmol_device(device)
+    resolved_timeout = _resolve_tmol_timeout(timeout)
+    score_chunk_limit = max(1, int(score_max_batch_size))
+
+    items = []
+    published_any = False
+    try:
+        for src, dst in pairs:
+            items.append(_prepare_single_relax_item(src, dst))
+        if any(it["reconcat_spec"] is not None for it in items):
+            for it in items:
+                _cleanup_relax_item(it)
+            items = []
+            relax_meta = tmol_relax_batch(
+                pairs,
+                use_subprocess=use_subprocess,
+                fallback_to_openmm=allow_relax_fallback,
+                num_repeats=num_repeats,
+                constrain_coords=constrain_coords,
+                constraint_weight=constraint_weight,
+                timeout=resolved_timeout,
+                device=resolved_device,
+                perf_report=perf_report,
+                persistent=persistent,
+                mps_offload=mps_offload,
+                max_batch_size=max_batch_size,
+            )
+            dst_paths = [dst for _src, dst in pairs]
+            score_list = tmol_score_interface_batch(
+                dst_paths,
+                binder_chain=binder_chain,
+                target_chain=target_chain,
+                sasa_engine=sasa_engine,
+                use_subprocess=use_subprocess,
+                fallback_to_alt=allow_score_fallback,
+                pack_separated=pack_separated,
+                hbond_energy_cutoff=hbond_energy_cutoff,
+                timeout=resolved_timeout,
+                device=resolved_device,
+                seed=seed,
+                persistent=persistent,
+                max_batch_size=score_chunk_limit,
+                mps_offload=mps_offload,
+                alt_threads=alt_threads,
+            )
+            return relax_meta, score_list
+        inputs = [item["work_in"] for item in items]
+        outputs = [item["work_out"] for item in items]
+
+        if use_subprocess:
+            payload = {
+                "inputs": inputs,
+                "outputs": outputs,
+                "num_repeats": int(num_repeats),
+                "constrain_coords": bool(constrain_coords),
+                "constraint_weight": float(constraint_weight),
+                "binder_chain": str(binder_chain),
+                "target_chain": str(target_chain),
+                "pack_separated": bool(pack_separated),
+                "hbond_cutoff": float(hbond_energy_cutoff),
+                "seed": int(seed),
+                "align_to_input": True,
+                "round_pdb_coords": True,
+                "device": resolved_device,
+                "score_max_batch_size": score_chunk_limit,
+                "verbose": logging.getLogger("functions").isEnabledFor(logging.DEBUG),
+            }
+            if mps_offload is not None:
+                payload["mps_offload"] = bool(mps_offload)
+            if max_batch_size is not None:
+                payload["max_batch_size"] = int(max_batch_size)
+            fused = _invoke_tmol_worker(
+                "relax_and_score_batch",
+                payload,
+                timeout=resolved_timeout,
+                persistent=persistent,
+            )
+        else:
+            from . import tmol_worker
+
+            fused = tmol_worker.run_tmol_relax_and_score_batch(
+                inputs,
+                outputs,
+                num_repeats=num_repeats,
+                constrain_coords=constrain_coords,
+                constraint_weight=constraint_weight,
+                binder_chain=binder_chain,
+                target_chain=target_chain,
+                pack_separated=pack_separated,
+                hbond_energy_cutoff=hbond_energy_cutoff,
+                seed=seed,
+                align_to_input=True,
+                round_pdb_coords=True,
+                device=resolved_device,
+                verbose=logging.getLogger("functions").isEnabledFor(logging.DEBUG),
+                mps_offload=mps_offload,
+                max_batch_size=max_batch_size,
+                score_max_batch_size=score_chunk_limit,
+            )
+
+        _verify_tmol_device(fused, resolved_device)
+        relax_meta = fused["relax"]
+        score_meta = fused["score"]
+        _verify_tmol_device(relax_meta, resolved_device)
+        _verify_tmol_device(score_meta, resolved_device)
+        tmol_items = score_meta.get("results")
+        if not isinstance(tmol_items, list) or len(tmol_items) != len(pairs):
+            raise RuntimeError(
+                f"tmol relax_and_score_batch returned invalid score result count for {len(pairs)} inputs"
+            )
+
+        already_aligned = bool(fused.get("aligned_to_input", True))
+        dst_paths = []
+        for item in items:
+            _finalize_single_relax_item(item, already_aligned=already_aligned)
+            published_any = True
+            dst_paths.append(item["dst_pdb"])
+
+        t_alt0 = time.monotonic()
+        alt_results = _score_alt_interfaces_parallel(
+            dst_paths,
+            binder_chain=binder_chain,
+            target_chain=target_chain,
+            sasa_engine=sasa_engine,
+            alt_threads=alt_threads,
+        )
+        alt_score_s = time.monotonic() - t_alt0
+        merged = []
+        for (scores, iface_aa, iface_res), item_res in zip(alt_results, tmol_items):
+            _verify_tmol_device(item_res, resolved_device)
+            _merge_tmol_score_result(scores, item_res)
+            merged.append((scores, iface_aa, iface_res))
+
+        elapsed = time.time() - t0
+        worker_score_s = float(fused.get("score_seconds", 0.0))
+        relax_meta = dict(relax_meta)
+        relax_meta["tmol_score_seconds"] = worker_score_s
+        relax_meta["alt_score_seconds"] = alt_score_s
+        relax_meta["score_seconds"] = worker_score_s + alt_score_s
+        if isinstance(perf_report, dict):
+            perf_report.update(relax_meta)
+            perf_report["total_seconds"] = elapsed
+            perf_report["fused_relax_score"] = True
+            perf_report["used_fallback"] = False
+        vprint(
+            f"[tmol-RelaxScoreBatch] Completed {len(pairs)} structures in {elapsed:.2f}s "
+            f"(device={fused.get('device')}, mps_offload={fused.get('mps_offload')})"
+        )
+        return relax_meta, merged
+    except _TmolWorkerAbortedError:
+        for item in items:
+            _cleanup_relax_item(item)
+        items = []
+        raise
+    except Exception as exc:
+        for item in items:
+            _cleanup_relax_item(item)
+        items = []
+        if published_any or not (allow_relax_fallback or allow_score_fallback):
+            raise
+        vprint(
+            f"[tmol-RelaxScoreBatch] WARN: fused batch relax+score failed ({exc}); "
+            "falling back to separate relax_batch + score_batch."
+        )
+        relax_meta = tmol_relax_batch(
+            pairs,
+            use_subprocess=use_subprocess,
+            fallback_to_openmm=allow_relax_fallback,
+            num_repeats=num_repeats,
+            constrain_coords=constrain_coords,
+            constraint_weight=constraint_weight,
+            timeout=resolved_timeout,
+            device=resolved_device,
+            perf_report=perf_report,
+            persistent=persistent,
+            mps_offload=mps_offload,
+            max_batch_size=max_batch_size,
+        )
+        dst_paths = [dst for _src, dst in pairs]
+        score_list = tmol_score_interface_batch(
+            dst_paths,
+            binder_chain=binder_chain,
+            target_chain=target_chain,
+            sasa_engine=sasa_engine,
+            use_subprocess=use_subprocess,
+            fallback_to_alt=allow_score_fallback,
+            pack_separated=pack_separated,
+            hbond_energy_cutoff=hbond_energy_cutoff,
+            timeout=resolved_timeout,
+            device=resolved_device,
+            seed=seed,
+            persistent=persistent,
+            max_batch_size=score_chunk_limit,
+            mps_offload=mps_offload,
+            alt_threads=alt_threads,
+        )
+        return relax_meta, score_list
+    finally:
+        for item in items:
+            _cleanup_relax_item(item)
+
+
+def tmol_relax_and_score_batch_subprocess(pdb_pairs, **kwargs):
+    """Run ``tmol_relax_and_score_batch`` inside the isolated tmol worker subprocess."""
+    kwargs.pop("use_subprocess", None)
+    return tmol_relax_and_score_batch(pdb_pairs, use_subprocess=True, **kwargs)
+
+
+_CANONICAL_TMOL_RELAX = tmol_relax
+_CANONICAL_TMOL_RELAX_BATCH = tmol_relax_batch
+_CANONICAL_TMOL_SCORE_INTERFACE = tmol_score_interface
+_CANONICAL_TMOL_SCORE_INTERFACE_BATCH = tmol_score_interface_batch
+
+
 def _is_apple_silicon():
     return sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
 
@@ -1692,35 +2462,65 @@ def _omm_cuda_context_active(relax_backend=None):
     return False
 
 
+def _is_nvidia_mps_active():
+    """Return True when NVIDIA CUDA MPS packing is active (never True on Apple Silicon)."""
+    if _is_apple_silicon():
+        return False
+    try:
+        from . import contracts
+
+        return bool(contracts.is_nvidia_mps_active())
+    except Exception:
+        return bool(
+            os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "").strip()
+            or os.environ.get("CUDA_MPS_LOG_DIRECTORY", "").strip()
+        )
+
+
 def async_tmol_enabled(
     *,
     workers_per_gpu=None,
     cuda_vram_gib=None,
+    cuda_free_vram_gib=None,
+    check_free_vram=False,
     relax_backend=None,
     extra_vram_headroom_gib=None,
+    mps_active=None,
 ):
     """Return whether async ``tmol`` overlap should be enabled for the current runtime.
 
     Precedence:
-    1. Explicit ``FREEBINDCRAFT_ASYNC_TMOL`` (``1/true/on`` or ``0/false/off``) is authoritative.
-    2. Auto mode (unset or ``auto``):
-       - Enabled on Apple Silicon (proven 0 pageouts / contention).
-       - Enabled on single-worker (``workers_per_gpu == 1``) CUDA GPUs with ``>= 40 GiB`` VRAM
-         (plus ``+0.5 GiB`` persistent ``omm-cuda`` context headroom when ``omm-cuda`` is active).
-       - Disabled (synchronous) on packed multi-worker CUDA (``k >= 2``) or ``< 40 GiB`` / unknown VRAM.
+    1. Explicit ``FREEBINDCRAFT_ASYNC_TMOL=0/false/off`` disables async overlap.
+    2. Positive NVIDIA MPS exclusion: disabled whenever NVIDIA CUDA MPS packing is active.
+    3. Verified single-worker tenancy: disabled whenever ``workers_per_gpu != 1`` (even when
+       ``FREEBINDCRAFT_ASYNC_TMOL=1`` is explicitly set).
+    4. Enabled on Apple Silicon (proven 0 pageouts / contention).
+    5. On CUDA, requires ``>= 40 GiB`` total VRAM (plus ``+0.5 GiB`` for ``omm-cuda``) and,
+       when ``check_free_vram=True`` or ``cuda_free_vram_gib`` is provided, fresh live free
+       VRAM headroom (``>= 3.0 GiB`` + ``omm-cuda`` headroom), failing closed unless
+       ``FREEBINDCRAFT_ASYNC_TMOL_UNSAFE_OVERRIDE=1`` is explicitly opted into.
     """
     raw = os.environ.get("FREEBINDCRAFT_ASYNC_TMOL", "").strip().lower()
-    if raw in ("1", "true", "yes", "on", "enabled"):
-        return True
     if raw in ("0", "false", "off", "no", "disabled"):
+        return False
+
+    mps_on = _is_nvidia_mps_active() if mps_active is None else bool(mps_active)
+    if mps_on:
+        return False
+
+    k_workers = _detect_workers_per_gpu() if workers_per_gpu is None else int(workers_per_gpu)
+    if k_workers != 1:
         return False
 
     if _is_apple_silicon():
         return True
 
-    k_workers = _detect_workers_per_gpu() if workers_per_gpu is None else int(workers_per_gpu)
-    if k_workers != 1:
-        return False
+    unsafe_override = (
+        os.environ.get("FREEBINDCRAFT_ASYNC_TMOL_UNSAFE_OVERRIDE", "").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    if raw in ("1", "true", "yes", "on", "enabled") and unsafe_override:
+        return True
 
     vram_gib = _query_cuda_vram_gib() if cuda_vram_gib is None else cuda_vram_gib
     if vram_gib is None:
@@ -1733,7 +2533,272 @@ def async_tmol_enabled(
         headroom = CUDA_OMM_CONTEXT_HEADROOM_GIB if _omm_cuda_context_active(relax_backend) else 0.0
     else:
         headroom = max(0.0, float(extra_vram_headroom_gib))
-    return math.isfinite(vram_val) and vram_val >= (CUDA_ASYNC_TMOL_MIN_VRAM_GIB + headroom)
+    if not (math.isfinite(vram_val) and vram_val >= (CUDA_ASYNC_TMOL_MIN_VRAM_GIB + headroom)):
+        return False
+
+    if check_free_vram or cuda_free_vram_gib is not None:
+        free_gib = _probe_cuda_free_vram_gib() if cuda_free_vram_gib is None else cuda_free_vram_gib
+        if free_gib is None:
+            return False
+        try:
+            free_val = float(free_gib)
+        except (TypeError, ValueError):
+            return False
+        min_free = CUDA_CROSS_TRAJ_MIN_FREE_VRAM_GIB + headroom
+        if not (math.isfinite(free_val) and free_val >= min_free):
+            return False
+
+    return True
+
+
+def async_tmol_cross_traj_enabled(
+    *,
+    workers_per_gpu=None,
+    cuda_vram_gib=None,
+    cuda_free_vram_gib=None,
+    relax_backend=None,
+    mps_active=None,
+):
+    """Return whether bounded 1-deep cross-candidate / cross-trajectory async tmol overlap is enabled.
+
+    Precedence:
+    1. Explicit ``FREEBINDCRAFT_ASYNC_TMOL_CROSS_TRAJ=0/false/off`` disables overlap.
+    2. Requires ``async_tmol_enabled(...)``, single-worker GPU residency
+       (``workers_per_gpu == 1``), and NO active NVIDIA MPS daemon.
+    3. On Apple Silicon, enabled (both auto and explicit ``1``).
+    4. On CUDA, requires ``>= 40 GiB`` total VRAM and fresh live free VRAM headroom
+       (``>= 3.0 GiB``, +0.5 GiB when ``omm-cuda`` is active) even when explicitly opted in.
+    """
+    raw = os.environ.get("FREEBINDCRAFT_ASYNC_TMOL_CROSS_TRAJ", "").strip().lower()
+    if raw in ("0", "false", "off", "no", "disabled"):
+        return False
+
+    mps_on = _is_nvidia_mps_active() if mps_active is None else bool(mps_active)
+    if mps_on:
+        return False
+
+    k_workers = _detect_workers_per_gpu() if workers_per_gpu is None else int(workers_per_gpu)
+    if k_workers != 1:
+        return False
+
+    if not async_tmol_enabled(
+        workers_per_gpu=k_workers,
+        cuda_vram_gib=cuda_vram_gib,
+        relax_backend=relax_backend,
+        mps_active=mps_on,
+    ):
+        return False
+
+    if _is_apple_silicon():
+        return True
+
+    vram_gib = _query_cuda_vram_gib() if cuda_vram_gib is None else cuda_vram_gib
+    if vram_gib is None:
+        return False
+    try:
+        vram_val = float(vram_gib)
+    except (TypeError, ValueError):
+        return False
+    headroom = CUDA_OMM_CONTEXT_HEADROOM_GIB if _omm_cuda_context_active(relax_backend) else 0.0
+    if not (math.isfinite(vram_val) and vram_val >= (CUDA_ASYNC_TMOL_MIN_VRAM_GIB + headroom)):
+        return False
+
+    free_gib = _probe_cuda_free_vram_gib() if cuda_free_vram_gib is None else cuda_free_vram_gib
+    if free_gib is None:
+        return False
+    try:
+        free_val = float(free_gib)
+    except (TypeError, ValueError):
+        return False
+    min_free = CUDA_CROSS_TRAJ_MIN_FREE_VRAM_GIB + headroom
+    return math.isfinite(free_val) and free_val >= min_free
+
+
+def predict_scheduler_next_length_if_invariant(
+    length_scheduler,
+    remaining_designs,
+    remaining_attempts,
+    *,
+    traj_accepted_so_far=0,
+):
+    """Return ``(is_invariant, next_length)`` for a pending trajectory whose last candidate is undecided.
+
+    Simulates both outcomes (pending candidate rejected vs accepted) on deep copies of
+    ``length_scheduler`` without mutating the live scheduler. Returns ``(True, length)``
+    only when both outcomes yield the exact same next length and still need another trajectory.
+    """
+    if length_scheduler is None:
+        return True, None
+    try:
+        rem_d = int(remaining_designs)
+        if rem_d < 2:
+            return False, None
+        rem_a = None if remaining_attempts is None else int(remaining_attempts)
+        if rem_a is not None and rem_a < 1:
+            return False, None
+        cur = getattr(length_scheduler, "current", None)
+        if cur is None or cur.get("done"):
+            return False, None
+
+        base_acc = int(traj_accepted_so_far)
+        sim_rej = copy.deepcopy(length_scheduler)
+        sim_rej.record(base_acc)
+        len_rej = int(sim_rej.next_length(rem_d, rem_a))
+
+        sim_acc = copy.deepcopy(length_scheduler)
+        sim_acc.record(base_acc + 1)
+        len_acc = int(sim_acc.next_length(rem_d - 1, rem_a))
+
+        if len_rej == len_acc:
+            return True, len_rej
+        return False, None
+    except Exception:
+        return False, None
+
+
+class AsyncTmolDrainSlot:
+    """Bounded depth=1 deferred finalization slot for async ``tmol`` relax+score jobs.
+
+    Allows at most one passing MPNN candidate (and optionally its enclosing trajectory
+    finalizer across the trajectory N -> N+1 boundary) to finish ``tmol`` in the
+    background while AF2 runs on GPU, preserving strict FIFO CSV/log ordering,
+    acceptance-limit parity, resource cleanup, and exception propagation.
+    """
+
+    def __init__(self):
+        self._entry = None
+
+    @property
+    def has_pending(self):
+        return self._entry is not None
+
+    @property
+    def has_trajectory_finalizer(self):
+        return self._entry is not None and self._entry.get("traj_finalize_fn") is not None
+
+    def is_ready(self):
+        if self._entry is None:
+            return False
+        job = self._entry.get("job")
+        return job is None or bool(job.done)
+
+    def get_meta(self, key, default=None):
+        if self._entry is None:
+            return default
+        return self._entry["meta"].get(key, default)
+
+    def defer(self, job, scope, finalize_fn, *, abort_fn=None, meta=None):
+        """Stash one in-flight candidate finalizer (strictly bounded to depth=1; rejects double-adoption)."""
+        if self._entry is not None:
+            raise RuntimeError(
+                "AsyncTmolDrainSlot already holds a pending entry; drain() or abort() before calling defer()."
+            )
+        self._entry = {
+            "job": job,
+            "scope": scope,
+            "finalize_fn": finalize_fn,
+            "abort_fn": abort_fn,
+            "deferred_rejects": [],
+            "traj_finalize_fn": None,
+            "traj_abort_fn": None,
+            "meta": dict(meta or {}),
+        }
+
+    def append_deferred_reject(self, callback, *, abort_callback=None):
+        """Queue a rejection-log callback (and optional abort cleanup) strictly after pending commit."""
+        if self._entry is None:
+            try:
+                callback()
+            except BaseException:
+                if abort_callback is not None:
+                    try:
+                        abort_callback()
+                    except Exception:
+                        pass
+                raise
+            return
+        self._entry["deferred_rejects"].append((callback, abort_callback))
+
+    def attach_trajectory_finalizer(self, traj_finalize_fn, *, traj_abort_fn=None, meta_updates=None):
+        """Promote the pending intra-trajectory candidate into a cross-trajectory slot."""
+        if self._entry is None:
+            raise RuntimeError("Cannot attach trajectory finalizer when AsyncTmolDrainSlot is empty")
+        self._entry["traj_finalize_fn"] = traj_finalize_fn
+        self._entry["traj_abort_fn"] = traj_abort_fn
+        if meta_updates:
+            self._entry["meta"].update(meta_updates)
+
+    def drain(self, *, run_traj_finalizer=True):
+        """Wait for the pending candidate, flush logs/CSV in exact order, and return its result."""
+        entry = self._entry
+        if entry is None:
+            return None
+        self._entry = None
+        flushed_rejects = 0
+        try:
+            res = entry["finalize_fn"]()
+            for cb, _ab in entry["deferred_rejects"]:
+                cb()
+                flushed_rejects += 1
+            if run_traj_finalizer and entry["traj_finalize_fn"] is not None:
+                entry["traj_finalize_fn"]()
+                if isinstance(res, dict):
+                    res = dict(res)
+                    res["trajectory_done"] = True
+            return res
+        except BaseException:
+            for _cb, ab in entry["deferred_rejects"][flushed_rejects:]:
+                if ab is not None:
+                    try:
+                        ab()
+                    except Exception:
+                        pass
+            if entry["abort_fn"] is not None:
+                try:
+                    entry["abort_fn"]()
+                except Exception:
+                    pass
+            if run_traj_finalizer and entry["traj_abort_fn"] is not None:
+                try:
+                    entry["traj_abort_fn"]()
+                except Exception:
+                    pass
+            raise
+
+    def drain_if_ready(self, *, run_traj_finalizer=True):
+        """Non-blocking poll: drain immediately if the background job has finished."""
+        if not self.is_ready():
+            return False, None
+        return True, self.drain(run_traj_finalizer=run_traj_finalizer)
+
+    def abort(self, *, timeout=2.0):
+        """Force-abort any pending background job and release its reservations/claims."""
+        entry = self._entry
+        if entry is None:
+            return
+        self._entry = None
+        scope = entry.get("scope")
+        if scope is not None:
+            try:
+                scope.cleanup(abort=True, timeout=timeout)
+            except Exception:
+                pass
+        for _cb, ab in entry["deferred_rejects"]:
+            if ab is not None:
+                try:
+                    ab()
+                except Exception:
+                    pass
+        if entry["abort_fn"] is not None:
+            try:
+                entry["abort_fn"]()
+            except Exception:
+                pass
+        if entry["traj_abort_fn"] is not None:
+            try:
+                entry["traj_abort_fn"]()
+            except Exception:
+                pass
 
 
 def tmol_prewarm_enabled(
@@ -1867,6 +2932,7 @@ class AsyncTmolJob:
         abort_handler=None,
         abort_event=None,
         publish_lock=None,
+        publish_fence=None,
     ):
         self.relax_pairs = list(relax_pairs)
         self._future = future
@@ -1880,7 +2946,17 @@ class AsyncTmolJob:
         self._worker_tracker = _worker_tracker
         self._abort_handler = abort_handler
         self._abort_event = abort_event
-        self._publish_lock = publish_lock
+        if publish_fence is not None:
+            self._publish_fence = publish_fence
+            self._publish_lock = publish_fence.lock
+        elif publish_lock is not None:
+            self._publish_fence = _PublishRevocationFence(
+                abort_event=abort_event, external_lock=publish_lock
+            )
+            self._publish_lock = publish_lock
+        else:
+            self._publish_fence = None
+            self._publish_lock = None
         if workers is not None:
             for worker in workers:
                 self.bind_worker(worker)
@@ -1918,8 +2994,17 @@ class AsyncTmolJob:
             for worker in self._worker_tracker.snapshot():
                 if worker not in bound_workers:
                     bound_workers.append(worker)
+        job_token = (
+            getattr(self._worker_tracker, "job_token", None)
+            if self._worker_tracker is not None
+            else None
+        )
         if bound_workers or bound_keys:
-            _abort_persistent_workers(bound_workers, worker_keys=bound_keys)
+            _abort_persistent_workers(
+                bound_workers,
+                worker_keys=bound_keys,
+                expected_token=job_token,
+            )
         return handler_ok
 
     @property
@@ -1984,10 +3069,13 @@ class AsyncTmolJob:
         self.cancel_pending_score()
         self._future.cancel()
         if abort:
+            wait_limit = 2.0 if timeout is None else max(0.0, float(timeout))
             if self._abort_event is not None:
                 self._abort_event.set()
+            fence_revoked = None
+            if self._publish_fence is not None:
+                fence_revoked = self._publish_fence.revoke(timeout=wait_limit)
             revoked_ok = self._abort_job_workers()
-            wait_limit = 2.0 if timeout is None else max(0.0, float(timeout))
             try:
                 self._future.result(timeout=wait_limit)
             except BaseException:
@@ -1996,13 +3084,14 @@ class AsyncTmolJob:
                 # Re-run worker abort once in case a child was mid-spawn or revocation failed transiently.
                 revoked_ok = self._abort_job_workers()
                 retry_wait = min(0.5, wait_limit) if timeout is not None else 0.5
+                if self._publish_fence is not None and not fence_revoked:
+                    fence_revoked = self._publish_fence.revoke(timeout=retry_wait)
                 try:
                     self._future.result(timeout=retry_wait)
                 except BaseException:
                     pass
-            publish_safe = self._future.done()
-            if not publish_safe and self._publish_lock is not None:
-                # Acquiring publish_lock after abort_event.set() proves publication has not entered os.replace.
+            publish_safe = self._future.done() or (fence_revoked is True)
+            if not publish_safe and self._publish_fence is None and self._publish_lock is not None:
                 lock_wait = min(0.05, wait_limit) if timeout is not None else 0.05
                 acquired = self._publish_lock.acquire(timeout=lock_wait)
                 if acquired:
@@ -2010,9 +3099,10 @@ class AsyncTmolJob:
                     publish_safe = True
             # Only mark joined when the background future has genuinely completed.
             self._joined = bool(self._future.done())
-            if not self._future.done() and not publish_safe and not revoked_ok:
+            has_independent_revocation = (self._abort_handler is not None) and bool(revoked_ok)
+            if not self._future.done() and not publish_safe and not has_independent_revocation:
                 raise RuntimeError(
-                    "Async relax abort incomplete: background publication is still in progress "
+                    "Async relax abort incomplete: background publication is still possible "
                     "and staged output revocation failed."
                 )
             return
@@ -2070,8 +3160,11 @@ class AsyncTmolRelaxScope:
         score_cfg = self.score_after_relax
         cancel_score_event = threading.Event()
         abort_event = threading.Event()
+        publish_fence = _PublishRevocationFence(abort_event=abort_event)
         timing_box = {}
-        worker_tracker = _JobWorkerTracker()
+        worker_tracker = _JobWorkerTracker(
+            abort_event=abort_event, publish_fence=publish_fence
+        )
         uses_persistent = (
             bool(relax_kwargs.get("use_subprocess", True))
             and _use_persistent_worker(relax_kwargs.get("persistent"))
@@ -2087,6 +3180,54 @@ class AsyncTmolRelaxScope:
                 if abort_event.is_set():
                     raise _TmolWorkerAbortedError("tmol async job aborted before start")
                 t_r0 = time.monotonic()
+                can_fuse = (
+                    score_cfg is not None
+                    and not cancel_score_event.is_set()
+                    and not abort_event.is_set()
+                    and tmol_fused_relax_score_enabled()
+                    and tmol_relax is _CANONICAL_TMOL_RELAX
+                    and tmol_relax_batch is _CANONICAL_TMOL_RELAX_BATCH
+                    and tmol_score_interface is _CANONICAL_TMOL_SCORE_INTERFACE
+                    and tmol_score_interface_batch is _CANONICAL_TMOL_SCORE_INTERFACE_BATCH
+                )
+                if can_fuse:
+                    relaxed_paths = [dst for _src, dst in pairs]
+                    relax_meta, score_list = tmol_relax_and_score_batch(
+                        pairs,
+                        binder_chain=score_cfg.get("binder_chain", "B"),
+                        target_chain=score_cfg.get("target_chain", "A"),
+                        sasa_engine=score_cfg.get("sasa_engine", "auto"),
+                        use_subprocess=relax_kwargs.get("use_subprocess", True),
+                        fallback_to_openmm=relax_kwargs.get("fallback_to_openmm"),
+                        fallback_to_alt=score_cfg.get("fallback_to_alt"),
+                        num_repeats=relax_kwargs.get("num_repeats", 1),
+                        constrain_coords=relax_kwargs.get("constrain_coords", True),
+                        constraint_weight=relax_kwargs.get("constraint_weight", 1.0),
+                        pack_separated=score_cfg.get("pack_separated", True),
+                        hbond_energy_cutoff=score_cfg.get("hbond_energy_cutoff", -0.1),
+                        timeout=relax_kwargs.get("timeout"),
+                        device=relax_kwargs.get("device"),
+                        seed=score_cfg.get("seed", 0),
+                        perf_report=relax_kwargs.get("perf_report"),
+                        persistent=relax_kwargs.get("persistent"),
+                        mps_offload=relax_kwargs.get("mps_offload"),
+                        max_batch_size=relax_kwargs.get("max_batch_size"),
+                        score_max_batch_size=score_cfg.get(
+                            "max_batch_size", DEFAULT_TMOL_SCORE_BATCH_SIZE
+                        ),
+                        alt_threads=score_cfg.get("alt_threads"),
+                    )
+                    total_bg = time.monotonic() - t_r0
+                    r_sec = float(relax_meta.get("relax_seconds", 0.0)) if isinstance(relax_meta, dict) else 0.0
+                    timing_box["relax_seconds"] = min(total_bg, max(0.0, r_sec))
+                    if isinstance(relax_meta, dict) and "score_seconds" in relax_meta:
+                        s_sec = float(relax_meta.get("score_seconds", 0.0))
+                        timing_box["score_seconds"] = min(total_bg, max(0.0, s_sec))
+                    else:
+                        timing_box["score_seconds"] = max(0.0, total_bg - timing_box["relax_seconds"])
+                    score_results = dict(zip(relaxed_paths, score_list))
+                    return {"relax_meta": relax_meta, "score_results": score_results}
+
                 if len(pairs) == 1:
                     src, dst = pairs[0]
                     scalar_kwargs = dict(relax_kwargs)
@@ -2143,6 +3284,7 @@ class AsyncTmolRelaxScope:
             worker_keys=initial_worker_keys,
             _worker_tracker=worker_tracker,
             abort_event=abort_event,
+            publish_fence=publish_fence,
         )
         return {"async_dispatched": True}
 
@@ -2166,8 +3308,13 @@ class AsyncTmolRelaxScope:
         score_cfg = self.score_after_relax
         cancel_score_event = threading.Event()
         abort_event = threading.Event()
+        publish_fence = _PublishRevocationFence(
+            abort_event=abort_event, external_lock=publish_lock
+        )
         timing_box = {}
-        worker_tracker = _JobWorkerTracker()
+        worker_tracker = _JobWorkerTracker(
+            abort_event=abort_event, publish_fence=publish_fence
+        )
         uses_persistent_tmol = (
             score_cfg is not None
             and bool(use_subprocess)
@@ -2254,7 +3401,8 @@ class AsyncTmolRelaxScope:
             _worker_tracker=worker_tracker,
             abort_handler=abort_handler,
             abort_event=abort_event,
-            publish_lock=publish_lock,
+            publish_lock=publish_fence.lock,
+            publish_fence=publish_fence,
         )
         return {"async_dispatched": True}
 

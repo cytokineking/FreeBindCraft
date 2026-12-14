@@ -20,11 +20,13 @@ import gc
 import hashlib
 import inspect
 import io
+import itertools
 import json
 import os
 import platform
 import random
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,7 @@ import threading
 import time
 from typing import Callable, Mapping, Sequence
 import warnings
+import weakref
 
 try:
     import fcntl
@@ -127,6 +130,93 @@ def parse_explicit_lru_slots_env(env: Mapping[str, str] | None = None) -> int | 
             except ValueError:
                 return None
     return None
+
+
+def runtime_role_slots(default: int, *, env: Mapping[str, str] | None = None) -> tuple[int, int, int]:
+    """Apply positive design, complex and monomer overrides to the shared limit."""
+    environ = os.environ if env is None else env
+
+    def slots(role):
+        try:
+            value = int(environ.get(f"BINDCRAFT_{role}_LRU_SLOTS", ""))
+        except (TypeError, ValueError):
+            return default
+        return value if value >= 1 else default
+
+    return slots("DESIGN"), slots("COMPLEX"), slots("MONOMER")
+
+
+def resolve_effective_runtime_role_slots(
+    *,
+    memory_cap: float | str | None = None,
+    vram_gib: float | None = None,
+    target_len: int | None = None,
+    length_range: tuple[int, int] | list[int] | None = None,
+    max_total_len: int | None = None,
+    starting_pdb: str | None = None,
+    chain: str | None = None,
+    backend: str | None = None,
+    env: Mapping[str, str] | None = None,
+    cdu_mod=None,
+) -> tuple[int, int, int]:
+    """Authoritative shared effective ``(design, complex, monomer)`` role-slot planner.
+
+    Used identically by live foreground design (`bindcraft.py`), offline XLA warmup
+    (`warmup_campaign_shapes`), background compile, and memory admission so the
+    ``<42 GiB`` 1-slot expanded-tier restriction and memory-cap sizing never diverge.
+    """
+    from . import contracts
+
+    eff_backend = backend
+    if eff_backend is None:
+        cdu = _resolve_cdu(cdu_mod, require=False)
+        jax_mod = getattr(cdu, "jax", None) if cdu is not None else sys.modules.get("jax")
+        if jax_mod is not None:
+            try:
+                eff_backend = str(jax_mod.default_backend()).lower()
+            except Exception:
+                eff_backend = None
+        if eff_backend is None:
+            eff_backend = "metal" if sys.platform == "darwin" else "cuda"
+
+    if vram_gib is not None:
+        eff_vram = float(vram_gib)
+    else:
+        eff_vram = probe_gpu_vram_gib(cdu_mod=cdu_mod, env=env, memory_cap=memory_cap)
+        if eff_vram <= 0.0 and str(eff_backend).lower() in ("gpu", "cuda"):
+            try:
+                from . import cuda_utils as _cu
+
+                eff_vram = float(_cu._effective_gpu_vram_gib())
+            except Exception:
+                eff_vram = 0.0
+
+    base_slots = recommended_runtime_lru_slots(
+        vram_gib=eff_vram if eff_vram > 0.0 else vram_gib,
+        env=env,
+        cdu_mod=cdu_mod,
+        memory_cap=memory_cap,
+    )
+    design_slots, complex_slots, binder_slots = runtime_role_slots(base_slots, env=env)
+
+    resolved_max_total = int(max_total_len) if max_total_len is not None else None
+    if resolved_max_total is None and length_range is not None:
+        from . import af2_padding
+
+        norm_lr = af2_padding.normalize_length_range(length_range)
+        t_len = int(target_len) if target_len is not None else None
+        if t_len is None and starting_pdb and chain:
+            t_len = af2_padding.count_target_residues(starting_pdb, chain)
+        if norm_lr is not None and t_len is not None and t_len > 0:
+            resolved_max_total = int(t_len) + int(norm_lr[1])
+
+    design_slots = contracts.effective_design_lru_slots(
+        design_slots,
+        effective_vram_gib=eff_vram if eff_vram > 0.0 else None,
+        max_total_len=resolved_max_total,
+        backend=eff_backend,
+    )
+    return design_slots, complex_slots, binder_slots
 
 
 def _parse_fraction_candidates(values: Sequence[object]) -> float | None:
@@ -443,7 +533,7 @@ def mark_model_fn_unpromoted(
 
     def _promote_on_first_call(*args, **kwargs):
         res = orig_callable(*args, **kwargs)
-        if container.get(key) is _promote_on_first_call:
+        if container.get(key) is promotion_ref():
             container[key] = raw_fn if getattr(orig_callable, "_fbc_compile_lock_wrapper", False) else orig_callable
         roles = getattr(model, "_fbc_unpromoted_roles", None)
         if isinstance(roles, set):
@@ -452,6 +542,8 @@ def mark_model_fn_unpromoted(
         if isinstance(cur_targets, dict):
             cur_targets.pop(track_key, None)
         return res
+
+    promotion_ref = weakref.ref(_promote_on_first_call)
 
     _promote_on_first_call._fbc_unpromoted_wrapper = True
     _promote_on_first_call._fbc_unpromoted_precompile = True
@@ -929,6 +1021,7 @@ def build_val_complex_shape_key(
     multimer_validation: bool,
     *,
     cuda_limit: int | None = None,
+    padded_capacity: int | None = None,
     cdu_mod=None,
 ) -> tuple:
     """Return canonical target-, subbatch-, and config-qualified key for complex validation."""
@@ -946,13 +1039,14 @@ def build_val_complex_shape_key(
     val_policy_sig = _val_scan.resolve_validation_policy_signature(
         advanced_settings, backend=backend
     )
+    len_token = ("pad", int(padded_capacity)) if padded_capacity is not None else int(length)
     return (
         "val_complex",
         backend,
         eff_cuda_limit,
         _safe_target_pdb_key(starting_pdb, cdu_mod=cdu),
         str(chain),
-        int(length),
+        len_token,
         bool(multimer_validation),
         int(advanced_settings.get("num_recycles_validation", 3)),
         bool(advanced_settings.get("rm_template_seq_predict", False)),
@@ -969,6 +1063,7 @@ def build_val_binder_shape_key(
     multimer_validation: bool,
     *,
     cuda_limit: int | None = None,
+    padded_capacity: int | None = None,
     cdu_mod=None,
 ) -> tuple:
     """Return canonical subbatch- and config-qualified key for monomer validation."""
@@ -986,11 +1081,12 @@ def build_val_binder_shape_key(
     val_policy_sig = _val_scan.resolve_validation_policy_signature(
         advanced_settings, backend=backend
     )
+    len_token = ("pad", int(padded_capacity)) if padded_capacity is not None else int(length)
     return (
         "val_binder",
         backend,
         eff_cuda_limit,
-        int(length),
+        len_token,
         bool(multimer_validation),
         int(advanced_settings.get("num_recycles_validation", 3)),
         *val_policy_sig,
@@ -1048,6 +1144,50 @@ def disk_cache_shape_marker_path(
             str(environ.get("BINDCRAFT_STRICT_BACKEND", "")).strip().lower()
             in {"1", "true", "t", "yes", "y", "on"},
         )
+    cuda_ln_mode_val = "stock"
+    cuda_ln_mode_design = "stock"
+    cuda_ln_scope = "off"
+    try:
+        cuda_mod = sys.modules.get("functions.cuda_utils")
+        if cuda_mod is None and backend in ("gpu", "cuda"):
+            from . import cuda_utils as cuda_mod
+        if cuda_mod is not None:
+            is_cuda_flag = None if backend in ("gpu", "cuda") else False
+            cuda_ln_scope = cuda_mod.active_cuda_layernorm_scope(env=environ)
+            cuda_ln_mode_val = cuda_mod.active_cuda_layernorm_mode(
+                env=environ, is_cuda=is_cuda_flag, role="val"
+            )
+            cuda_ln_mode_design = cuda_mod.active_cuda_layernorm_mode(
+                env=environ, is_cuda=is_cuda_flag, role="design"
+            )
+    except Exception:
+        cuda_ln_mode_val = "stock"
+        cuda_ln_mode_design = "stock"
+        cuda_ln_scope = "off"
+    _false_env = frozenset({"0", "false", "f", "no", "n", "off"})
+    skip_dead_dropout_eff = (
+        str(environ.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _false_env
+        and str(environ.get("FREEBINDCRAFT_SKIP_DEAD_DROPOUT", "1")).strip().lower() not in _false_env
+        and not (
+            backend in ("gpu", "cuda")
+            and str(environ.get("FREEBINDCRAFT_CUDA_FAST_KERNELS", "1")).strip().lower() in _false_env
+        )
+    )
+    raw_tm_pb = str(environ.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
+    trimul_post_bias_eff = (
+        "off"
+        if (
+            backend not in ("gpu", "cuda")
+            or str(environ.get("FREEBINDCRAFT_CUDA_FAST_KERNELS", "1")).strip().lower() in _false_env
+            or str(environ.get("FREEBINDCRAFT_CUDA_TRI_MUL", "1")).strip().lower() in _false_env
+            or raw_tm_pb in _false_env
+        )
+        else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
+    )
+    is_design_shape = isinstance(shape_key, tuple) and (
+        ("design" in shape_key) or ("grad_fn" in shape_key)
+    )
+    effective_role_ln_mode = cuda_ln_mode_design if is_design_shape else cuda_ln_mode_val
     env_sig = (
         str(environ.get("XLA_FLAGS", "")),
         str(environ.get("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "")),
@@ -1075,6 +1215,12 @@ def disk_cache_shape_marker_path(
         str(environ.get("BINDCRAFT_CUDA_VAL_TRIMUL_MIN_N", "")),
         str(environ.get("BINDCRAFT_STRICT_BACKEND", "")),
         pallas_val_sig,
+        skip_dead_dropout_eff,
+        trimul_post_bias_eff,
+        effective_role_ln_mode,
+        cuda_ln_mode_val,
+        cuda_ln_mode_design,
+        cuda_ln_scope,
         threefry_lowering,
     )
     payload = repr((shape_key, jax_ver, jaxlib_ver, device_kind, env_sig)).encode("utf-8")
@@ -1095,6 +1241,18 @@ def _resolve_cache_key_relpath(cache_key: str, base_dir: str) -> str | None:
     return None
 
 
+class _ObservedCacheFiles(list):
+    """Separate attempted keys from the subset actually read or written on disk."""
+
+    def __init__(self):
+        super().__init__()
+        self.requested = set()
+
+    def clear(self):
+        self.requested.clear()
+        super().clear()
+
+
 def _install_persistent_cache_observer() -> bool:
     """Install a thread-local observer on ``jax._src.compilation_cache`` for exact key attribution."""
     global _CACHE_OBSERVER_INSTALLED
@@ -1107,10 +1265,22 @@ def _install_persistent_cache_observer() -> bool:
             from jax._src import compilation_cache as _cc
         except Exception:
             return False
+        orig_key = getattr(_cc, "get_cache_key", None)
         orig_get = getattr(_cc, "get_executable_and_time", None)
         orig_put = getattr(_cc, "put_executable_and_time", None)
-        if not callable(orig_get) or not callable(orig_put):
+        if not all(map(callable, (orig_key, orig_get, orig_put))):
             return False
+
+        def _observed_key(*args, **kwargs):
+            obs = getattr(_CACHE_OBSERVER_TLS, "active", None)
+            if obs is None:
+                return orig_key(*args, **kwargs)
+            key = None
+            try:
+                key = orig_key(*args, **kwargs)
+                return key
+            finally:
+                obs[1].requested.add(key if isinstance(key, str) else None)
 
         def _observed_get(cache_key, *args, **kwargs):
             res = orig_get(cache_key, *args, **kwargs)
@@ -1123,17 +1293,22 @@ def _install_persistent_cache_observer() -> bool:
             return res
 
         def _observed_put(cache_key, *args, **kwargs):
-            res = orig_put(cache_key, *args, **kwargs)
             obs = getattr(_CACHE_OBSERVER_TLS, "active", None)
-            if obs is not None:
+            # JAX's filesystem cache silently declines to overwrite existing
+            # entries, including corrupt files that previously failed to load.
+            existed = obs is not None and _resolve_cache_key_relpath(str(cache_key), obs[0]) is not None
+            res = orig_put(cache_key, *args, **kwargs)
+            if obs is not None and not existed:
                 obs_dir, recorded = obs
                 rel = _resolve_cache_key_relpath(str(cache_key), obs_dir)
                 if rel is not None and rel not in recorded:
                     recorded.append(rel)
             return res
 
+        _observed_key._fbc_cache_observer = True
         _observed_get._fbc_cache_observer = True
         _observed_put._fbc_cache_observer = True
+        _cc.get_cache_key = _observed_key
         _cc.get_executable_and_time = _observed_get
         _cc.put_executable_and_time = _observed_put
         _CACHE_OBSERVER_INSTALLED = True
@@ -1143,17 +1318,22 @@ def _install_persistent_cache_observer() -> bool:
 @contextlib.contextmanager
 def _observe_persistent_cache_keys(base_dir: str | None):
     """Record exact persistent XLA cache artifact relpaths read-hit or written by THIS thread only."""
-    recorded: list[str] = []
-    if not base_dir:
-        yield recorded
-        return
-    _install_persistent_cache_observer()
+    recorded = _ObservedCacheFiles()
+    enabled = base_dir and _install_persistent_cache_observer()
     prev = getattr(_CACHE_OBSERVER_TLS, "active", None)
-    _CACHE_OBSERVER_TLS.active = (base_dir, recorded)
+    _CACHE_OBSERVER_TLS.active = (base_dir, recorded) if enabled else None
     try:
         yield recorded
     finally:
         _CACHE_OBSERVER_TLS.active = prev
+
+
+def _cache_artifact_size(path):
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return info.st_size if stat.S_ISREG(info.st_mode) and info.st_size > 0 else None
 
 
 def record_disk_cached_shape(
@@ -1164,7 +1344,7 @@ def record_disk_cached_shape(
     env: Mapping[str, str] | None = None,
     cdu_mod=None,
 ) -> str | None:
-    """Atomically write a verified v2 marker recording exact XLA artifacts owned by ``shape_key``.
+    """Atomically write a verified v3 marker recording exact XLA artifacts owned by ``shape_key``.
 
     Refuses to write any marker if ``artifacts`` is empty or none of the specified relative
     paths actually exist on disk under the cache directory.
@@ -1173,17 +1353,14 @@ def record_disk_cached_shape(
     if not marker or not artifacts:
         return None
     base = os.path.dirname(marker)
-    clean_artifacts: list[str] = []
-    seen: set[str] = set()
+    artifact_sizes = {}
     for p in artifacts:
         if not isinstance(p, str) or not p or os.path.isabs(p) or ".." in p.split(os.sep):
             continue
-        if p in seen:
-            continue
-        if os.path.isfile(os.path.join(base, p)):
-            seen.add(p)
-            clean_artifacts.append(p)
-    if not clean_artifacts:
+        size = _cache_artifact_size(os.path.join(base, p))
+        if size is not None:
+            artifact_sizes[p] = size
+    if not artifact_sizes:
         return None
 
     tmp_path = None
@@ -1193,7 +1370,9 @@ def record_disk_cached_shape(
             {
                 "version": 3,
                 "observer_verified": True,
-                "artifacts": clean_artifacts,
+                "marker": os.path.basename(marker),
+                "artifacts": list(artifact_sizes),
+                "artifact_sizes": artifact_sizes,
                 "written_at": time.time(),
             }
         ).encode("utf-8")
@@ -1253,15 +1432,20 @@ def has_disk_cached_shape(
         not isinstance(meta, dict)
         or meta.get("version") != 3
         or meta.get("observer_verified") is not True
+        or meta.get("marker", os.path.basename(marker)) != os.path.basename(marker)
     ):
         return _unlink_stale()
     arts = meta.get("artifacts")
     if not isinstance(arts, list) or not arts:
         return _unlink_stale()
+    sizes = meta.get("artifact_sizes")
+    if sizes is not None and not isinstance(sizes, dict):
+        return _unlink_stale()
     for rel in arts:
         if not isinstance(rel, str) or not rel or os.path.isabs(rel) or ".." in rel.split(os.sep):
             return _unlink_stale()
-        if not os.path.isfile(os.path.join(base, rel)):
+        size = _cache_artifact_size(os.path.join(base, rel))
+        if size is None or (sizes is not None and sizes.get(rel) != size):
             return _unlink_stale()
     return True
 
@@ -1430,6 +1614,89 @@ def _should_use_foreground_compile_lock(
         return False
 
 
+def _role_marker_key(shape_key, role):
+    """Keep the historical bare shape for forward and separate other roles."""
+    if shape_key is None or role == "fn":
+        return shape_key
+    return (str(role), shape_key)
+
+
+def _is_design_role(shape_key, role):
+    return (isinstance(shape_key, tuple) and shape_key[:1] == ("design",)
+            and role in ("grad_fn", "fn"))
+
+
+def _design_observer_dir(shape_key, role, *, cache_dir, env, cdu_mod):
+    if not _is_design_role(shape_key, role):
+        return None
+    base = resolve_xla_cache_dir(cache_dir=cache_dir, env=env, cdu_mod=cdu_mod)
+    jax_mod = getattr(cdu_mod, "jax", None) if cdu_mod is not None else sys.modules.get("jax")
+    configured = getattr(getattr(jax_mod, "config", None), "jax_compilation_cache_dir", None)
+    if base and configured and base != configured and os.path.realpath(base) != os.path.realpath(configured):
+        return None
+    return base
+
+
+def _owned_cache_artifacts(fn, artifacts):
+    """Return only an unambiguous persistent cache entry owned by ``fn``."""
+    name = getattr(fn, "__name__", None)
+    if not isinstance(name, str) or not name:
+        return []
+    sanitized = re.sub(r"[^0-9A-Za-z_]", "_", name).rstrip("_")
+    name_alts = {name}
+    if sanitized:
+        name_alts.add(sanitized)
+    alt_pat = "|".join(re.escape(n) for n in sorted(name_alts))
+    pattern = re.compile(r"jit_(?:" + alt_pat + r")-[0-9a-f]{64}(?:-cache)?")
+    matches = [path for path in artifacts if pattern.fullmatch(path)]
+    if len(matches) != 1:
+        return []
+    requested = getattr(artifacts, "requested", None)
+    if not requested or None in requested:
+        return []
+    candidates = {key for key in requested if pattern.fullmatch(key)}
+    return matches if candidates == {matches[0].removesuffix("-cache")} else []
+
+
+def _design_artifacts(fn, artifacts):
+    """Alias for ``_owned_cache_artifacts`` preserved for design callers/tests."""
+    return _owned_cache_artifacts(fn, artifacts)
+
+
+def _recompute_shape_key_after_val_cueq_fallback(shape_key, *, new_val_tm=None):
+    """Update a validation shape key after ``val_cueq`` runtime fallback to PG4."""
+    if not isinstance(shape_key, tuple):
+        return shape_key
+    if len(shape_key) >= 15 and shape_key[0] in ("val_complex", "val_binder"):
+        updated = list(shape_key)
+        updated[-7] = new_val_tm
+        return tuple(updated)
+    if "val_cueq" in shape_key:
+        return tuple(new_val_tm if elem == "val_cueq" else elem for elem in shape_key)
+    return shape_key
+
+
+def _val_shape_key_matches_model_capacity(
+    shape_key,
+    *,
+    length: int,
+    actual_pad_cap: int | None,
+) -> bool:
+    """Return True iff ``shape_key`` agrees with the prepared validation model's capacity."""
+    expected_tok = ("pad", int(actual_pad_cap)) if actual_pad_cap is not None else int(length)
+    if isinstance(shape_key, tuple) and len(shape_key) >= 6 and shape_key[0] == "val_complex":
+        return shape_key[5] == expected_tok
+    if isinstance(shape_key, tuple):
+        pad_tokens = [
+            elem for elem in shape_key
+            if isinstance(elem, tuple) and len(elem) == 2 and elem[0] == "pad"
+        ]
+        if actual_pad_cap is not None:
+            return any(tok == expected_tok for tok in pad_tokens)
+        return not pad_tokens
+    return True
+
+
 def wrap_callable_first_compile_lock(
     fn: Callable,
     *,
@@ -1440,12 +1707,15 @@ def wrap_callable_first_compile_lock(
     env: Mapping[str, str] | None = None,
     cdu_mod=None,
 ) -> Callable:
-    """Wrap an arbitrary JIT callable (e.g. ``FREEBINDCRAFT_VAL_FORILOOP``) under ``compile_shape_lock``."""
+    """Lock the first call when requested and observe foreground design cache traffic independently."""
     if not callable(fn) or shape_key is None:
         return fn
-    if not _should_use_foreground_compile_lock(cache_dir=cache_dir, env=env):
+    use_lock = _should_use_foreground_compile_lock(cache_dir=cache_dir, env=env)
+    observe_dir = _design_observer_dir(shape_key, role, cache_dir=cache_dir, env=env, cdu_mod=cdu_mod)
+    if not use_lock and not observe_dir:
         return fn
-    if getattr(fn, "_fbc_compile_lock_shape", None) == shape_key:
+    if (getattr(fn, "_fbc_compile_lock_shape", None) == shape_key
+            and getattr(fn, "_fbc_compile_lock_role", role) == role):
         return fn
 
     orig_fn = getattr(fn, "_fbc_compile_lock_orig", fn)
@@ -1455,15 +1725,24 @@ def wrap_callable_first_compile_lock(
     def _locked_first_compile(*args, **kwargs):
         if state["compiled"]:
             return orig_fn(*args, **kwargs)
-        with compile_shape_lock(lock_key, cache_dir=cache_dir, blocking=True, env=env, cdu_mod=cdu_mod):
+        guard = (compile_shape_lock(lock_key, cache_dir=cache_dir, blocking=True, env=env, cdu_mod=cdu_mod)
+                 if use_lock else contextlib.nullcontext())
+        with guard:
             if state["compiled"]:
                 return orig_fn(*args, **kwargs)
-            out = orig_fn(*args, **kwargs)
-            cdu = _resolve_cdu(cdu_mod, require=False)
-            jax_mod = getattr(cdu, "jax", None) if cdu is not None else sys.modules.get("jax")
-            if jax_mod is not None and hasattr(jax_mod, "block_until_ready"):
-                try:
+            with _observe_persistent_cache_keys(observe_dir) as artifacts:
+                out = orig_fn(*args, **kwargs)
+            if use_lock:
+                cdu = _resolve_cdu(cdu_mod, require=False)
+                jax_mod = getattr(cdu, "jax", None) if cdu is not None else sys.modules.get("jax")
+                if jax_mod is not None and hasattr(jax_mod, "block_until_ready"):
                     jax_mod.block_until_ready(out)
+            if observe_dir and artifacts:
+                try:
+                    owned = _design_artifacts(orig_fn, artifacts)
+                    if owned:
+                        record_disk_cached_shape(_role_marker_key(shape_key, role), artifacts=owned,
+                                                 cache_dir=observe_dir, env=env, cdu_mod=cdu_mod)
                 except Exception:
                     pass
             state["compiled"] = True
@@ -1476,6 +1755,7 @@ def wrap_callable_first_compile_lock(
 
     _locked_first_compile._fbc_compile_lock_wrapper = True
     _locked_first_compile._fbc_compile_lock_shape = shape_key
+    _locked_first_compile._fbc_compile_lock_role = role
     _locked_first_compile._fbc_compile_lock_orig = orig_fn
     if hasattr(orig_fn, "lower"):
         _locked_first_compile.lower = orig_fn.lower
@@ -1493,21 +1773,29 @@ def wrap_model_first_compile_lock(
     env: Mapping[str, str] | None = None,
     cdu_mod=None,
 ) -> bool:
-    """Wrap the first call of ``model._model[role]`` under ``compile_shape_lock``.
-
-    Active automatically on multi-worker runs (``BINDCRAFT_WORKER_COUNT > 1``) or
-    when ``cache_dir`` / ``BINDCRAFT_FORCE_COMPILE_LOCK=1`` is supplied. Also records
-    ``shape_key`` on ``model._fbc_compile_lock_shapes[role]`` so outer wrappers such as
-    ``FREEBINDCRAFT_VAL_FORILOOP=1`` inherit the identical canonical lock key.
-    """
-    if not _should_use_foreground_compile_lock(cache_dir=cache_dir, env=env):
-        return False
+    """Install a first-dispatch wrapper and remember the canonical lock key for outer scans."""
     model_dict = getattr(model, "_model", None)
     if not isinstance(model_dict, dict) or role not in model_dict:
         return False
     fn = model_dict[role]
-    if not callable(fn):
-        return False
+
+    def restore(orig):
+        if model_dict.get(role) is wrapper_ref():
+            model_dict[role] = orig
+
+    wrapped = wrap_callable_first_compile_lock(
+        fn,
+        role=role,
+        shape_key=shape_key,
+        on_unwrap=restore,
+        cache_dir=cache_dir,
+        env=env,
+        cdu_mod=cdu_mod,
+    )
+    if wrapped is fn:
+        return getattr(fn, "_fbc_compile_lock_shape", None) is not None
+    wrapper_ref = weakref.ref(wrapped)
+
     try:
         shapes_map = getattr(model, "_fbc_compile_lock_shapes", None)
         if not isinstance(shapes_map, dict):
@@ -1521,18 +1809,6 @@ def wrap_model_first_compile_lock(
         dirs_map[str(role)] = cache_dir
     except Exception:
         pass
-    if getattr(fn, "_fbc_compile_lock_shape", None) == shape_key:
-        return True
-
-    wrapped = wrap_callable_first_compile_lock(
-        fn,
-        role=role,
-        shape_key=shape_key,
-        on_unwrap=lambda orig: model_dict.__setitem__(role, orig) if model_dict.get(role) is wrapped else None,
-        cache_dir=cache_dir,
-        env=env,
-        cdu_mod=cdu_mod,
-    )
     model_dict[role] = wrapped
     return True
 
@@ -1637,7 +1913,9 @@ class BackgroundRuntimeCompiler:
         self._run_queue: collections.deque[tuple[tuple, Callable, bool, contextvars.Context, concurrent.futures.Future]] = collections.deque()
         self._queued: set[tuple] = set()
         self._completed: set[tuple] = set()
-        self._futures: list[concurrent.futures.Future] = []
+        # Only unfinished work belongs in the barrier. A forced resubmission
+        # reuses the task key but creates a fresh Future on every visit.
+        self._futures: set[concurrent.futures.Future] = set()
         self._task_futures: dict[tuple, concurrent.futures.Future] = {}
         self._worker_thread: threading.Thread | None = None
         self._active_task_key: tuple | None = None
@@ -1675,10 +1953,7 @@ class BackgroundRuntimeCompiler:
         if not fut.done():
             if fut.cancel():
                 fut.set_running_or_notify_cancel()
-        try:
-            self._futures.remove(fut)
-        except ValueError:
-            pass
+        self._futures.discard(fut)
 
     def has_active_task(self) -> bool:
         with self._lock:
@@ -1702,7 +1977,7 @@ class BackgroundRuntimeCompiler:
                     continue
                 self._active_task_key = task_key
 
-            completed = False
+            result = False
             try:
                 if use_compile_lock:
                     with compile_shape_lock(
@@ -1725,14 +2000,23 @@ class BackgroundRuntimeCompiler:
                 if not fut.done():
                     fut.set_result(completed)
             except Exception as exc:
-                warnings.warn(
-                    f"Background compile ({task_key[0] if task_key else task_key}) skipped ({exc}).",
-                    RuntimeWarning,
-                )
+                # A strict warning filter or broken warning handler must never
+                # strand this future or kill the only queue consumer.
+                try:
+                    warnings.warn(
+                        f"Background compile ({task_key[0] if task_key else task_key}) skipped ({exc}).",
+                        RuntimeWarning,
+                    )
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        print(f"Background compile {task_key} skipped ({exc}).", file=sys.stderr)
                 if not fut.done():
                     fut.set_result(False)
             finally:
+                # Release callback closures before sleeping on the idle condition.
+                del fn, ctx, result
                 with self._cond:
+                    self._futures.discard(fut)
                     self._active_task_key = None
                     # _queued tracks only in-flight tasks; clear unconditionally on finish so
                     # LRU-evicted shapes can be resubmitted cleanly with force_resubmit=True.
@@ -1756,7 +2040,7 @@ class BackgroundRuntimeCompiler:
         ctx = contextvars.copy_context()
         fut: concurrent.futures.Future = concurrent.futures.Future()
         self._run_queue.append((task_key, fn, use_compile_lock, ctx, fut))
-        self._futures.append(fut)
+        self._futures.add(fut)
         self._task_futures[task_key] = fut
         self.dispatched_count += 1
         self._cond.notify()
@@ -1871,10 +2155,7 @@ class BackgroundRuntimeCompiler:
                 cdu = _resolve_cdu(self._cdu_mod, require=False)
                 jax_mod = getattr(cdu, "jax", None) if cdu is not None else sys.modules.get("jax")
                 if jax_mod is not None and hasattr(jax_mod, "block_until_ready"):
-                    try:
-                        jax_mod.block_until_ready(result)
-                    except Exception:
-                        pass
+                    jax_mod.block_until_ready(result)
         with self._lock:
             if self._closed:
                 return 0
@@ -1926,6 +2207,44 @@ class BackgroundRuntimeCompiler:
             self._cond.notify_all()
         if wait and worker is not None and worker.is_alive():
             worker.join()
+
+
+def design_compile_key(model, length, settings, cdu, *, padded_capacity: int | None = None):
+    """Canonical compile/disk-marker key for design ``grad_fn`` and ``fn`` graphs."""
+    backend = cdu.jax.default_backend()
+
+    def cap(validation):
+        if backend == "metal" or not hasattr(cdu, "_cuda_subbatch_threshold"):
+            return 384
+        return int(cdu._cuda_subbatch_threshold(validation_only=validation))
+
+    graph = tuple((name, json.dumps(settings.get(name), sort_keys=True)) for name in (
+        "design_algorithm", "use_rg_loss", "use_i_ptm_loss", "use_termini_distance_loss",
+        "rm_template_seq_design", "rm_template_sc_design", "omit_AAs", "save_trajectory_pickle",
+    ))
+    opt = getattr(model, "opt", None)
+    indices = opt.get("hotspot") if isinstance(opt, Mapping) else None
+    index_sig = None
+    if isinstance(indices, (list, tuple)):
+        index_sig = (type(indices).__name__, len(indices))
+    elif indices is not None:
+        index_sig = (tuple(getattr(indices, "shape", ())), str(getattr(indices, "dtype", type(indices).__name__)))
+    pad_cap = (
+        padded_capacity
+        if padded_capacity is not None
+        else (
+            getattr(model, "_fbc_padded_capacity", None)
+            if getattr(model, "_fbc_padded_design", False)
+            else None
+        )
+    )
+    len_token = ("pad", int(pad_cap)) if pad_cap is not None else int(length)
+    from . import val_scan as _val_scan
+
+    design_graph_policy = _val_scan.resolve_design_graph_policy_signature(backend=backend)
+    return ("design", "v3", graph, backend, cap(False), cap(True), getattr(model, "_target_len", None),
+            len_token, bool(settings.get("use_multimer_design", True)),
+            int(settings.get("num_recycles_design", 1)), index_sig, design_graph_policy)
 
 
 @contextlib.contextmanager
@@ -2031,8 +2350,8 @@ def isolated_model_prep_rng(model, *, seed: int = 0, cdu_mod=None):
 
 def _normalize_precompile_opt(opt: Mapping, *, role: str, cdu) -> dict:
     """Return a copy of ``opt`` normalized identically to ``_normalize_device_inputs`` / ``predict()``."""
-    np_mod = cdu.np
-    jax_mod = cdu.jax
+    from . import af2_padding
+
     copy_fn = getattr(cdu, "copy_dict", None)
     out = copy_fn(opt) if callable(copy_fn) else dict(opt)
     if role == "fn":
@@ -2042,12 +2361,7 @@ def _normalize_precompile_opt(opt: Mapping, *, role: str, cdu) -> dict:
         out["temp"] = 1.0
         out["dropout"] = False
         out["pssm_hard"] = True
-    for k in ("soft", "hard", "temp", "alpha", "learning_rate", "fape_cutoff"):
-        if k in out and not isinstance(out[k], (float, np_mod.floating, jax_mod.Array)):
-            out[k] = float(out[k])
-    for k in ("dropout", "pssm_hard", "norm_seq_grad", "sample_models"):
-        if k in out and not isinstance(out[k], bool):
-            out[k] = bool(out[k])
+    af2_padding.normalize_design_opt_scalars(out)
     return out
 
 
@@ -2104,13 +2418,9 @@ def precompile_af_model_fn(
         _pallas_mod.raise_if_strict_after_runtime_disable(
             validation_only=_val_scan.is_validation_only_model(model)
         )
-    lock_key = (str(role), shape_key if shape_key is not None else id(raw_fn))
-    # Keep distinct marker keys per role (e.g. grad_fn vs fn) while preserving bare shape_key for fn.
-    marker_key = (
-        None
-        if shape_key is None
-        else (shape_key if str(role) == "fn" else (str(role), shape_key))
-    )
+    effective_shape_key = shape_key
+    lock_key = (str(role), effective_shape_key if effective_shape_key is not None else id(raw_fn))
+    marker_key = _role_marker_key(effective_shape_key, role)
     with compile_shape_lock(lock_key, cache_dir=cache_dir, blocking=blocking, cdu_mod=cdu) as acquired:
         if not acquired:
             return False
@@ -2122,7 +2432,9 @@ def precompile_af_model_fn(
         if skip_if_disk_cached and already_persisted:
             return True
 
-        observed_artifacts: list[str] = []
+        observed_artifacts: Any = []
+        compiled_fn = raw_fn
+        fallback_occurred = False
         with _bg_trace_guard():
             jax_runtime_err = getattr(getattr(cdu.jax, "errors", None), "JaxRuntimeError", None)
             val_cueq_permissive = (
@@ -2147,10 +2459,14 @@ def precompile_af_model_fn(
                         is_static_empty,
                         extra_msa_ctx,
                     ) = _val_scan.build_validation_scan_precompile_args(model, cdu_mod=cdu)
+                    scan_static_no_dropout = _val_scan.resolve_validation_static_no_dropout(
+                        model, shared_inputs
+                    )
                     bundle, bundle_cache_sig = _val_scan.get_or_build_validation_scan_bundle(
                         model,
                         is_static_empty=is_static_empty,
-                        shape_key=shape_key,
+                        static_no_dropout=scan_static_no_dropout,
+                        shape_key=effective_shape_key,
                         cache_dir=resolved_cache,
                         cdu_mod=cdu,
                     )
@@ -2160,8 +2476,12 @@ def precompile_af_model_fn(
                     scan_lower_fn = getattr(raw_scan_fn, "lower", None)
                     if not callable(scan_lower_fn):
                         return False
+                    compiled_fn = raw_scan_fn
                     seq_before = _pallas_mod.val_cueq_dispatch_seq()
-                    with extra_msa_ctx, _observe_persistent_cache_keys(resolved_cache) as obs_keys:
+                    val_ln_scan_ctx = _val_scan._cuda_ln_val_ctx(
+                        _val_scan.is_validation_only_model(model)
+                    )
+                    with extra_msa_ctx, val_ln_scan_ctx, _observe_persistent_cache_keys(resolved_cache) as obs_keys:
                         if val_cueq_permissive:
                             try:
                                 scan_lower_fn(
@@ -2186,19 +2506,29 @@ def precompile_af_model_fn(
                                     RuntimeWarning,
                                 )
                                 _pallas_mod.disable_val_cueq_on_runtime_error(reason)
+                                fallback_occurred = True
+                                effective_shape_key = _recompute_shape_key_after_val_cueq_fallback(
+                                    shape_key,
+                                    new_val_tm=_pallas_mod.active_validation_tri_mul_backend(),
+                                )
+                                lock_shapes = getattr(model, "_fbc_compile_lock_shapes", None)
+                                if isinstance(lock_shapes, dict) and role in lock_shapes:
+                                    lock_shapes[role] = effective_shape_key
                                 scan_cache = getattr(model, "_model", {}).get("_fbc_single_trunk_scan_cache")
                                 if isinstance(scan_cache, dict):
                                     scan_cache.pop(bundle_cache_sig, None)
                                 bundle, _ = _val_scan.get_or_build_validation_scan_bundle(
                                     model,
                                     is_static_empty=is_static_empty,
-                                    shape_key=shape_key,
+                                    static_no_dropout=scan_static_no_dropout,
+                                    shape_key=effective_shape_key,
                                     cache_dir=resolved_cache,
                                     cdu_mod=cdu,
                                 )
                                 raw_scan_fn = getattr(
                                     bundle["predict_fn"], "_fbc_compile_lock_orig", bundle["predict_fn"]
                                 )
+                                compiled_fn = raw_scan_fn
                                 obs_keys.clear()
                                 raw_scan_fn.lower(
                                     params_copy,
@@ -2215,7 +2545,7 @@ def precompile_af_model_fn(
                                 init_prev,
                                 dummy_keys_arr,
                             ).compile()
-                        observed_artifacts = list(obs_keys)
+                        observed_artifacts = obs_keys
                     # Publish unpromoted status BEFORE releasing _bg_trace_guard() against the
                     # actual val_scan bundle["predict_fn"] so foreground predict() promotes it cleanly.
                     mark_model_fn_unpromoted(
@@ -2251,15 +2581,34 @@ def precompile_af_model_fn(
 
                 call_inputs, _, extra_msa_ctx = prepare_static_empty_extra_msa_call(cdu, model, inputs_copy)
                 dummy_key = jax_mod.random.PRNGKey(0)
-                if str(role) == "fn" and _val_scan.is_validation_only_model(model):
+                is_val_fn_role = (
+                    str(role) == "fn" and _val_scan.is_validation_only_model(model)
+                )
+                static_no_dropout_single = False
+                if is_val_fn_role:
                     _val_scan._sync_single_pass_val_policy(model)
                     target_fn = model._model[role]
                     raw_fn = getattr(target_fn, "_fbc_compile_lock_orig", target_fn)
                     lower_fn = getattr(raw_fn, "lower", None)
                     if not callable(lower_fn):
                         return False
+                    static_no_dropout_single = _val_scan.resolve_validation_static_no_dropout(
+                        model, call_inputs
+                    )
+                    if static_no_dropout_single:
+                        call_inputs = dict(call_inputs)
+                        call_inputs["_fbc_static_dropout_off"] = None
+                compiled_fn = raw_fn
+                from . import af2_graph_patches as _af2_gp_rl
+
+                dropout_ctx = (
+                    _af2_gp_rl.static_dropout_off_context(True)
+                    if static_no_dropout_single
+                    else contextlib.nullcontext()
+                )
+                val_ln_ctx = _val_scan._cuda_ln_val_ctx(is_val_fn_role)
                 seq_before = _pallas_mod.val_cueq_dispatch_seq()
-                with extra_msa_ctx, _observe_persistent_cache_keys(resolved_cache) as obs_keys:
+                with extra_msa_ctx, dropout_ctx, val_ln_ctx, _observe_persistent_cache_keys(resolved_cache) as obs_keys:
                     if val_cueq_permissive:
                         try:
                             lower_fn(params_copy, model_params_list[0], call_inputs, dummy_key).compile()
@@ -2278,11 +2627,20 @@ def precompile_af_model_fn(
                                 RuntimeWarning,
                             )
                             _pallas_mod.disable_val_cueq_on_runtime_error(reason)
+                            fallback_occurred = True
+                            effective_shape_key = _recompute_shape_key_after_val_cueq_fallback(
+                                shape_key,
+                                new_val_tm=_pallas_mod.active_validation_tri_mul_backend(),
+                            )
+                            lock_shapes = getattr(model, "_fbc_compile_lock_shapes", None)
+                            if isinstance(lock_shapes, dict) and role in lock_shapes:
+                                lock_shapes[role] = effective_shape_key
                             _val_scan._refresh_model_fwd_callables_for_pg4(model)
                             model._fbc_single_staged_val_cueq = False
                             _val_scan._sync_single_pass_val_policy(model)
                             refreshed_fn = model._model[role]
                             refreshed_raw = getattr(refreshed_fn, "_fbc_compile_lock_orig", refreshed_fn)
+                            compiled_fn = refreshed_raw
                             obs_keys.clear()
                             refreshed_raw.lower(
                                 params_copy, model_params_list[0], call_inputs, dummy_key
@@ -2291,11 +2649,20 @@ def precompile_af_model_fn(
                         lower_fn(params_copy, model_params_list[0], call_inputs, dummy_key).compile()
                         if str(role) == "fn" and _pallas_mod.val_cueq_dispatch_seq() > seq_before:
                             model._fbc_single_staged_val_cueq = True
-                    observed_artifacts = list(obs_keys)
+                    observed_artifacts = obs_keys
                 # Publish unpromoted status BEFORE releasing _bg_trace_guard() so no staging-cache
                 # prune can interleave between lower().compile() returning and marking the role.
                 mark_model_fn_unpromoted(model, role)
 
+        if fallback_occurred:
+            marker_key = _role_marker_key(effective_shape_key, role)
+            already_persisted = bool(
+                marker_key is not None
+                and resolved_cache
+                and has_disk_cached_shape(marker_key, cache_dir=resolved_cache, cdu_mod=cdu)
+            )
+        if observed_artifacts:
+            observed_artifacts = _owned_cache_artifacts(compiled_fn, observed_artifacts)
         persisted_now = False
         if record_marker and marker_key is not None and resolved_cache and observed_artifacts:
             marker = record_disk_cached_shape(
@@ -2365,10 +2732,29 @@ def precompile_val_complex_background(
                 starting_pdb, chain, starting_pdb, int(length), adv, bool(multimer_validation),
                 isolate_rng=True,
             )
+        actual_pad_cap = getattr(cm, "_fbc_padded_capacity", None)
+        if shape_key is not None and not _val_shape_key_matches_model_capacity(
+            shape_key, length=int(length), actual_pad_cap=actual_pad_cap
+        ):
+            warnings.warn(
+                f"Rejecting background validation precompile: supplied shape_key={shape_key!r} "
+                f"does not match prepared model capacity {actual_pad_cap!r} (length={int(length)}).",
+                RuntimeWarning,
+            )
+            return False
+        eff_key = shape_key or build_val_complex_shape_key(
+            starting_pdb,
+            chain,
+            length,
+            advanced_settings,
+            multimer_validation,
+            padded_capacity=actual_pad_cap,
+            cdu_mod=cdu,
+        )
         return precompile_af_model_fn(
             cm,
             role="fn",
-            shape_key=key,
+            shape_key=eff_key,
             cache_dir=cache_dir,
             blocking=False,
             skip_if_disk_cached=False,
@@ -2382,19 +2768,64 @@ def precompile_val_complex_background(
     resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu)
     if not resolved_cache:
         return False
-    if has_disk_cached_shape(key, cache_dir=resolved_cache, cdu_mod=cdu):
-        return True
     tmp_vr = cdu.ValidationModelRuntime(max_cached_lengths=1)
     try:
+        try:
+            _, resolved_cap, resolved_padded = tmp_vr.resolve_complex_capacity(
+                starting_pdb, chain, int(length)
+            )
+            expected_uncached_cap = int(resolved_cap) if resolved_padded else None
+        except Exception:
+            expected_uncached_cap = None
+        if shape_key is not None and not _val_shape_key_matches_model_capacity(
+            shape_key, length=int(length), actual_pad_cap=expected_uncached_cap
+        ):
+            warnings.warn(
+                f"Rejecting uncached background validation precompile: supplied shape_key={shape_key!r} "
+                f"does not match expected capacity {expected_uncached_cap!r} (length={int(length)}).",
+                RuntimeWarning,
+            )
+            return False
+        if shape_key is None:
+            key = build_val_complex_shape_key(
+                starting_pdb,
+                chain,
+                length,
+                advanced_settings,
+                multimer_validation,
+                padded_capacity=expected_uncached_cap,
+                cdu_mod=cdu,
+            )
+        if has_disk_cached_shape(key, cache_dir=resolved_cache, cdu_mod=cdu):
+            return True
         with _bg_trace_guard():
             cm = tmp_vr.get_complex_model(
                 starting_pdb, chain, starting_pdb, int(length), adv, bool(multimer_validation),
                 isolate_rng=True,
             )
+        actual_pad_cap = getattr(cm, "_fbc_padded_capacity", None)
+        if shape_key is not None and not _val_shape_key_matches_model_capacity(
+            shape_key, length=int(length), actual_pad_cap=actual_pad_cap
+        ):
+            warnings.warn(
+                f"Rejecting uncached background validation precompile: supplied shape_key={shape_key!r} "
+                f"does not match prepared model capacity {actual_pad_cap!r} (length={int(length)}).",
+                RuntimeWarning,
+            )
+            return False
+        eff_key = shape_key or build_val_complex_shape_key(
+            starting_pdb,
+            chain,
+            length,
+            advanced_settings,
+            multimer_validation,
+            padded_capacity=actual_pad_cap,
+            cdu_mod=cdu,
+        )
         return precompile_af_model_fn(
             cm,
             role="fn",
-            shape_key=key,
+            shape_key=eff_key,
             cache_dir=resolved_cache,
             blocking=False,
             skip_if_disk_cached=True,
@@ -2569,17 +3000,25 @@ def prewarm_mpnn_model(
         existing = cdu._MPNN_MODEL_CACHE.get(cache_key)
         if existing is not None and not cdu._tree_has_deleted_array(getattr(existing, "_params", None)):
             return True
-        np_state = cdu.np.random.get_state()
-        py_state = random.getstate()
-        try:
-            mpnn_model = cdu.mk_mpnn_model(
+        construct_fn = getattr(cdu, "_construct_mpnn_model_isolated", None)
+        if callable(construct_fn):
+            mpnn_model = construct_fn(
                 backbone_noise=advanced_settings["backbone_noise"],
                 model_name=advanced_settings["model_path"],
                 weights=advanced_settings["mpnn_weights"],
             )
-        finally:
-            cdu.np.random.set_state(np_state)
-            random.setstate(py_state)
+        else:
+            np_state = cdu.np.random.get_state()
+            py_state = random.getstate()
+            try:
+                mpnn_model = cdu.mk_mpnn_model(
+                    backbone_noise=advanced_settings["backbone_noise"],
+                    model_name=advanced_settings["model_path"],
+                    weights=advanced_settings["mpnn_weights"],
+                )
+            finally:
+                cdu.np.random.set_state(np_state)
+                random.setstate(py_state)
         cdu._MPNN_MODEL_CACHE[cache_key] = mpnn_model
         return True
 
@@ -2639,6 +3078,7 @@ def warmup_campaign_shapes(
     include_mpnn: bool = True,
     allow_metal: bool = False,
     cache_dir: str | None = None,
+    memory_cap: float | str | None = None,
     cdu_mod=None,
 ) -> dict:
     """Pre-compile design, validation, and MPNN XLA shapes into the persistent cache.
@@ -2719,64 +3159,91 @@ def warmup_campaign_shapes(
     helicity = float(advanced_settings.get("weights_helicity", 0.0) or 0.0)
     enable_mpnn = bool(advanced_settings.get("enable_mpnn", True))
     detected_target_len: int | None = None
+    raw_lengths = target_settings.get("lengths")
+    campaign_length_range: tuple[int, int] | None = None
+    if isinstance(raw_lengths, (list, tuple)) and raw_lengths:
+        try:
+            campaign_length_range = (int(min(raw_lengths)), int(max(raw_lengths)))
+        except (TypeError, ValueError):
+            campaign_length_range = None
+    live_design_slots, live_complex_slots, live_binder_slots = resolve_effective_runtime_role_slots(
+        memory_cap=memory_cap,
+        length_range=campaign_length_range,
+        starting_pdb=starting_pdb,
+        chain=chains,
+        backend=backend,
+        cdu_mod=cdu,
+    )
+    warmed_design_shapes: set[tuple] = set()
+    warmed_val_complex_shapes: set[tuple] = set()
+    warmed_val_binder_shapes: set[tuple] = set()
 
     np_state = cdu.np.random.get_state()
     py_state = random.getstate()
     try:
         for length in warmup_lengths:
             if include_design:
-                design_rt = cdu.TrajectoryDesignRuntime(max_cached_lengths=1)
+                try:
+                    design_rt = cdu.TrajectoryDesignRuntime(
+                        max_cached_lengths=live_design_slots,
+                        length_range=campaign_length_range,
+                    )
+                except TypeError:
+                    design_rt = cdu.TrajectoryDesignRuntime(max_cached_lengths=1)
                 try:
                     af_model = design_rt.prepare(
                         starting_pdb, chains, hotspot, length, 0, helicity, advanced_settings
                     )
                     if detected_target_len is None and getattr(af_model, "_target_len", None):
                         detected_target_len = int(af_model._target_len)
-                    _design_grad_cap = (
-                        int(cdu._cuda_subbatch_threshold(validation_only=False))
-                        if (backend != "metal" and hasattr(cdu, "_cuda_subbatch_threshold"))
-                        else 384
+                    design_pad_cap = (
+                        getattr(af_model, "_fbc_padded_capacity", None)
+                        if getattr(af_model, "_fbc_padded_design", False)
+                        else None
                     )
-                    _design_val_cap = (
-                        int(cdu._cuda_subbatch_threshold(validation_only=True))
-                        if (backend != "metal" and hasattr(cdu, "_cuda_subbatch_threshold"))
-                        else 384
+                    shape_base = design_compile_key(
+                        af_model, length, advanced_settings, cdu, padded_capacity=design_pad_cap
                     )
-                    shape_base = (
-                        "design",
-                        backend,
-                        _design_grad_cap,
-                        _design_val_cap,
-                        getattr(af_model, "_target_len", None),
-                        int(length),
-                        bool(advanced_settings.get("use_multimer_design", True)),
-                        int(advanced_settings.get("num_recycles_design", 1)),
-                    )
-                    if precompile_af_model_fn(
-                        af_model,
-                        role="grad_fn",
-                        shape_key=shape_base,
-                        cache_dir=resolved_cache,
-                        blocking=True,
-                        require_persisted=True,
-                        cdu_mod=cdu,
-                    ):
+                    if shape_base in warmed_design_shapes:
                         summary["design_grad"].append(int(length))
-                    if precompile_af_model_fn(
-                        af_model,
-                        role="fn",
-                        shape_key=shape_base,
-                        cache_dir=resolved_cache,
-                        blocking=True,
-                        require_persisted=True,
-                        cdu_mod=cdu,
-                    ):
                         summary["design_fn"].append(int(length))
+                    else:
+                        ok_grad = precompile_af_model_fn(
+                            af_model,
+                            role="grad_fn",
+                            shape_key=shape_base,
+                            cache_dir=resolved_cache,
+                            blocking=True,
+                            require_persisted=True,
+                            cdu_mod=cdu,
+                        )
+                        if ok_grad:
+                            summary["design_grad"].append(int(length))
+                        ok_fn = precompile_af_model_fn(
+                            af_model,
+                            role="fn",
+                            shape_key=shape_base,
+                            cache_dir=resolved_cache,
+                            blocking=True,
+                            require_persisted=True,
+                            cdu_mod=cdu,
+                        )
+                        if ok_fn:
+                            summary["design_fn"].append(int(length))
+                        if ok_grad and ok_fn:
+                            warmed_design_shapes.add(shape_base)
                 finally:
                     design_rt.invalidate(hard_reset=False)
 
             if include_validation and enable_mpnn:
-                val_rt = cdu.ValidationModelRuntime(max_cached_lengths=1)
+                try:
+                    val_rt = cdu.ValidationModelRuntime(
+                        max_cached_lengths=live_complex_slots,
+                        max_binder_lengths=live_binder_slots,
+                        length_range=campaign_length_range,
+                    )
+                except TypeError:
+                    val_rt = cdu.ValidationModelRuntime(max_cached_lengths=1)
                 try:
                     val_settings = dict(advanced_settings)
                     needs_two_chain_traj = bool(
@@ -2805,9 +3272,15 @@ def warmup_campaign_shapes(
                         if detected_target_len is None and getattr(complex_model, "_target_len", None):
                             detected_target_len = int(complex_model._target_len)
                         val_complex_key = build_val_complex_shape_key(
-                            starting_pdb, chains, length, val_settings, multimer_validation, cdu_mod=cdu
+                            starting_pdb,
+                            chains,
+                            length,
+                            val_settings,
+                            multimer_validation,
+                            padded_capacity=getattr(complex_model, "_fbc_padded_capacity", None),
+                            cdu_mod=cdu,
                         )
-                        if precompile_af_model_fn(
+                        if val_complex_key in warmed_val_complex_shapes or precompile_af_model_fn(
                             complex_model,
                             role="fn",
                             shape_key=val_complex_key,
@@ -2816,6 +3289,7 @@ def warmup_campaign_shapes(
                             require_persisted=True,
                             cdu_mod=cdu,
                         ):
+                            warmed_val_complex_shapes.add(val_complex_key)
                             summary["validation_complex"].append(int(length))
 
                     binder_model = val_rt.get_binder_model(length, val_settings, multimer_validation)
@@ -2823,9 +3297,13 @@ def warmup_campaign_shapes(
 
                     _val_scan.configure_validation_scan(binder_model, val_settings)
                     val_binder_key = build_val_binder_shape_key(
-                        length, val_settings, multimer_validation, cdu_mod=cdu
+                        length,
+                        val_settings,
+                        multimer_validation,
+                        padded_capacity=getattr(binder_model, "_fbc_padded_capacity", None),
+                        cdu_mod=cdu,
                     )
-                    if precompile_af_model_fn(
+                    if val_binder_key in warmed_val_binder_shapes or precompile_af_model_fn(
                         binder_model,
                         role="fn",
                         shape_key=val_binder_key,
@@ -2834,6 +3312,7 @@ def warmup_campaign_shapes(
                         require_persisted=True,
                         cdu_mod=cdu,
                     ):
+                        warmed_val_binder_shapes.add(val_binder_key)
                         summary["validation_binder"].append(int(length))
                 finally:
                     val_rt.invalidate(hard_reset=False)

@@ -6,7 +6,7 @@
 ############## ColabDesign functions
 ####################################
 ### Import dependencies
-import gc, hashlib, os, re, shutil, math, pickle, sys
+import gc, hashlib, os, random, re, secrets, shutil, math, pickle, sys
 from collections import OrderedDict
 import contextlib
 import threading
@@ -267,8 +267,16 @@ def build_validation_fori_fn(model, *, use_lean_prev=True):
 
     def _fori_predict(params, model_params, shared_inputs, init_prev, keys_arr):
         num_recycles = keys_arr.shape[0] - 1
+        is_padded_val = bool(getattr(model, "_fbc_padded_validation", False))
+        if is_padded_val:
+            from .af2_padding import mask_padded_prev
+
+            init_prev = mask_padded_prev(init_prev, shared_inputs["seq_mask"])
         if use_initial_atom_pos:
             init_atom_pos = shared_inputs.get("initial_atom_pos", init_prev["prev_pos"])
+            if is_padded_val:
+                valid_1d = (jnp.asarray(shared_inputs["seq_mask"]) > 0)[:, None, None]
+                init_atom_pos = jnp.where(valid_1d, init_atom_pos, jnp.zeros_like(init_atom_pos))
 
             def _step_with_pos(i, carry):
                 prev_carry, atom_pos_carry = carry
@@ -281,6 +289,8 @@ def build_validation_fori_fn(model, *, use_lean_prev=True):
                     _, aux = full_fn(params, model_params, inp, keys_arr[i])
                     next_prev = aux["prev"]
                 next_prev = _normalize_carry_prev(next_prev, prev_carry)
+                if is_padded_val:
+                    next_prev = mask_padded_prev(next_prev, shared_inputs["seq_mask"])
                 next_pos = next_prev["prev_pos"]
                 if next_pos.dtype != atom_pos_carry.dtype:
                     next_pos = next_pos.astype(atom_pos_carry.dtype)
@@ -292,7 +302,11 @@ def build_validation_fori_fn(model, *, use_lean_prev=True):
             inp_last = dict(shared_inputs)
             inp_last["prev"] = final_prev
             inp_last["initial_atom_pos"] = final_atom_pos
-            return full_fn(params, model_params, inp_last, keys_arr[num_recycles])
+            loss, aux = full_fn(params, model_params, inp_last, keys_arr[num_recycles])
+            if is_padded_val and isinstance(aux, dict) and "prev" in aux:
+                aux = dict(aux)
+                aux["prev"] = mask_padded_prev(aux["prev"], shared_inputs["seq_mask"])
+            return loss, aux
 
         def _step_prev(i, prev_carry):
             inp = dict(shared_inputs)
@@ -302,12 +316,19 @@ def build_validation_fori_fn(model, *, use_lean_prev=True):
             else:
                 _, aux = full_fn(params, model_params, inp, keys_arr[i])
                 next_prev = aux["prev"]
-            return _normalize_carry_prev(next_prev, prev_carry)
+            next_prev = _normalize_carry_prev(next_prev, prev_carry)
+            if is_padded_val:
+                next_prev = mask_padded_prev(next_prev, shared_inputs["seq_mask"])
+            return next_prev
 
         final_prev = jax.lax.fori_loop(0, num_recycles, _step_prev, init_prev)
         inp_last = dict(shared_inputs)
         inp_last["prev"] = final_prev
-        return full_fn(params, model_params, inp_last, keys_arr[num_recycles])
+        loss, aux = full_fn(params, model_params, inp_last, keys_arr[num_recycles])
+        if is_padded_val and isinstance(aux, dict) and "prev" in aux:
+            aux = dict(aux)
+            aux["prev"] = mask_padded_prev(aux["prev"], shared_inputs["seq_mask"])
+        return loss, aux
 
     return jax.jit(_fori_predict)
 
@@ -429,6 +450,8 @@ def _tree_has_deleted_array(tree):
 
 def _normalize_device_inputs(model, dev):
     """Ensure params['seq'], inputs['prev'], initial_atom_pos, and opt scalars have uniform device types."""
+    from . import af2_padding
+
     seq = model._params.get("seq")
     if seq is not None and not (isinstance(seq, jax.Array) and seq.dtype == jnp.float32):
         model._params["seq"] = jax.device_put(jnp.asarray(seq, dtype=jnp.float32), dev)
@@ -445,12 +468,15 @@ def _normalize_device_inputs(model, dev):
 
     opt = model._inputs.get("opt")
     if isinstance(opt, dict):
-        for k in ("soft", "hard", "temp", "alpha", "learning_rate", "fape_cutoff"):
-            if k in opt and not isinstance(opt[k], (float, np.floating, jax.Array)):
-                opt[k] = float(opt[k])
-        for k in ("dropout", "pssm_hard", "norm_seq_grad", "sample_models"):
-            if k in opt and not isinstance(opt[k], bool):
-                opt[k] = bool(opt[k])
+        af2_padding.normalize_design_opt_scalars(opt)
+
+    if af2_padding.is_padded_design_model(model):
+        bias = model._inputs.get("bias")
+        if bias is not None and not (isinstance(bias, (np.ndarray, jax.Array)) and bias.dtype == np.float32):
+            model._inputs["bias"] = np.asarray(bias, dtype=np.float32)
+        for sk in ("_fbc_pad_target_len", "_fbc_pad_binder_len"):
+            if sk in model._inputs and not (isinstance(model._inputs[sk], np.int32)):
+                model._inputs[sk] = np.int32(model._inputs[sk])
 
 
 def _install_colabdesign_runtime_optimizations():
@@ -492,19 +518,270 @@ def _default_runtime_cache_len_slots():
     return 1 if explicit is None else explicit
 
 
-class TrajectoryDesignRuntime:
-    """AF2 weights and JIT functions for one active exact binder length (or bounded LRU)."""
+def _default_runtime_role_slots():
+    from . import runtime_lifecycle
+    return runtime_lifecycle.runtime_role_slots(_default_runtime_cache_len_slots())
 
-    def __init__(self, max_cached_lengths=None):
+
+class TrajectoryDesignRuntime:
+    """Exact-length and adaptive padded design runtimes with bounded, optionally schedule-aware eviction."""
+
+    def __init__(self, max_cached_lengths=None, *, length_range=None):
+        from . import af2_padding
+
         self.model = None
         self.signature = None
         self.lengths = set()
         self.initial_opt = None
         self._warm_snapshot = None
+        self._active_cache_key = None
+        self.last_prepare_fresh = True
+        self.last_prepare_padded = False
+        self.last_prepare_capacity = None
         if max_cached_lengths is None:
-            max_cached_lengths = _default_runtime_cache_len_slots()
+            max_cached_lengths, _, _ = _default_runtime_role_slots()
         self.max_cached_lengths = max(1, int(max_cached_lengths))
+        self._length_range = (
+            af2_padding.normalize_length_range(length_range)
+            if length_range is not None
+            else af2_padding.parse_length_range_env(af2_padding.DESIGN_LENGTH_RANGE_ENV)
+        )
+        self._target_len_cache = {}
         self._length_cache = OrderedDict()
+        self.eviction_candidate = None
+
+    def configure_length_range(self, min_length, max_length=None):
+        """Set inclusive campaign binder length range ``(min_len, max_len)`` for adaptive design padding."""
+        from . import af2_padding
+
+        if max_length is None:
+            self._length_range = af2_padding.normalize_length_range(min_length)
+        else:
+            self._length_range = af2_padding.normalize_length_range((min_length, max_length))
+
+    def _effective_length_range(self):
+        from . import af2_padding
+
+        if self._length_range is not None:
+            return self._length_range
+        return af2_padding.parse_length_range_env(af2_padding.DESIGN_LENGTH_RANGE_ENV)
+
+    def _get_target_len(self, starting_pdb, chain, target_key=None):
+        from . import af2_padding
+
+        tkey = target_key if target_key is not None else _target_pdb_key(starting_pdb)
+        cache_id = (tkey, str(chain))
+        cached = self._target_len_cache.get(cache_id)
+        if cached is not None:
+            return cached
+        n = af2_padding.count_target_residues(starting_pdb, chain)
+        if n is not None and n > 0:
+            self._target_len_cache[cache_id] = int(n)
+            return int(n)
+        return None
+
+    def _default_cuda_limits(self):
+        try:
+            backend = jax.default_backend()
+        except Exception:
+            backend = "cpu"
+        if backend == "metal":
+            return 384, 384
+        return (
+            _cuda_subbatch_threshold(validation_only=False),
+            _cuda_subbatch_threshold(validation_only=True),
+        )
+
+    def resolve_design_capacity(
+        self,
+        starting_pdb,
+        chain,
+        length,
+        *,
+        settings=None,
+        cuda_limit=None,
+        cuda_val_limit=None,
+        target_key=None,
+        backend=None,
+        effective_vram_gib=None,
+    ):
+        """Return ``(target_len, capacity_or_length, padded_active)`` for AF2 binder design."""
+        from . import af2_padding
+
+        length_i = int(length)
+        mode = af2_padding.parse_pad_mode(af2_padding.PAD_DESIGN_ENV, default="auto")
+        if mode == "off":
+            return None, length_i, False
+        if backend is None:
+            try:
+                eff_backend = str(jax.default_backend()).lower()
+            except Exception:
+                eff_backend = "cpu"
+        else:
+            eff_backend = str(backend).lower()
+        if mode == "auto" and eff_backend not in ("gpu", "cuda"):
+            return None, length_i, False
+        ok_cfg, _ = af2_padding.can_pad_design_settings(
+            settings, mode=mode, backend=eff_backend
+        )
+        if not ok_cfg:
+            return None, length_i, False
+        lrange = self._effective_length_range()
+        if mode == "auto" and lrange is None:
+            return None, length_i, False
+        t_len = self._get_target_len(starting_pdb, chain, target_key=target_key)
+        if t_len is None:
+            return None, length_i, False
+        if cuda_limit is None or cuda_val_limit is None:
+            def_grad, def_val = self._default_cuda_limits()
+            if cuda_limit is None:
+                cuda_limit = def_grad
+            if cuda_val_limit is None:
+                cuda_val_limit = def_val
+        min_tot = (t_len + lrange[0]) if lrange is not None else None
+        max_tot = (t_len + lrange[1]) if lrange is not None else None
+        eff_vram = effective_vram_gib
+        if eff_vram is None and eff_backend in ("gpu", "cuda"):
+            try:
+                from . import cuda_utils
+
+                v_val = float(cuda_utils._effective_gpu_vram_gib())
+                if math.isfinite(v_val) and v_val > 0.0:
+                    eff_vram = v_val
+            except Exception:
+                eff_vram = None
+        eff_slots = self._effective_design_max_slots(
+            starting_pdb,
+            chain,
+            length_i,
+            backend=eff_backend,
+            effective_total=max_tot if max_tot is not None else (t_len + length_i),
+            effective_vram_gib=eff_vram,
+        )
+        if mode == "auto" and lrange is not None and (lrange[1] - lrange[0] + 1) <= eff_slots:
+            return None, length_i, False
+        cap, active = af2_padding.resolve_design_capacity(
+            t_len + length_i,
+            min_total=min_tot,
+            max_total=max_tot,
+            slots=eff_slots,
+            cuda_limit=cuda_limit,
+            cuda_val_limit=cuda_val_limit,
+            mode=mode,
+            backend=eff_backend,
+            effective_vram_gib=eff_vram,
+        )
+        return t_len, cap, active
+
+    def has_warm_design(self, starting_pdb, chain, length, *, settings=None):
+        """Return True when the exact or padded bucket design model covering ``length`` is resident."""
+        length_i = int(length)
+        if length_i in self.lengths or length_i in self._length_cache:
+            return True
+        try:
+            _, cap, active = self.resolve_design_capacity(
+                starting_pdb, chain, length_i, settings=settings
+            )
+        except Exception:
+            return False
+        if not active:
+            return False
+        pad_key = ("pad", int(cap))
+        return pad_key in self._length_cache or pad_key in self.lengths
+
+    def _make_room(self, *, target_slots=None, keep_length=None):
+        """Evict the schedule-furthest (or LRU) cached design length/bucket when full."""
+        limit = self.max_cached_lengths if target_slots is None else max(1, int(target_slots))
+        while len(self._length_cache) >= limit:
+            candidates = [k for k in self._length_cache if k != keep_length]
+            if not candidates:
+                break
+            victim = candidates[0]
+            if self.eviction_candidate is not None and all(isinstance(k, int) for k in candidates):
+                try:
+                    selected = self.eviction_candidate(tuple(candidates))
+                    if selected in candidates:
+                        victim = selected
+                except Exception as exc:
+                    warnings.warn(f"Length preview failed, falling back to LRU: {exc}", RuntimeWarning)
+            model = self._length_cache.pop(victim)[0]
+            self.lengths.discard(victim)
+            if self.model is model:
+                self.model = self.initial_opt = self._warm_snapshot = None
+                self._active_cache_key = None
+            _release_af_model_state(model)
+            if hasattr(model, "_fbc_zero_prev_cache"):
+                delattr(model, "_fbc_zero_prev_cache")
+
+    def _effective_design_max_slots(
+        self,
+        starting_pdb,
+        chain,
+        length,
+        *,
+        backend,
+        effective_total=None,
+        effective_vram_gib=None,
+    ):
+        """Cap residency to 1 slot on <42 GiB CUDA when entering an expanded unchunked tier."""
+        if self.max_cached_lengths <= 1 or str(backend).lower() not in ("gpu", "cuda"):
+            return self.max_cached_lengths
+        try:
+            from . import af2_padding, contracts, cuda_utils
+
+            eff_vram = (
+                float(effective_vram_gib)
+                if effective_vram_gib is not None
+                else float(cuda_utils._effective_gpu_vram_gib())
+            )
+            if not math.isfinite(eff_vram) or eff_vram <= 0.0 or eff_vram >= 42.0:
+                return self.max_cached_lengths
+            check_total = int(effective_total) if effective_total is not None else None
+            if check_total is None:
+                t_len = None
+                if self.model is not None and getattr(self.model, "_target_len", None):
+                    t_len = int(self.model._target_len)
+                elif self._length_cache:
+                    first_m = next(iter(self._length_cache.values()))[0]
+                    if getattr(first_m, "_target_len", None):
+                        t_len = int(first_m._target_len)
+                if t_len is None:
+                    t_len = af2_padding.count_target_residues(starting_pdb, chain)
+                if t_len is not None:
+                    check_total = t_len + int(length)
+            resolved = contracts.effective_design_lru_slots(
+                self.max_cached_lengths,
+                effective_vram_gib=eff_vram,
+                max_total_len=check_total,
+                backend=backend,
+            )
+            if resolved <= 1:
+                return 1
+            for entry_m, _, _ in self._length_cache.values():
+                entry_cap = getattr(entry_m, "_fbc_padded_capacity", None)
+                entry_tot = (
+                    int(entry_cap)
+                    if entry_cap is not None
+                    else (
+                        int(sum(entry_m._lengths))
+                        if getattr(entry_m, "_lengths", None)
+                        else None
+                    )
+                )
+                if (
+                    entry_tot is not None
+                    and contracts.effective_design_lru_slots(
+                        self.max_cached_lengths,
+                        effective_vram_gib=eff_vram,
+                        max_total_len=entry_tot,
+                        backend=backend,
+                    )
+                    <= 1
+                ):
+                    return 1
+        except Exception:
+            pass
+        return self.max_cached_lengths
 
     def invalidate(self, *, hard_reset=True):
         """Retire cached runners after their outputs and validators are finished.
@@ -513,22 +790,18 @@ class TrajectoryDesignRuntime:
         ``_SHARED_AF_PARAMS``, ``_MPNN_MODEL_CACHE``, and ``_SHARED_OPT_CACHE``).
         Only clears global JAX caches when ``hard_reset=True``.
         """
-        retired = []
-        if self.model is not None:
-            retired.append(self.model)
-        for _, entry in list(self._length_cache.items()):
-            if entry[0] is not self.model:
-                retired.append(entry[0])
+        from . import runtime_lifecycle
+        for model in [self.model] + [entry[0] for entry in self._length_cache.values()]:
+            if hasattr(model, "_fbc_zero_prev_cache"):
+                delattr(model, "_fbc_zero_prev_cache")
+        del model
         self.model = self.initial_opt = self.signature = None
         self._warm_snapshot = None
+        self._active_cache_key = None
+        self.last_prepare_padded = False
+        self.last_prepare_capacity = None
         self._length_cache.clear()
         self.lengths.clear()
-        # ColabDesign's bound methods and callbacks form reference cycles.
-        from . import runtime_lifecycle
-        for m in retired:
-            if hasattr(m, "_fbc_zero_prev_cache"):
-                delattr(m, "_fbc_zero_prev_cache")
-        del retired
         runtime_lifecycle.retire_runtime_caches(sys.modules.get(__name__), hard_reset=hard_reset)
 
     def release_outputs(self, *, prune_staging_caches=False, protected_runtimes=()):
@@ -542,55 +815,95 @@ class TrajectoryDesignRuntime:
         )
 
     def _apply_design_weights(self, model, helicity, settings, *, fresh):
-        model.opt["weights"].update(pae=settings["weights_pae_intra"], plddt=settings["weights_plddt"],
-                                    i_pae=settings["weights_pae_inter"], con=settings["weights_con_intra"],
-                                    i_con=settings["weights_con_inter"])
-        model.opt["con"].update(num=settings["intra_contact_number"], cutoff=settings["intra_contact_distance"],
-                                binary=False, seqsep=9)
-        model.opt["i_con"].update(num=settings["inter_contact_number"], cutoff=settings["inter_contact_distance"],
-                                  binary=False)
+        model.opt["weights"].update(
+            pae=float(settings["weights_pae_intra"]),
+            plddt=float(settings["weights_plddt"]),
+            i_pae=float(settings["weights_pae_inter"]),
+            con=float(settings["weights_con_intra"]),
+            i_con=float(settings["weights_con_inter"]),
+        )
+        model.opt["con"].update(
+            num=int(settings["intra_contact_number"]),
+            cutoff=float(settings["intra_contact_distance"]),
+            binary=False,
+            seqsep=9,
+        )
+        model.opt["i_con"].update(
+            num=int(settings["inter_contact_number"]),
+            cutoff=float(settings["inter_contact_distance"]),
+            binary=False,
+        )
 
         losses = []
         if settings["use_rg_loss"]:
-            losses.append(("rg", add_rg_loss, settings["weights_rg"]))
+            losses.append(("rg", add_rg_loss, float(settings["weights_rg"])))
         if settings["use_i_ptm_loss"]:
-            losses.append(("i_ptm", add_i_ptm_loss, settings["weights_iptm"]))
+            losses.append(("i_ptm", add_i_ptm_loss, float(settings["weights_iptm"])))
         if settings["use_termini_distance_loss"]:
-            losses.append(("NC", add_termini_distance_loss, settings["weights_termini_loss"]))
-        losses.append(("helix", add_helix_loss, helicity))
+            losses.append(("NC", add_termini_distance_loss, float(settings["weights_termini_loss"])))
+        losses.append(("helix", add_helix_loss, float(helicity)))
         for name, register, weight in losses:
             if fresh:
                 register(model, weight)
             else:
-                model.opt["weights"][name] = weight
+                model.opt["weights"][name] = float(weight)
 
     def prepare(self, starting_pdb, chain, hotspot, length, seed, helicity, settings):
-        from . import runtime_lifecycle
+        from . import af2_padding, runtime_lifecycle, val_scan
         _install_colabdesign_runtime_optimizations()
         cdu_mod = sys.modules.get(__name__)
         backend = jax.default_backend()
         cuda_limit = _cuda_subbatch_threshold(validation_only=False) if backend != "metal" else 384
         cuda_val_limit = _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
         target = _target_pdb_key(starting_pdb)
-        signature = (backend, cuda_limit, cuda_val_limit, target, chain, hotspot, settings["af_params_dir"], settings["use_multimer_design"],
-                     settings["num_recycles_design"], settings["use_rg_loss"],
-                     settings["use_i_ptm_loss"], settings["use_termini_distance_loss"])
-        warm_key = (signature, int(length), settings["omit_AAs"],
-                    settings["rm_template_seq_design"], settings["rm_template_sc_design"],
-                    os.environ.get("FREEBINDCRAFT_METAL_CHUNKING", ""),
-                    os.environ.get("FREEBINDCRAFT_CUDA_FLASH_CHUNKS", ""),
-                    os.environ.get("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE", ""))
+        length_i = int(length)
+        t_len_pad, cap_total, padded_active = self.resolve_design_capacity(
+            starting_pdb,
+            chain,
+            length_i,
+            settings=settings,
+            cuda_limit=cuda_limit,
+            cuda_val_limit=cuda_val_limit,
+            target_key=target,
+            backend=backend,
+        )
+        design_graph_policy = val_scan.resolve_design_graph_policy_signature(backend=backend)
+        cache_key = ("pad", int(cap_total)) if padded_active else length_i
+        signature = (
+            backend, cuda_limit, cuda_val_limit, target, chain, hotspot,
+            settings["af_params_dir"], settings["use_multimer_design"],
+            settings["num_recycles_design"], settings["use_rg_loss"],
+            settings["use_i_ptm_loss"], settings["use_termini_distance_loss"],
+            bool(padded_active), design_graph_policy,
+        )
+        warm_key = (
+            signature, cache_key, settings["omit_AAs"],
+            settings["rm_template_seq_design"], settings["rm_template_sc_design"],
+            os.environ.get("FREEBINDCRAFT_METAL_CHUNKING", ""),
+            os.environ.get("FREEBINDCRAFT_CUDA_FLASH_CHUNKS", ""),
+            os.environ.get("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE", ""),
+        )
 
+        eff_max_slots = self._effective_design_max_slots(
+            starting_pdb,
+            chain,
+            length_i,
+            backend=backend,
+            effective_total=int(cap_total) if padded_active else None,
+        )
         if self.signature is not None and signature != self.signature:
-            self.invalidate(hard_reset=(self.max_cached_lengths == 1))
-        elif self.max_cached_lengths > 1 and length in self._length_cache:
-            self._length_cache.move_to_end(length)
-            cached_model, cached_opt, cached_snap = self._length_cache[length]
+            self.invalidate(hard_reset=(eff_max_slots == 1))
+        elif self.max_cached_lengths > 1 and cache_key in self._length_cache:
+            if eff_max_slots <= 1 and len(self._length_cache) > 1:
+                self._make_room(target_slots=1, keep_length=cache_key)
+            self._length_cache.move_to_end(cache_key)
+            cached_model, cached_opt, cached_snap = self._length_cache[cache_key]
             if _tree_has_deleted_array(getattr(cached_model, "_model_params", None)):
-                self._length_cache.pop(length, None)
-                self.lengths.discard(length)
+                self._length_cache.pop(cache_key, None)
+                self.lengths.discard(cache_key)
                 prev_model = self.model if self.model is not cached_model else None
                 self.model = self.initial_opt = self._warm_snapshot = None
+                self._active_cache_key = None
                 runtime_lifecycle.release_transient_buffers(
                     prev_model, cached_model, drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
                 )
@@ -600,52 +913,57 @@ class TrajectoryDesignRuntime:
                         self.model, clear_jax_caches=False, cdu_mod=cdu_mod
                     )
                 self.model, self.initial_opt, self._warm_snapshot = cached_model, cached_opt, cached_snap
+        elif self.max_cached_lengths > 1 and self._length_cache:
+            self._make_room(target_slots=eff_max_slots)
+            if self.model is not None:
+                _release_af_model_state(self.model)
+            self.model = self.initial_opt = self._warm_snapshot = None
+            self._active_cache_key = None
+            hard_reset = (
+                not self._length_cache
+                or runtime_lifecycle.should_hard_reset_on_pressure(cdu_mod)
+            )
+            runtime_lifecycle.release_transient_buffers(
+                clear_jax_caches=hard_reset, cdu_mod=cdu_mod
+            )
         elif self.model is not None:
             # CUDA prep chooses its subbatch regime on construction across both gradient and forward caps.
+            prev_total = int(
+                getattr(self.model, "_fbc_padded_capacity", None) or sum(self.model._lengths)
+            )
+            eff_total = int(cap_total) if padded_active else (self.model._target_len + length_i)
             crosses_boundary = (
                 backend != "metal"
                 and (
-                    (sum(self.model._lengths) > cuda_limit) != (self.model._target_len + length > cuda_limit)
-                    or (sum(self.model._lengths) > cuda_val_limit) != (self.model._target_len + length > cuda_val_limit)
+                    (prev_total > cuda_limit) != (eff_total > cuda_limit)
+                    or (prev_total > cuda_val_limit) != (eff_total > cuda_val_limit)
                 )
             )
             params_deleted = _tree_has_deleted_array(getattr(self.model, "_model_params", None))
-            if self.max_cached_lengths == 1:
-                if length not in self.lengths or crosses_boundary or params_deleted:
-                    self.invalidate(hard_reset=True)
-            else:
-                if length not in self._length_cache:
-                    evicted_models = []
-                    if self.model is not None:
-                        _release_af_model_state(self.model)
-                    while len(self._length_cache) >= self.max_cached_lengths:
-                        evicted_len, evicted_entry = self._length_cache.popitem(last=False)
-                        self.lengths.discard(evicted_len)
-                        evicted_model = evicted_entry[0]
-                        _release_af_model_state(evicted_model)
-                        if hasattr(evicted_model, "_fbc_zero_prev_cache"):
-                            delattr(evicted_model, "_fbc_zero_prev_cache")
-                        evicted_models.append(evicted_model)
-                        del evicted_model, evicted_entry
-                    self.model = self.initial_opt = self._warm_snapshot = None
-                    del evicted_models
-                    hard_reset = (
-                        not self._length_cache
-                        or runtime_lifecycle.should_hard_reset_on_pressure(cdu_mod)
-                    )
-                    runtime_lifecycle.release_transient_buffers(
-                        clear_jax_caches=hard_reset, cdu_mod=cdu_mod
-                    )
+            if cache_key not in self.lengths or crosses_boundary or params_deleted:
+                self.invalidate(hard_reset=True)
 
         fresh = self.model is None
         self.last_prepare_fresh = fresh
-        if length in self.lengths and not fresh:
-            vprint(f"[AF2] Reusing design runtime for binder length {length}")
+        self.last_prepare_padded = bool(padded_active)
+        self.last_prepare_capacity = int(cap_total) if padded_active else None
+        if cache_key in self.lengths and not fresh:
+            if padded_active:
+                vprint(
+                    f"[AF2] Reusing padded design bucket cap={cap_total} for binder length {length_i}"
+                )
+            else:
+                vprint(f"[AF2] Reusing design runtime for binder length {length_i}")
         try:
             if fresh:
-                self.model = mk_afdesign_model(protocol="binder", debug=False, data_dir=settings["af_params_dir"],
-                    use_multimer=settings["use_multimer_design"], num_recycles=settings["num_recycles_design"],
-                    best_metric="loss")
+                self.model = mk_afdesign_model(
+                    protocol="binder",
+                    debug=False,
+                    data_dir=settings["af_params_dir"],
+                    use_multimer=settings["use_multimer_design"],
+                    num_recycles=settings["num_recycles_design"],
+                    best_metric="loss",
+                )
                 self.initial_opt = copy_dict(self.model.opt)
             model = self.model
             snap = self._warm_snapshot
@@ -656,7 +974,54 @@ class TrajectoryDesignRuntime:
                 and model.prep_inputs == snap["prep_fn"]
                 and not _tree_has_deleted_array(snap["inputs"])
             )
-            if can_fast_warm:
+            if padded_active:
+                cap_binder = int(cap_total) - int(t_len_pad)
+                if can_fast_warm:
+                    model._inputs = copy_dict(snap["inputs"])
+                    model._opt = copy_dict(snap["opt"])
+                    model.opt = copy_dict(snap["opt"])
+                else:
+                    model.opt = copy_dict(self.initial_opt)
+                    if getattr(model, "_fbc_padded_design", False):
+                        model._fbc_real_binder_len = cap_binder
+                    model.prep_inputs(
+                        pdb_filename=starting_pdb,
+                        chain=chain,
+                        binder_len=cap_binder,
+                        hotspot=hotspot,
+                        seed=seed,
+                        rm_aa=settings["omit_AAs"],
+                        rm_target_seq=settings["rm_template_seq_design"],
+                        rm_target_sc=settings["rm_template_sc_design"],
+                    )
+                    af2_padding.install_padded_design_model(
+                        model,
+                        capacity=int(cap_total),
+                        target_len=int(t_len_pad),
+                    )
+                    self._apply_design_weights(model, helicity, settings, fresh=fresh)
+                    ok_cb, cb_reason = af2_padding.validate_padded_design_callbacks(model)
+                    if not ok_cb:
+                        raise RuntimeError(f"Unsupported callback for padded design: {cb_reason}")
+                    base_inputs = copy_dict(model._inputs)
+                    base_inputs.pop("prev", None)
+                    base_inputs.pop("opt", None)
+                    self._warm_snapshot = {
+                        "key": warm_key,
+                        "inputs": base_inputs,
+                        "opt": copy_dict(model._opt),
+                        "prep_fn": model.prep_inputs,
+                    }
+                af2_padding.configure_padded_design_length(
+                    model,
+                    target_len=int(t_len_pad),
+                    binder_len=length_i,
+                    capacity=int(cap_total),
+                )
+                model.restart(seed=seed, rm_aa=settings["omit_AAs"])
+                self._apply_design_weights(model, helicity, settings, fresh=False)
+                af2_padding.normalize_design_opt_scalars(model.opt)
+            elif can_fast_warm:
                 model._inputs = copy_dict(snap["inputs"])
                 model._opt = copy_dict(snap["opt"])
                 model.opt = copy_dict(snap["opt"])
@@ -665,9 +1030,16 @@ class TrajectoryDesignRuntime:
             else:
                 # prep_inputs snapshots opt as restart defaults and runs Metal's memory preflight.
                 model.opt = copy_dict(self.initial_opt)
-                model.prep_inputs(pdb_filename=starting_pdb, chain=chain, binder_len=length, hotspot=hotspot,
-                                  seed=seed, rm_aa=settings["omit_AAs"], rm_target_seq=settings["rm_template_seq_design"],
-                                  rm_target_sc=settings["rm_template_sc_design"])
+                model.prep_inputs(
+                    pdb_filename=starting_pdb,
+                    chain=chain,
+                    binder_len=length_i,
+                    hotspot=hotspot,
+                    seed=seed,
+                    rm_aa=settings["omit_AAs"],
+                    rm_target_seq=settings["rm_template_seq_design"],
+                    rm_target_sc=settings["rm_template_sc_design"],
+                )
                 self._apply_design_weights(model, helicity, settings, fresh=fresh)
                 base_inputs = copy_dict(model._inputs)
                 base_inputs.pop("prev", None)
@@ -678,50 +1050,187 @@ class TrajectoryDesignRuntime:
                     "opt": copy_dict(model._opt),
                     "prep_fn": model.prep_inputs,
                 }
+            design_lock_shape = runtime_lifecycle.design_compile_key(
+                model,
+                length_i,
+                settings,
+                cdu_mod,
+                padded_capacity=int(cap_total) if padded_active else None,
+            )
+            runtime_lifecycle.wrap_model_first_compile_lock(
+                model, role="grad_fn", shape_key=design_lock_shape, cdu_mod=cdu_mod
+            )
+            runtime_lifecycle.wrap_model_first_compile_lock(
+                model, role="fn", shape_key=design_lock_shape, cdu_mod=cdu_mod
+            )
         except Exception:
             # Preparation mutates the model incrementally. Retire a partially prepared runner.
             self.invalidate(hard_reset=True)
             raise
 
-        design_lock_shape = (
-            "design",
-            backend,
-            getattr(model, "_target_len", None),
-            int(length),
-            bool(settings["use_multimer_design"]),
-            int(settings["num_recycles_design"]),
-        )
-        runtime_lifecycle.wrap_model_first_compile_lock(
-            model, role="grad_fn", shape_key=design_lock_shape, cdu_mod=cdu_mod
-        )
-        runtime_lifecycle.wrap_model_first_compile_lock(
-            model, role="fn", shape_key=design_lock_shape, cdu_mod=cdu_mod
-        )
         self.signature = signature
-        self.lengths.add(length)
+        self._active_cache_key = cache_key
+        self.lengths.add(cache_key)
         if self.max_cached_lengths > 1:
-            self._length_cache[length] = (self.model, self.initial_opt, self._warm_snapshot)
-            self._length_cache.move_to_end(length)
+            if eff_max_slots > 1 and str(backend).lower() in ("gpu", "cuda"):
+                try:
+                    from . import contracts, cuda_utils
+
+                    eff_vram = float(cuda_utils._effective_gpu_vram_gib())
+                    m_cap = getattr(self.model, "_fbc_padded_capacity", None)
+                    m_tot = int(m_cap) if m_cap is not None else (
+                        int(sum(self.model._lengths)) if getattr(self.model, "_lengths", None) else None
+                    )
+                    if m_tot is not None and contracts.is_expanded_cuda_unchunked_tier(m_tot, eff_vram):
+                        eff_max_slots = 1
+                except Exception:
+                    pass
+            if eff_max_slots <= 1 and self._length_cache:
+                self._make_room(target_slots=1, keep_length=cache_key)
+            self._length_cache[cache_key] = (self.model, self.initial_opt, self._warm_snapshot)
+            self._length_cache.move_to_end(cache_key)
         return model
 
 
 class ValidationModelRuntime:
-    """Cached complex and lazy monomer AF2 validation models with bounded LRU residency."""
+    """Cached complex and lazy monomer AF2 validation models with bounded LRU & adaptive padding."""
 
-    def __init__(self, max_cached_lengths=None):
+    def __init__(self, max_cached_lengths=None, *, max_binder_lengths=None, length_range=None):
+        from . import af2_padding
+
         self.complex_model = None
         self.complex_signature = None
         self.binder_model = None
         self.binder_signature = None
         self.length = None
+        self._active_complex_key = None
+        self._active_binder_key = None
         self.last_complex_fresh = True
         self.last_binder_fresh = True
+        self.last_complex_padded = False
+        self.last_binder_padded = False
+        self.last_complex_capacity = None
+        self.last_binder_capacity = None
         if max_cached_lengths is None:
-            max_cached_lengths = _default_runtime_cache_len_slots()
-        self.max_cached_lengths = max(1, int(max_cached_lengths))
+            _, max_cached_lengths, binder_default = _default_runtime_role_slots()
+        else:
+            binder_default = max_cached_lengths
+        self.max_complex_lengths = max(1, int(max_cached_lengths))
+        self.max_binder_lengths = max(1, int(binder_default if max_binder_lengths is None else max_binder_lengths))
+        # Use the coupled single-length path only when both roles are singletons.
+        self.max_cached_lengths = max(self.max_complex_lengths, self.max_binder_lengths)
+        self._length_range = (
+            af2_padding.normalize_length_range(length_range)
+            if length_range is not None
+            else af2_padding.parse_length_range_env()
+        )
+        self._target_len_cache = {}
         self._complex_cache = OrderedDict()
         self._binder_cache = OrderedDict()
         self._lock = threading.RLock()
+
+    def configure_length_range(self, min_length, max_length=None):
+        """Set inclusive campaign binder length range ``(min_len, max_len)`` for adaptive padding."""
+        from . import af2_padding
+
+        with self._lock:
+            if max_length is None:
+                self._length_range = af2_padding.normalize_length_range(min_length)
+            else:
+                self._length_range = af2_padding.normalize_length_range((min_length, max_length))
+
+    def _effective_length_range(self):
+        from . import af2_padding
+
+        if self._length_range is not None:
+            return self._length_range
+        return af2_padding.parse_length_range_env()
+
+    def _get_target_len(self, starting_pdb, chain, target_key=None):
+        from . import af2_padding
+
+        tkey = target_key if target_key is not None else _target_pdb_key(starting_pdb)
+        cache_id = (tkey, str(chain))
+        cached = self._target_len_cache.get(cache_id)
+        if cached is not None:
+            return cached
+        n = af2_padding.count_target_residues(starting_pdb, chain)
+        if n is not None and n > 0:
+            self._target_len_cache[cache_id] = int(n)
+            return int(n)
+        return None
+
+    def _default_cuda_limit(self):
+        """Return canonical CUDA validation unchunked cap shared across capacity queries."""
+        try:
+            backend = jax.default_backend()
+        except Exception:
+            backend = "cpu"
+        return _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
+
+    def resolve_complex_capacity(self, starting_pdb, chain, length, *, cuda_limit=None, target_key=None):
+        """Return ``(target_len, capacity_or_total, padded_active)`` for complex validation."""
+        from . import af2_padding
+
+        length_i = int(length)
+        mode = af2_padding.parse_pad_mode(af2_padding.PAD_VALIDATION_ENV, default="auto")
+        if mode == "off":
+            return None, length_i, False
+        lrange = self._effective_length_range()
+        if mode == "auto" and lrange is None:
+            return None, length_i, False
+        if mode == "auto" and (lrange[1] - lrange[0] + 1) <= self.max_complex_lengths:
+            return None, length_i, False
+        t_len = self._get_target_len(starting_pdb, chain, target_key=target_key)
+        if t_len is None:
+            return None, length_i, False
+        resolved_cuda_limit = self._default_cuda_limit() if cuda_limit is None else cuda_limit
+        min_tot = (t_len + lrange[0]) if lrange is not None else None
+        max_tot = (t_len + lrange[1]) if lrange is not None else None
+        cap, active = af2_padding.resolve_validation_capacity(
+            t_len + length_i,
+            min_total=min_tot,
+            max_total=max_tot,
+            slots=self.max_complex_lengths,
+            cuda_limit=resolved_cuda_limit,
+            mode=mode,
+        )
+        return t_len, cap, active
+
+    def resolve_binder_capacity(self, length, *, cuda_limit=None):
+        """Return ``(capacity_or_length, padded_active)`` for monomer validation."""
+        from . import af2_padding
+
+        length_i = int(length)
+        mode = af2_padding.parse_pad_mode(af2_padding.PAD_VALIDATION_ENV, default="auto")
+        if mode == "off":
+            return length_i, False
+        lrange = self._effective_length_range()
+        min_b = lrange[0] if lrange is not None else None
+        max_b = lrange[1] if lrange is not None else None
+        resolved_cuda_limit = self._default_cuda_limit() if cuda_limit is None else cuda_limit
+        return af2_padding.resolve_validation_capacity(
+            length_i,
+            min_total=min_b,
+            max_total=max_b,
+            slots=self.max_binder_lengths,
+            cuda_limit=resolved_cuda_limit,
+            mode=mode,
+        )
+
+    def has_warm_complex(self, starting_pdb, chain, length, *, cuda_limit=None):
+        """Return True when the exact or padded bucket model covering ``length`` is resident."""
+        with self._lock:
+            length_i = int(length)
+            if length_i in self._complex_cache:
+                return True
+            try:
+                _, cap, active = self.resolve_complex_capacity(
+                    starting_pdb, chain, length_i, cuda_limit=cuda_limit
+                )
+            except Exception:
+                return False
+            return bool(active and ("pad", int(cap)) in self._complex_cache)
 
     @property
     def complex_lengths(self):
@@ -755,6 +1264,12 @@ class ValidationModelRuntime:
             self.complex_model = self.complex_signature = None
             self.binder_model = self.binder_signature = None
             self.length = None
+            self._active_complex_key = None
+            self._active_binder_key = None
+            self.last_complex_padded = False
+            self.last_binder_padded = False
+            self.last_complex_capacity = None
+            self.last_binder_capacity = None
             self._complex_cache.clear()
             self._binder_cache.clear()
             for model in retired:
@@ -792,16 +1307,20 @@ class ValidationModelRuntime:
                 cdu_mod=sys.modules.get(__name__),
             )
 
-    def _sync_active_length(self, length):
+    def _sync_active_length(self, length, *, complex_key=None, binder_key=None):
         self.length = length
-        c_entry = self._complex_cache.get(length)
+        c_key = length if complex_key is None else complex_key
+        b_key = length if binder_key is None else binder_key
+        self._active_complex_key = c_key
+        self._active_binder_key = b_key
+        c_entry = self._complex_cache.get(c_key)
         self.complex_model, self.complex_signature = c_entry if c_entry is not None else (None, None)
-        b_entry = self._binder_cache.get(length)
+        b_entry = self._binder_cache.get(b_key)
         self.binder_model, self.binder_signature = b_entry if b_entry is not None else (None, None)
 
     def get_complex_model(self, starting_pdb, chain, trajectory_pdb, length, settings, multimer_validation, *, isolate_rng=True):
         """Return a prepared complex validation model, reusing weights and XLA graphs when possible."""
-        from . import runtime_lifecycle, val_scan
+        from . import af2_padding, runtime_lifecycle, val_scan
         with self._lock:
             _install_colabdesign_runtime_optimizations()
             cdu_mod = sys.modules.get(__name__)
@@ -810,6 +1329,13 @@ class ValidationModelRuntime:
             use_trajectory_template = bool(settings["predict_initial_guess"] or settings["predict_bigbang"])
             target_key = _target_pdb_key(starting_pdb)
             length_i = int(length)
+            t_len, cap_total, padded_active = self.resolve_complex_capacity(
+                starting_pdb, chain, length_i, cuda_limit=cuda_limit, target_key=target_key
+            )
+            cache_key = ("pad", int(cap_total)) if padded_active else length_i
+            cap_binder = int(cap_total) - int(t_len) if padded_active else length_i
+            cap_mono_for_len, mono_padded_for_len = self.resolve_binder_capacity(length_i, cuda_limit=cuda_limit)
+            binder_key_for_len = ("pad", int(cap_mono_for_len)) if mono_padded_for_len else length_i
             val_policy_sig = val_scan.resolve_validation_policy_signature(settings, backend=backend)
             signature = (
                 backend,
@@ -823,22 +1349,29 @@ class ValidationModelRuntime:
                 bool(settings["predict_bigbang"]),
                 bool(settings["rm_template_seq_predict"]),
                 bool(settings["rm_template_sc_predict"]),
-                length_i,
+                cache_key,
                 *val_policy_sig,
             )
 
-            if self.max_cached_lengths == 1:
+            if self.max_complex_lengths == 1 and self.max_binder_lengths == 1:
+                eff_total = int(cap_total) if padded_active else (
+                    (self.complex_model._target_len + length_i) if self.complex_model is not None else length_i
+                )
+                prev_total = (
+                    int(getattr(self.complex_model, "_fbc_padded_capacity", None) or sum(self.complex_model._lengths))
+                    if self.complex_model is not None
+                    else eff_total
+                )
                 crosses_boundary = (
                     self.complex_model is not None
                     and backend != "metal"
-                    and (sum(self.complex_model._lengths) > cuda_limit)
-                    != (self.complex_model._target_len + length_i > cuda_limit)
+                    and (prev_total > cuda_limit) != (eff_total > cuda_limit)
                 )
                 params_deleted = (
                     self.complex_model is not None
                     and _tree_has_deleted_array(getattr(self.complex_model, "_model_params", None))
                 )
-                if self.length not in (None, length_i):
+                if self._active_complex_key not in (None, cache_key):
                     self.invalidate(hard_reset=False)
                 elif self.complex_model is not None and (signature != self.complex_signature or crosses_boundary or params_deleted):
                     old_model = self.complex_model
@@ -852,17 +1385,20 @@ class ValidationModelRuntime:
                         drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
                     )
             else:
-                cached = self._complex_cache.get(length_i)
+                cached = self._complex_cache.get(cache_key)
                 if cached is not None:
                     cached_model, cached_sig = cached
+                    eff_total = int(cap_total) if padded_active else (cached_model._target_len + length_i)
+                    prev_total = int(
+                        getattr(cached_model, "_fbc_padded_capacity", None) or sum(cached_model._lengths)
+                    )
                     crosses_boundary = (
                         backend != "metal"
-                        and (sum(cached_model._lengths) > cuda_limit)
-                        != (cached_model._target_len + length_i > cuda_limit)
+                        and (prev_total > cuda_limit) != (eff_total > cuda_limit)
                     )
                     params_deleted = _tree_has_deleted_array(getattr(cached_model, "_model_params", None))
                     if cached_sig != signature or crosses_boundary or params_deleted:
-                        self._complex_cache.pop(length_i, None)
+                        self._complex_cache.pop(cache_key, None)
                         if self.complex_model is cached_model:
                             self.complex_model = self.complex_signature = None
                         _release_af_model_state(cached_model)
@@ -874,16 +1410,18 @@ class ValidationModelRuntime:
                             drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
                         )
                     else:
-                        self._complex_cache.move_to_end(length_i)
+                        self._complex_cache.move_to_end(cache_key)
                         if self.complex_model is not None and self.complex_model is not cached_model:
                             runtime_lifecycle.release_transient_buffers(
                                 self.complex_model, reset_tmp_schema=True, clear_jax_caches=False, cdu_mod=cdu_mod
                             )
-                        self._sync_active_length(length_i)
+                        self._sync_active_length(
+                            length_i, complex_key=cache_key, binder_key=binder_key_for_len
+                        )
                 if cached is None:
                     prev_active = self.complex_model
                     evicted = []
-                    while len(self._complex_cache) >= self.max_cached_lengths:
+                    while len(self._complex_cache) >= self.max_complex_lengths:
                         _, (ev_model, _) = self._complex_cache.popitem(last=False)
                         _release_af_model_state(ev_model)
                         if hasattr(ev_model, "_fbc_zero_prev_cache"):
@@ -893,7 +1431,9 @@ class ValidationModelRuntime:
                     if prev_active is not None and all(prev_active is not m for m in evicted):
                         _release_af_model_state(prev_active, reset_tmp_schema=True)
                     had_eviction = bool(evicted or prev_active is not None)
-                    self._sync_active_length(length_i)
+                    self._sync_active_length(
+                        length_i, complex_key=cache_key, binder_key=binder_key_for_len
+                    )
                     # Drop strong references to evicted models BEFORE allocating the replacement.
                     del evicted, prev_active
                     if had_eviction:
@@ -904,6 +1444,8 @@ class ValidationModelRuntime:
 
             fresh = self.complex_model is None
             self.last_complex_fresh = fresh
+            self.last_complex_padded = bool(padded_active)
+            self.last_complex_capacity = int(cap_total) if padded_active else None
             try:
                 if fresh:
                     self.complex_model = mk_afdesign_model(
@@ -915,9 +1457,52 @@ class ValidationModelRuntime:
                         use_initial_atom_pos=settings["predict_bigbang"],
                     )
                 else:
-                    vprint(f"[AF2] Reusing validation complex model for binder length {length_i}")
+                    if padded_active:
+                        vprint(
+                            f"[AF2] Reusing padded validation complex bucket cap={cap_total} "
+                            f"for binder length {length_i}"
+                        )
+                    else:
+                        vprint(f"[AF2] Reusing validation complex model for binder length {length_i}")
 
-                if fresh or use_trajectory_template:
+                if padded_active:
+                    if fresh:
+                        _rng_ctx = (
+                            runtime_lifecycle.isolated_model_prep_rng(self.complex_model, cdu_mod=cdu_mod)
+                            if isolate_rng
+                            else contextlib.nullcontext()
+                        )
+                        with _rng_ctx:
+                            self.complex_model.prep_inputs(
+                                pdb_filename=starting_pdb,
+                                chain=chain,
+                                binder_len=cap_binder,
+                                rm_target_seq=settings["rm_template_seq_predict"],
+                                rm_target_sc=settings["rm_template_sc_predict"],
+                                rm_template_ic=bool(use_trajectory_template),
+                                validation_only=True,
+                            )
+                        af2_padding.install_padded_validation_model(
+                            self.complex_model,
+                            capacity=int(cap_total),
+                            target_len=int(t_len),
+                        )
+                    if use_trajectory_template:
+                        af2_padding.update_padded_trajectory_template(
+                            self.complex_model,
+                            trajectory_pdb=trajectory_pdb,
+                            target_len=int(t_len),
+                            binder_len=length_i,
+                            capacity=int(cap_total),
+                            settings=settings,
+                        )
+                    af2_padding.configure_padded_validation_length(
+                        self.complex_model,
+                        target_len=int(t_len),
+                        binder_len=length_i,
+                        capacity=int(cap_total),
+                    )
+                elif fresh or use_trajectory_template:
                     _rng_ctx = (
                         runtime_lifecycle.isolated_model_prep_rng(self.complex_model, cdu_mod=cdu_mod)
                         if isolate_rng
@@ -945,10 +1530,24 @@ class ValidationModelRuntime:
                                 rm_target_sc=settings["rm_template_sc_predict"],
                                 validation_only=True,
                             )
+                val_scan.configure_validation_scan(self.complex_model, settings)
+                val_complex_lock_shape = runtime_lifecycle.build_val_complex_shape_key(
+                    starting_pdb,
+                    chain,
+                    length_i,
+                    settings,
+                    multimer_validation,
+                    cuda_limit=cuda_limit,
+                    padded_capacity=int(cap_total) if padded_active else None,
+                    cdu_mod=cdu_mod,
+                )
+                runtime_lifecycle.wrap_model_first_compile_lock(
+                    self.complex_model, role="fn", shape_key=val_complex_lock_shape, cdu_mod=cdu_mod
+                )
             except Exception:
                 failed = self.complex_model
                 self.complex_model = self.complex_signature = None
-                self._complex_cache.pop(length_i, None)
+                self._complex_cache.pop(cache_key, None)
                 _release_af_model_state(failed)
                 if failed is not None and hasattr(failed, "_fbc_zero_prev_cache"):
                     delattr(failed, "_fbc_zero_prev_cache")
@@ -958,34 +1557,24 @@ class ValidationModelRuntime:
                 )
                 raise
 
-            val_scan.configure_validation_scan(self.complex_model, settings)
-            val_complex_lock_shape = runtime_lifecycle.build_val_complex_shape_key(
-                starting_pdb,
-                chain,
-                length_i,
-                settings,
-                multimer_validation,
-                cuda_limit=cuda_limit,
-                cdu_mod=cdu_mod,
-            )
-            runtime_lifecycle.wrap_model_first_compile_lock(
-                self.complex_model, role="fn", shape_key=val_complex_lock_shape, cdu_mod=cdu_mod
-            )
             self.complex_signature = signature
             self.length = length_i
-            self._complex_cache[length_i] = (self.complex_model, signature)
-            self._complex_cache.move_to_end(length_i)
+            self._active_complex_key = cache_key
+            self._complex_cache[cache_key] = (self.complex_model, signature)
+            self._complex_cache.move_to_end(cache_key)
             return self.complex_model
 
     def get_binder_model(self, length, settings, multimer_validation, *, isolate_rng=True):
         """Lazily create or reuse the monomer validation model for ``length``."""
-        from . import runtime_lifecycle, val_scan
+        from . import af2_padding, runtime_lifecycle, val_scan
         with self._lock:
             _install_colabdesign_runtime_optimizations()
             cdu_mod = sys.modules.get(__name__)
             backend = jax.default_backend()
             cuda_limit = _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
             length_i = int(length)
+            cap_mono, padded_active = self.resolve_binder_capacity(length_i, cuda_limit=cuda_limit)
+            cache_key = ("pad", int(cap_mono)) if padded_active else length_i
             val_policy_sig = val_scan.resolve_validation_policy_signature(settings, backend=backend)
             signature = (
                 backend,
@@ -993,16 +1582,16 @@ class ValidationModelRuntime:
                 settings["af_params_dir"],
                 bool(multimer_validation),
                 int(settings["num_recycles_validation"]),
-                length_i,
+                cache_key,
                 *val_policy_sig,
             )
 
-            if self.max_cached_lengths == 1:
+            if self.max_complex_lengths == 1 and self.max_binder_lengths == 1:
                 params_deleted = (
                     self.binder_model is not None
                     and _tree_has_deleted_array(getattr(self.binder_model, "_model_params", None))
                 )
-                if self.length not in (None, length_i):
+                if self._active_binder_key not in (None, cache_key):
                     self.invalidate(hard_reset=False)
                 elif self.binder_model is not None and (signature != self.binder_signature or params_deleted):
                     old_model = self.binder_model
@@ -1016,12 +1605,12 @@ class ValidationModelRuntime:
                         drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
                     )
             else:
-                cached = self._binder_cache.get(length_i)
+                cached = self._binder_cache.get(cache_key)
                 if cached is not None:
                     cached_model, cached_sig = cached
                     params_deleted = _tree_has_deleted_array(getattr(cached_model, "_model_params", None))
                     if cached_sig != signature or params_deleted:
-                        self._binder_cache.pop(length_i, None)
+                        self._binder_cache.pop(cache_key, None)
                         if self.binder_model is cached_model:
                             self.binder_model = self.binder_signature = None
                         _release_af_model_state(cached_model)
@@ -1033,16 +1622,20 @@ class ValidationModelRuntime:
                             drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
                         )
                     else:
-                        self._binder_cache.move_to_end(length_i)
+                        self._binder_cache.move_to_end(cache_key)
                         if self.binder_model is not None and self.binder_model is not cached_model:
                             runtime_lifecycle.release_transient_buffers(
                                 self.binder_model, reset_tmp_schema=True, clear_jax_caches=False, cdu_mod=cdu_mod
                             )
-                        self._sync_active_length(length_i)
+                        self._sync_active_length(
+                            length_i,
+                            complex_key=self._active_complex_key if self.length == length_i else length_i,
+                            binder_key=cache_key,
+                        )
                 if cached is None:
                     prev_active = self.binder_model
                     evicted = []
-                    while len(self._binder_cache) >= self.max_cached_lengths:
+                    while len(self._binder_cache) >= self.max_binder_lengths:
                         _, (ev_model, _) = self._binder_cache.popitem(last=False)
                         _release_af_model_state(ev_model)
                         if hasattr(ev_model, "_fbc_zero_prev_cache"):
@@ -1052,7 +1645,11 @@ class ValidationModelRuntime:
                     if prev_active is not None and all(prev_active is not m for m in evicted):
                         _release_af_model_state(prev_active, reset_tmp_schema=True)
                     had_eviction = bool(evicted or prev_active is not None)
-                    self._sync_active_length(length_i)
+                    self._sync_active_length(
+                        length_i,
+                        complex_key=self._active_complex_key if self.length == length_i else length_i,
+                        binder_key=cache_key,
+                    )
                     # Drop strong references to evicted models BEFORE allocating the replacement.
                     del evicted, prev_active
                     if had_eviction:
@@ -1063,6 +1660,8 @@ class ValidationModelRuntime:
 
             fresh = self.binder_model is None
             self.last_binder_fresh = fresh
+            self.last_binder_padded = bool(padded_active)
+            self.last_binder_capacity = int(cap_mono) if padded_active else None
             try:
                 if fresh:
                     self.binder_model = mk_afdesign_model(
@@ -1080,13 +1679,48 @@ class ValidationModelRuntime:
                         else contextlib.nullcontext()
                     )
                     with _rng_ctx:
-                        self.binder_model.prep_inputs(length=length_i, validation_only=True)
+                        self.binder_model.prep_inputs(
+                            length=int(cap_mono) if padded_active else length_i,
+                            validation_only=True,
+                        )
+                    if padded_active:
+                        af2_padding.install_padded_validation_model(
+                            self.binder_model,
+                            capacity=int(cap_mono),
+                            target_len=0,
+                        )
                 else:
-                    vprint(f"[AF2] Reusing validation monomer model for binder length {length_i}")
+                    if padded_active:
+                        vprint(
+                            f"[AF2] Reusing padded validation monomer bucket cap={cap_mono} "
+                            f"for binder length {length_i}"
+                        )
+                    else:
+                        vprint(f"[AF2] Reusing validation monomer model for binder length {length_i}")
+
+                if padded_active:
+                    af2_padding.configure_padded_validation_length(
+                        self.binder_model,
+                        target_len=0,
+                        binder_len=length_i,
+                        capacity=int(cap_mono),
+                    )
+                val_scan.configure_validation_scan(self.binder_model, settings)
+                val_binder_lock_shape = runtime_lifecycle.build_val_binder_shape_key(
+                    length_i,
+                    settings,
+                    multimer_validation,
+                    cuda_limit=cuda_limit,
+                    padded_capacity=int(cap_mono) if padded_active else None,
+                    cdu_mod=cdu_mod,
+                )
+                runtime_lifecycle.wrap_model_first_compile_lock(
+                    self.binder_model, role="fn", shape_key=val_binder_lock_shape, cdu_mod=cdu_mod
+                )
             except Exception:
                 failed = self.binder_model
                 self.binder_model = self.binder_signature = None
-                self._binder_cache.pop(length_i, None)
+                self._binder_cache.pop(cache_key, None)
                 _release_af_model_state(failed)
                 if failed is not None and hasattr(failed, "_fbc_zero_prev_cache"):
                     delattr(failed, "_fbc_zero_prev_cache")
@@ -1096,21 +1730,11 @@ class ValidationModelRuntime:
                 )
                 raise
 
-            val_scan.configure_validation_scan(self.binder_model, settings)
-            val_binder_lock_shape = runtime_lifecycle.build_val_binder_shape_key(
-                length_i,
-                settings,
-                multimer_validation,
-                cuda_limit=cuda_limit,
-                cdu_mod=cdu_mod,
-            )
-            runtime_lifecycle.wrap_model_first_compile_lock(
-                self.binder_model, role="fn", shape_key=val_binder_lock_shape, cdu_mod=cdu_mod
-            )
             self.binder_signature = signature
             self.length = length_i
-            self._binder_cache[length_i] = (self.binder_model, signature)
-            self._binder_cache.move_to_end(length_i)
+            self._active_binder_key = cache_key
+            self._binder_cache[cache_key] = (self.binder_model, signature)
+            self._binder_cache.move_to_end(cache_key)
             return self.binder_model
 
 
@@ -1161,6 +1785,11 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
     if telemetry is not None:
         telemetry.add_sub("af2_prepare_s", prep_s)
         telemetry.design_cache_hit = design_cache_hit
+        telemetry.design_padded_capacity = (
+            getattr(af_model, "_fbc_padded_capacity", None)
+            if getattr(af_model, "_fbc_padded_design", False)
+            else None
+        )
         telemetry.L_target = getattr(af_model, "_target_len", None)
         telemetry.L_binder = getattr(af_model, "_binder_len", length)
         if telemetry.L_target is not None and telemetry.L_binder is not None:
@@ -1730,13 +2359,53 @@ def predict_binder_alone(prediction_model, binder_sequence, mpnn_design_name, le
 
     return binder_stats
 
+_MPNN_RNG_LOCK = threading.RLock()
+
+
 # run MPNN to generate sequences for binders
+def _construct_mpnn_model_isolated(*, backbone_noise, model_name, weights):
+    """Instantiate ProteinMPNN under a lock without perturbing global ``np.random`` or ``random`` state."""
+    with _MPNN_RNG_LOCK:
+        np_state = np.random.get_state()
+        py_state = random.getstate()
+        try:
+            random.seed(secrets.randbits(64))
+            return mk_mpnn_model(backbone_noise=backbone_noise, model_name=model_name, weights=weights)
+        finally:
+            np.random.set_state(np_state)
+            random.setstate(py_state)
+
+
+def _reset_mpnn_seed_isolated(mpnn_model):
+    """Refresh MPNN JAX PRNG key via private OS entropy without mutating global RNG."""
+    explicit_seed = int(secrets.randbits(31))
+    # Stock ColabDesign mk_mpnn_model.set_seed(seed) calls np.random.seed(seed) globally
+    # before setting self.key = Key(seed=seed).get; update self.key directly when unmodified
+    # so concurrent threads never observe global NumPy/Python RNG mutations.
+    if getattr(type(mpnn_model), "set_seed", None) is mk_mpnn_model.set_seed:
+        mpnn_model.key = Key(seed=explicit_seed).get
+        return
+    with _MPNN_RNG_LOCK:
+        np_state = np.random.get_state()
+        py_state = random.getstate()
+        try:
+            random.seed(secrets.randbits(64))
+            mpnn_model.set_seed(None)
+        finally:
+            np.random.set_state(np_state)
+            random.setstate(py_state)
+
+
 def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residues, advanced_settings, *, clear_gpu_memory=False):
     from . import runtime_lifecycle
     cdu_mod = sys.modules.get(__name__)
     if clear_gpu_memory:
         runtime_lifecycle.release_transient_buffers(cdu_mod=cdu_mod)
-        mpnn_model = mk_mpnn_model(backbone_noise=advanced_settings["backbone_noise"], model_name=advanced_settings["model_path"], weights=advanced_settings["mpnn_weights"])
+        mpnn_model = _construct_mpnn_model_isolated(
+            backbone_noise=advanced_settings["backbone_noise"],
+            model_name=advanced_settings["model_path"],
+            weights=advanced_settings["mpnn_weights"],
+        )
     else:
         cache_key = (
             float(advanced_settings["backbone_noise"]),
@@ -1749,10 +2418,14 @@ def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residue
             _MPNN_MODEL_CACHE.pop(cache_key, None)
             mpnn_model = None
         if mpnn_model is None:
-            mpnn_model = mk_mpnn_model(backbone_noise=advanced_settings["backbone_noise"], model_name=advanced_settings["model_path"], weights=advanced_settings["mpnn_weights"])
+            mpnn_model = _construct_mpnn_model_isolated(
+                backbone_noise=advanced_settings["backbone_noise"],
+                model_name=advanced_settings["model_path"],
+                weights=advanced_settings["mpnn_weights"],
+            )
             _MPNN_MODEL_CACHE[cache_key] = mpnn_model
         else:
-            mpnn_model.set_seed(None)
+            _reset_mpnn_seed_isolated(mpnn_model)
 
     # check whether keep the interface generated by the trajectory or whether to redesign with MPNN
     design_chains = 'A,' + binder_chain
@@ -1781,7 +2454,12 @@ def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residue
 
 # Get pLDDT of best model
 def get_best_plddt(af_model, length):
-    return round(np.mean(af_model._tmp["best"]["aux"]["plddt"][-length:]),2)
+    plddt = np.asarray(af_model._tmp["best"]["aux"]["plddt"])
+    length_i = int(length)
+    t_len = getattr(af_model, "_target_len", None)
+    if t_len is not None and plddt.shape[0] >= int(t_len) + length_i:
+        return round(float(np.mean(plddt[int(t_len) : int(t_len) + length_i])), 2)
+    return round(float(np.mean(plddt[-length_i:])), 2)
 
 # Define radius of gyration loss for colabdesign
 def add_rg_loss(self, weight=0.1):
@@ -1789,6 +2467,22 @@ def add_rg_loss(self, weight=0.1):
     def loss_fn(inputs, outputs):
         xyz = outputs["structure_module"]
         ca = xyz["final_atom_positions"][:,residue_constants.atom_order["CA"]]
+        if "_fbc_pad_binder_mask" in inputs:
+            b_mask = jnp.asarray(inputs["_fbc_pad_binder_mask"], dtype=jnp.float32) * jnp.asarray(
+                inputs["seq_mask"], dtype=jnp.float32
+            )
+            valid = b_mask > 0
+            n_binder = jnp.maximum(
+                jnp.where(valid, b_mask, jnp.zeros_like(b_mask)).sum(),
+                jnp.float32(1.0),
+            )
+            ca_safe = jnp.where(valid[:, None], ca, jnp.zeros_like(ca))
+            ca_mean = ca_safe.sum(axis=0) / n_binder
+            sq_dist = jnp.square(ca_safe - ca_mean[None, :]).sum(axis=-1)
+            rg = jnp.sqrt(jnp.where(valid, sq_dist, jnp.zeros_like(sq_dist)).sum() / n_binder + 1e-8)
+            rg_th = 2.38 * (n_binder ** 0.365)
+            rg = jax.nn.elu(rg - rg_th)
+            return {"rg": rg}
         ca = ca[-self._binder_len:]
         rg = jnp.sqrt(jnp.square(ca - ca.mean(0)).sum(-1).mean() + 1e-8)
         rg_th = 2.38 * ca.shape[0] ** 0.365
@@ -1797,19 +2491,26 @@ def add_rg_loss(self, weight=0.1):
         return {"rg":rg}
 
     loss_fn._fbc_prev_readonly = True
+    loss_fn._fbc_pad_safe = True
     self._callbacks["model"]["loss"].append(loss_fn)
-    self.opt["weights"]["rg"] = weight
+    self.opt["weights"]["rg"] = float(weight)
 
 # Define interface pTM loss for colabdesign
 def add_i_ptm_loss(self, weight=0.1):
     def loss_iptm(inputs, outputs):
+        if "_fbc_pad_binder_mask" in inputs:
+            from .af2_padding import get_padded_ptm
+
+            p = 1.0 - get_padded_ptm(inputs, outputs, interface=True)
+            return {"i_ptm": mask_loss(p)}
         p = 1 - get_ptm(inputs, outputs, interface=True)
         i_ptm = mask_loss(p)
         return {"i_ptm": i_ptm}
     
     loss_iptm._fbc_prev_readonly = True
+    loss_iptm._fbc_pad_safe = True
     self._callbacks["model"]["loss"].append(loss_iptm)
-    self.opt["weights"]["i_ptm"] = weight
+    self.opt["weights"]["i_ptm"] = float(weight)
 
 # add helicity loss
 def add_helix_loss(self, weight=0):
@@ -1823,6 +2524,22 @@ def add_helix_loss(self, weight=0):
       # define distogram
       dgram = outputs["distogram"]["logits"]
       dgram_bins = get_dgram_bins(outputs)
+      if "_fbc_pad_binder_mask" in inputs:
+        b_valid = (jnp.asarray(inputs["_fbc_pad_binder_mask"]) > 0) & (jnp.asarray(inputs["seq_mask"]) > 0)
+        mask_2d = b_valid[:, None] & b_valid[None, :]
+        safe_dgram = jnp.where(mask_2d[..., None], dgram, jnp.zeros_like(dgram))
+        x = _get_con_loss(safe_dgram, dgram_bins, cutoff=6.0, binary=True)
+        if offset is None:
+          diag_mask = jnp.diagonal(mask_2d, 3)
+          diag_x = jnp.diagonal(x, 3)
+          helix_loss = jnp.where(diag_mask, diag_x, jnp.zeros_like(diag_x)).sum() + (
+              diag_mask.astype(jnp.float32).sum() + 1e-8
+          )
+        else:
+          mask = mask_2d & (offset == 3)
+          helix_loss = jnp.where(mask, x, jnp.zeros_like(x)).sum() / (mask.sum() + 1e-8)
+        return {"helix": helix_loss}
+
       mask_2d = np.outer(np.append(np.zeros(self._target_len), np.ones(self._binder_len)), np.append(np.zeros(self._target_len), np.ones(self._binder_len)))
 
       x = _get_con_loss(dgram, dgram_bins, cutoff=6.0, binary=True)
@@ -1839,8 +2556,9 @@ def add_helix_loss(self, weight=0):
 
       return {"helix":helix_loss}
     binder_helicity._fbc_prev_readonly = True
+    binder_helicity._fbc_pad_safe = True
     self._callbacks["model"]["loss"].append(binder_helicity)
-    self.opt["weights"]["helix"] = weight
+    self.opt["weights"]["helix"] = float(weight)
 
 # add N- and C-terminus distance loss
 def add_termini_distance_loss(self, weight=0.1, threshold_distance=7.0):
@@ -1848,11 +2566,18 @@ def add_termini_distance_loss(self, weight=0.1, threshold_distance=7.0):
     def loss_fn(inputs, outputs):
         xyz = outputs["structure_module"]
         ca = xyz["final_atom_positions"][:, residue_constants.atom_order["CA"]]
-        ca = ca[-self._binder_len:]  # Considering only the last _binder_len residues
-
-        # Extract N-terminus (first CA atom) and C-terminus (last CA atom)
-        n_terminus = ca[0]
-        c_terminus = ca[-1]
+        if "_fbc_pad_target_len" in inputs and "_fbc_pad_binder_len" in inputs:
+            valid = (jnp.asarray(inputs["_fbc_pad_binder_mask"]) > 0) & (jnp.asarray(inputs["seq_mask"]) > 0)
+            ca_safe = jnp.where(valid[:, None], ca, jnp.zeros_like(ca))
+            t_idx = jnp.asarray(inputs["_fbc_pad_target_len"], dtype=jnp.int32)
+            b_len = jnp.asarray(inputs["_fbc_pad_binder_len"], dtype=jnp.int32)
+            n_terminus = ca_safe[t_idx]
+            c_terminus = ca_safe[t_idx + b_len - jnp.int32(1)]
+        else:
+            ca = ca[-self._binder_len:]  # Considering only the last _binder_len residues
+            # Extract N-terminus (first CA atom) and C-terminus (last CA atom)
+            n_terminus = ca[0]
+            c_terminus = ca[-1]
 
         # Compute the distance between N and C termini
         termini_distance = jnp.linalg.norm(n_terminus - c_terminus)
@@ -1866,8 +2591,9 @@ def add_termini_distance_loss(self, weight=0.1, threshold_distance=7.0):
 
     # Append the loss function to the model callbacks
     loss_fn._fbc_prev_readonly = True
+    loss_fn._fbc_pad_safe = True
     self._callbacks["model"]["loss"].append(loss_fn)
-    self.opt["weights"]["NC"] = weight
+    self.opt["weights"]["NC"] = float(weight)
 
 # plot design trajectory losses
 def plot_trajectory(af_model, design_name, design_paths):

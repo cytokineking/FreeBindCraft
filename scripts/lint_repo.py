@@ -56,6 +56,7 @@ SEAM_LAZY_RUNTIME_MODULES = (
     "functions/mpnn_patches.py",
     "functions/af2_loss_patches.py",
     "functions/cuda_policy.py",
+    "functions/padding.py",
     "functions/af2_padding.py",
     "functions/af2_kernels_pallas.py",
     "functions/val_scan.py",

@@ -1,4 +1,4 @@
-"""Tests for BindCraft2-style multi-GPU coordination, locked outputs, and exhaustion state."""
+"""Tests for multi-GPU coordination, locked outputs, and exhaustion state."""
 from __future__ import annotations
 
 import argparse
@@ -237,7 +237,7 @@ if checkpoint is not None and checkpoint.inflight is not None:
 
 
 class MultiGpuCliAndConfigTests(unittest.TestCase):
-    def test_bindcraft2_nomenclature_flags_parse_and_validate(self):
+    def test_multi_gpu_nomenclature_flags_parse_and_validate(self):
         defaults = _parse_cli()
         self.assertIsNone(defaults.auto_multi_gpu)
         self.assertIsNone(defaults.gpu_ids)
@@ -411,10 +411,12 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
              patch.object(design_workers, "available_cpu_cores", return_value=16):
             plan_l40_pr = design_workers.plan_design_workers(auto_cfg, residue_count=406, backend="pyrosetta")
             self.assertEqual(len(plan_l40_pr), 2)
+            # Multi-worker packing (k=2) suppresses expanded tiers to legacy cap 512 (not 640)
             self.assertEqual(plan_l40_pr[0]["unchunked_max_len"], 512)
 
-            # Pure cliff veto: at N=390 under free=47.5/48.0 cap=0.95, k=3 fits memory+10% slack
-            # (~14.28 >= 13.94 GiB) yet drops below the 14.5 GiB unchunking tier (384 < 390),
+            # Pure cliff veto: multi-worker packing (k>=2) suppresses expanded tiers back to legacy
+            # caps (384/512/768). At N=390 under free=47.5/48.0 cap=0.95, k=3 fits memory+10% slack
+            # (~14.28 >= 13.94 GiB) yet drops below the legacy 14.5 GiB unchunking tier (384 < 390),
             # so auto vetoes k=3 strictly on the cliff.
             cliff_cfg = design_workers.resolve_multi_gpu_config(
                 _parse_cli("--workers-per-gpu", "auto", "--gpu-memory-cap", "0.95"), {}
@@ -425,7 +427,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
             self.assertIn("cliff", plan_cliff[0]["decision"])
 
             # Pure cliff protection back to k=1: on a 32 GB card (free=31.5, cap=0.95) at N=390,
-            # k=2 fits memory+10% slack (~14.18 >= 13.94 GiB) yet drops below 14.5 GiB (chunked).
+            # k=2 fits memory+10% slack (~14.18 >= 13.94 GiB) yet drops below legacy 14.5 GiB (384 < 390).
             k_g32, trace_g32 = design_workers.choose_cuda_workers_for_card(
                 cliff_cfg, 31.5, 390, backend="pyrosetta", total_gb=32.0, card_meta=cueq_meta[l40_id]
             )
@@ -470,6 +472,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
              patch.object(design_workers, "available_cpu_cores", return_value=32):
             plan_96 = design_workers.plan_design_workers(auto_cfg, residue_count=406, backend="pyrosetta")
             self.assertEqual(len(plan_96), 2)
+            # Multi-worker packing (k=2) suppresses expanded tiers back to legacy cap 768 (22..42 GiB slice)
             self.assertEqual(plan_96[0]["unchunked_max_len"], 768)
 
         # 5. Exclusive_Process compute mode & platform allocator force auto=1
@@ -781,7 +784,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
                 self.assertEqual(len(plan_notel), 2)
                 self.assertTrue(all(0.0 < w["memory_fraction"] <= 0.20 for w in plan_notel))
 
-            # 3. Tighter inherited XLA fraction (0.15 on 96 GB = 14.4 GiB) MUST govern BOTH fraction and unchunked tier (384, never 768!)
+            # 3. Tighter inherited XLA fraction (0.15 on 96 GB = 14.4 GiB) MUST govern BOTH fraction and unchunked tier (448, never 960!)
             with patch.dict(os.environ, {"XLA_PYTHON_CLIENT_MEM_FRACTION": "0.15"}, clear=False), \
                  patch.object(design_workers, "visible_design_gpus", return_value=[g96]), \
                  patch.object(design_workers, "design_gpu_memory_gb", return_value={g96: (94.0, 96.0)}), \
@@ -792,6 +795,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
                 plan_tight = design_workers.plan_design_workers(cfg_k2, residue_count=146, backend="pyrosetta")
                 self.assertEqual(len(plan_tight), 2)
                 self.assertAlmostEqual(plan_tight[0]["memory_fraction"], 0.15, places=3)
+                # Multi-worker packing (k=2) suppresses expanded 448 tier to legacy cap 384 on 14.4 GiB
                 self.assertEqual(plan_tight[0]["unchunked_max_len"], 384)
 
             # 4. Dual XLA_CLIENT_MEM_FRACTION + XLA_PYTHON_CLIENT_MEM_FRACTION normalized in standalone mode
@@ -821,7 +825,7 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
                 31.5, 530, backend="pyrosetta", total_gb=32.0, min_residue_count=420, card_meta=cueq_meta[g48],
             )
             self.assertEqual(k_straddle, 1)
-            self.assertEqual(trace_straddle["unchunked_max_len"], 512)
+            self.assertEqual(trace_straddle["unchunked_max_len"], 640)
 
             # 7. TF_FORCE_UNIFIED_MEMORY=1 & compute_mode==2 & Exclusive+MPS
             with patch.dict(os.environ, {"TF_FORCE_UNIFIED_MEMORY": "1"}, clear=False):
@@ -2601,10 +2605,11 @@ for i in range(25):
         man3_cfg = design_workers.resolve_multi_gpu_config(
             _parse_cli("--workers-per-gpu", "3", "--gpu-memory-cap", "0.95"), {}
         )
-        with _warnings.catch_warnings(record=True) as caught:
+        with _warnings.catch_warnings(record=True) as caught, \
+             patch.object(design_workers, "estimate_design_bfc_memory_gb", return_value=10.0):
             _warnings.simplefilter("always")
             k_man3, _ = design_workers.choose_cuda_workers_for_card(
-                man3_cfg, 47.5, 390, backend="pyrosetta", total_gb=48.0,
+                man3_cfg, 47.5, 460, backend="pyrosetta", total_gb=48.0,
                 card_meta=cueq_card, environ={},
             )
         self.assertEqual(k_man3, 3)
@@ -2613,10 +2618,11 @@ for i in range(25):
         self.assertIn("Flash-safe cliff chunking", cliff_msgs[0])
         self.assertNotIn("3.7x", cliff_msgs[0])
 
-        with _warnings.catch_warnings(record=True) as caught_ov:
+        with _warnings.catch_warnings(record=True) as caught_ov, \
+             patch.object(design_workers, "estimate_design_bfc_memory_gb", return_value=10.0):
             _warnings.simplefilter("always")
             design_workers.choose_cuda_workers_for_card(
-                man3_cfg, 47.5, 390, backend="pyrosetta", total_gb=48.0,
+                man3_cfg, 47.5, 460, backend="pyrosetta", total_gb=48.0,
                 card_meta=cueq_card, environ={"FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE": "128"},
             )
         ov_msgs = [str(w.message) for w in caught_ov if "unchunked cap=" in str(w.message)]

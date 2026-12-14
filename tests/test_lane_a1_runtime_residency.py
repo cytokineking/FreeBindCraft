@@ -2358,7 +2358,7 @@ class TestIteration4Gate2FinalFixes(unittest.TestCase):
     def test_iter5_design_grad_marker_never_satisfies_design_fn_and_metal_warmup_fails_honestly(self):
         """Iter 5 P1-2: grad_fn marker is distinct from fn marker; Metal warmup reports ok=False."""
         with tempfile.TemporaryDirectory() as tmp_cache:
-            grad_art = Path(tmp_cache) / "jit_design_grad_only-cache"
+            grad_art = Path(tmp_cache) / f"jit__model-{'a' * 64}-cache"
             grad_art.write_bytes(b"grad-exec")
 
             class _DummyCompiled:
@@ -2367,18 +2367,20 @@ class TestIteration4Gate2FinalFixes(unittest.TestCase):
 
             class _DummyRoleFn:
                 def __init__(self, emit_artifact: str | None):
+                    self.__name__ = "_model"
                     self.emit_artifact = emit_artifact
 
                 def lower(self, *args, **kwargs):
                     if self.emit_artifact:
                         obs = getattr(runtime_lifecycle._CACHE_OBSERVER_TLS, "active", None)
                         if obs is not None:
+                            obs[1].requested.add(self.emit_artifact.removesuffix("-cache"))
                             obs[1].append(self.emit_artifact)
                     return _DummyCompiled()
 
             fake_design_model = types.SimpleNamespace(
                 _model={
-                    "grad_fn": _DummyRoleFn("jit_design_grad_only-cache"),
+                    "grad_fn": _DummyRoleFn(grad_art.name),
                     "fn": _DummyRoleFn(None),  # Simulates fn failing to persist
                 },
                 _model_params=[{"w": cdu.jnp.asarray(1.0, dtype=cdu.jnp.float32)}],

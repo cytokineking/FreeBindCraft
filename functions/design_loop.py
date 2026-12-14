@@ -476,6 +476,8 @@ class _LazyHostAuxDict(dict):
     def __setitem__(self, key, value) -> None:
         is_new = key not in self
         self._deferred.pop(key, None)
+        if key == "grad" and hasattr(self, "_fbc_padded_grad"):
+            self._fbc_padded_grad = None
         dict.__setitem__(self, key, value)
         if is_new:
             self._key_order.append(key)
@@ -824,6 +826,21 @@ def _norm_seq_grad_array(g, jnp_mod):
     return g * jnp_mod.sqrt(eff_l) / (gn + jnp_mod.float32(1e-7))
 
 
+def _masked_norm_seq_grad_array(g, binder_seq_mask, jnp_mod):
+    """NaN-safe masked sequence gradient normalization restricted strictly to real binder slots."""
+    valid = (jnp_mod.asarray(binder_seq_mask) > 0)[None, :, None]
+    g = jnp_mod.where(valid, jnp_mod.asarray(g, dtype=jnp_mod.float32), jnp_mod.zeros_like(g, dtype=jnp_mod.float32))
+    row_nz = jnp_mod.where(
+        valid,
+        jnp_mod.sum(jnp_mod.square(g), axis=-1, keepdims=True) > 0,
+        False,
+    )
+    eff_l = jnp_mod.sum(row_nz, axis=-2, keepdims=True).astype(jnp_mod.float32)
+    gn = jnp_mod.linalg.norm(g, axis=(-1, -2), keepdims=True)
+    normed = g * jnp_mod.sqrt(eff_l) / (gn + jnp_mod.float32(1e-7))
+    return jnp_mod.where(valid, normed, jnp_mod.zeros_like(normed))
+
+
 def get_jitted_norm_seq_grad(cdu_mod=None):
     """Return cached device-JITted sequence gradient normalizer stored in ``cdu._SHARED_OPT_CACHE``."""
     cdu = _resolve_cdu(cdu_mod)
@@ -834,6 +851,20 @@ def get_jitted_norm_seq_grad(cdu_mod=None):
     fn = opt_cache.get(cache_key)
     if fn is None:
         fn = jax_mod.jit(lambda g: _norm_seq_grad_array(g, jnp_mod))
+        opt_cache[cache_key] = fn
+    return fn
+
+
+def get_jitted_padded_norm_seq_grad(cdu_mod=None):
+    """Return cached device-JITted masked sequence gradient normalizer for padded design."""
+    cdu = _resolve_cdu(cdu_mod)
+    jax_mod = cdu.jax
+    jnp_mod = cdu.jnp
+    opt_cache = cdu._SHARED_OPT_CACHE
+    cache_key = ("_fbc_padded_norm_seq_grad", jax_mod.default_backend())
+    fn = opt_cache.get(cache_key)
+    if fn is None:
+        fn = jax_mod.jit(lambda g, m: _masked_norm_seq_grad_array(g, m, jnp_mod))
         opt_cache[cache_key] = fn
     return fn
 
@@ -889,6 +920,72 @@ def get_jitted_opt_step(optimizer: str, *, norm_seq_grad: bool = True, cdu_mod=N
     return step_fn
 
 
+def get_jitted_padded_opt_step(optimizer: str, *, norm_seq_grad: bool = True, cdu_mod=None):
+    """Return cached device-JITted masked optimizer step isolating padded binder slots.
+
+    Masks ``grad['seq']``, ``params['seq']``, and matching-shape optimizer state leaves
+    both BEFORE and AFTER ``optax.update`` so dead binder slots stay identically zero
+    with zero norm or moment contamination across all lengths in a bucket.
+    """
+    cdu = _resolve_cdu(cdu_mod)
+    jax_mod = cdu.jax
+    jnp_mod = cdu.jnp
+    opt_cache = cdu._SHARED_OPT_CACHE
+    opt_name = str(optimizer)
+    norm_flag = bool(norm_seq_grad)
+    o, _ = _get_or_create_optax_pair(opt_name, cdu)
+    step_key = ("_fbc_padded_opt_step", opt_name, norm_flag, jax_mod.default_backend())
+    step_fn = opt_cache.get(step_key)
+    if step_fn is None:
+        def _padded_fused_opt_step(state, grad, params, lr, binder_seq_mask):
+            valid = (jnp_mod.asarray(binder_seq_mask) > 0)[None, :, None]
+            grad_d = dict(grad) if isinstance(grad, dict) else grad
+            params_d = dict(params) if isinstance(params, dict) else params
+            seq_shape = None
+            if isinstance(grad_d, dict) and "seq" in grad_d:
+                g_seq = jnp_mod.asarray(grad_d["seq"], dtype=jnp_mod.float32)
+                seq_shape = g_seq.shape
+                g_seq = jnp_mod.where(valid, g_seq, jnp_mod.zeros_like(g_seq))
+                if norm_flag:
+                    g_seq = _masked_norm_seq_grad_array(g_seq, binder_seq_mask, jnp_mod)
+                grad_d["seq"] = g_seq
+            if isinstance(params_d, dict) and "seq" in params_d:
+                p_seq = jnp_mod.asarray(params_d["seq"], dtype=jnp_mod.float32)
+                if seq_shape is None:
+                    seq_shape = p_seq.shape
+                params_d["seq"] = jnp_mod.where(valid, p_seq, jnp_mod.zeros_like(p_seq))
+
+            def _mask_state_leaf(leaf):
+                if seq_shape is not None and getattr(leaf, "shape", None) == seq_shape:
+                    return jnp_mod.where(valid, leaf, jnp_mod.zeros_like(leaf))
+                return leaf
+
+            clean_state = jax_mod.tree_util.tree_map(_mask_state_leaf, state)
+            updates, new_state = o.update(grad_d, clean_state, params_d)
+            out_grad = jax_mod.tree_util.tree_map(lambda x: -x, updates)
+            if seq_shape is not None:
+                new_state = jax_mod.tree_util.tree_map(_mask_state_leaf, new_state)
+                if isinstance(out_grad, dict) and "seq" in out_grad:
+                    out_grad = dict(out_grad)
+                    out_grad["seq"] = jnp_mod.where(
+                        valid, out_grad["seq"], jnp_mod.zeros_like(out_grad["seq"])
+                    )
+            lr_f32 = jnp_mod.asarray(lr, dtype=jnp_mod.float32)
+            new_params = jax_mod.tree_util.tree_map(
+                lambda x, g: x - lr_f32 * g, params_d, out_grad
+            )
+            if seq_shape is not None and isinstance(new_params, dict) and "seq" in new_params:
+                new_params = dict(new_params)
+                new_params["seq"] = jnp_mod.where(
+                    valid, new_params["seq"], jnp_mod.zeros_like(new_params["seq"])
+                )
+            return new_state, out_grad, new_params
+
+        step_fn = jax_mod.jit(_padded_fused_opt_step)
+        opt_cache[step_key] = step_fn
+    return step_fn
+
+
 def _build_single_lazy_aux_and_log(
     model,
     raw_aux: dict,
@@ -900,8 +997,18 @@ def _build_single_lazy_aux_and_log(
     override_grad=None,
 ) -> _LazyHostAuxDict:
     """Wrap single-model device ``raw_aux`` in ``_LazyHostAuxDict`` with ONE batched scalar D2H."""
+    from . import af2_padding
+
     jax_mod = cdu.jax
     np_mod = cdu.np
+    if af2_padding.is_padded_design_model(model):
+        real_tot = int(model._fbc_real_total_len)
+        real_b = int(model._fbc_real_binder_len)
+        raw_aux = af2_padding.crop_design_aux(
+            raw_aux, real_total=real_tot, real_binder_len=real_b, crop_grad=True
+        )
+        if override_grad is not None:
+            override_grad = af2_padding.crop_seq_tree(override_grad, real_b)
     new_aux = _LazyHostAuxDict.from_device_tree(raw_aux, expand_dims=False, np_mod=np_mod)
 
     fetched = _batch_fetch_log_scalars(raw_aux, jax_mod, np_mod)
@@ -1051,9 +1158,21 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
 
             prev_ref = getattr(self, "_fbc_last_lazy_aux_ref", None)
             post_cbs = self._callbacks["design"]["post"] + to_list(callback)
+            from . import af2_padding
+
+            is_pad_design = af2_padding.is_padded_design_model(self)
+            padded_grad_buf = None
 
             if len(auxs) == 1:
                 raw_aux = dict(auxs[0])
+                if is_pad_design:
+                    padded_grad_buf = raw_aux.get("grad")
+                    raw_aux = af2_padding.crop_design_aux(
+                        raw_aux,
+                        real_total=int(self._fbc_real_total_len),
+                        real_binder_len=int(self._fbc_real_binder_len),
+                        crop_grad=True,
+                    )
                 new_aux = _LazyHostAuxDict.from_device_tree(
                     raw_aux, expand_dims=False, np_mod=np_mod
                 )
@@ -1082,6 +1201,21 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                 )
             else:
                 raw_list = [dict(a) for a in auxs]
+                if is_pad_design:
+                    jnp_mod = cdu.jnp
+                    if all("grad" in d for d in raw_list):
+                        padded_grad_buf = jax_mod.tree_util.tree_map(
+                            lambda *xs: jnp_mod.mean(jnp_mod.stack([jnp_mod.asarray(x) for x in xs], axis=0), axis=0),
+                            *[d["grad"] for d in raw_list],
+                        )
+                    real_tot = int(self._fbc_real_total_len)
+                    real_b = int(self._fbc_real_binder_len)
+                    raw_list = [
+                        af2_padding.crop_design_aux(
+                            d, real_total=real_tot, real_binder_len=real_b, crop_grad=True
+                        )
+                        for d in raw_list
+                    ]
                 new_aux = _LazyHostAuxDict.from_multi_device_trees(
                     raw_list, mode="avg", np_mod=np_mod
                 )
@@ -1096,6 +1230,8 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                     ),
                 )
 
+            if is_pad_design and padded_grad_buf is not None and not post_cbs:
+                new_aux._fbc_padded_grad = padded_grad_buf
             self.aux = new_aux
             self._fbc_last_lazy_aux_ref = weakref.ref(new_aux)
 
@@ -1118,6 +1254,8 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
 
             for fn in post_cbs:
                 fn(self)
+            if is_pad_design and post_cbs and hasattr(self.aux, "_fbc_padded_grad"):
+                self.aux._fbc_padded_grad = None
 
             self.aux["log"] = {**self.aux["losses"]}
             self.aux["log"]["plddt"] = 1 - self.aux["log"]["plddt"]
@@ -1194,8 +1332,22 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
     # 3. GPU-JIT `_norm_seq_grad`, cached optax optimizer, and fused/pipelined device `step()`.
     if not getattr(shared_model.design_model._norm_seq_grad, "_fbc_gpu_norm_seq_grad", False):
         def _gpu_norm_seq_grad(self):
+            from . import af2_padding
+
             jnp_mod = cdu.jnp
             np_mod = cdu.np
+            is_pad_design = af2_padding.is_padded_design_model(self)
+            if is_pad_design and "_fbc_pad_binder_seq_mask" in getattr(self, "_inputs", {}):
+                pad_mask = self._inputs["_fbc_pad_binder_seq_mask"]
+                padded_norm_fn = get_jitted_padded_norm_seq_grad(cdu)
+                g = self.aux["grad"]["seq"]
+                was_numpy = isinstance(g, np_mod.ndarray)
+                if getattr(g, "shape", (0, 0))[1] == pad_mask.shape[0]:
+                    normed = padded_norm_fn(jnp_mod.asarray(g, dtype=jnp_mod.float32), pad_mask)
+                else:
+                    normed = get_jitted_norm_seq_grad(cdu)(jnp_mod.asarray(g, dtype=jnp_mod.float32))
+                self.aux["grad"]["seq"] = np_mod.array(normed, copy=True) if was_numpy else normed
+                return
             norm_fn = get_jitted_norm_seq_grad(cdu)
             if isinstance(self.aux, _LazyHostAuxDict):
                 dev_grad = self.aux._peek_device_value("grad")
@@ -1305,17 +1457,33 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                             dev,
                         )
                     lr = float(self.opt["learning_rate"]) * float(lr_scale)
-                    fused_step = get_jitted_opt_step(
-                        opt_name,
-                        norm_seq_grad=bool(self.opt["norm_seq_grad"]),
-                        cdu_mod=cdu,
-                    )
-                    self._state, new_grad, self._params = fused_step(
-                        self._state,
-                        raw_aux["grad"],
-                        self._params,
-                        cdu.np.float32(lr),
-                    )
+                    from . import af2_padding
+
+                    if af2_padding.is_padded_design_model(self):
+                        padded_step = get_jitted_padded_opt_step(
+                            opt_name,
+                            norm_seq_grad=bool(self.opt["norm_seq_grad"]),
+                            cdu_mod=cdu,
+                        )
+                        self._state, new_grad, self._params = padded_step(
+                            self._state,
+                            raw_aux["grad"],
+                            self._params,
+                            cdu.np.float32(lr),
+                            self._inputs["_fbc_pad_binder_seq_mask"],
+                        )
+                    else:
+                        fused_step = get_jitted_opt_step(
+                            opt_name,
+                            norm_seq_grad=bool(self.opt["norm_seq_grad"]),
+                            cdu_mod=cdu,
+                        )
+                        self._state, new_grad, self._params = fused_step(
+                            self._state,
+                            raw_aux["grad"],
+                            self._params,
+                            cdu.np.float32(lr),
+                        )
                     # Drop step i's unread heavy device tensors immediately on non-final steps
                     if (not is_last) and (not _should_keep_heavy_aux(self)):
                         for hk in HEAVY_UNREAD_AUX_KEYS:
@@ -1360,7 +1528,112 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
             )
 
             lr = float(self.opt["learning_rate"]) * float(lr_scale)
-            if can_fused:
+            from . import af2_padding
+
+            is_pad_design = af2_padding.is_padded_design_model(self)
+            if is_pad_design:
+                cap_seq_len = int(self._fbc_cap_seq_len)
+                real_b = int(self._fbc_real_binder_len)
+                b_seq_mask = self._inputs["_fbc_pad_binder_seq_mask"]
+                grad_in = getattr(self.aux, "_fbc_padded_grad", None)
+                if hasattr(self.aux, "_fbc_padded_grad"):
+                    self.aux._fbc_padded_grad = None
+                if grad_in is None:
+                    raw_g = self.aux["grad"]
+                    if isinstance(raw_g, dict) and "seq" in raw_g:
+                        g_arr = jnp_mod.asarray(raw_g["seq"], dtype=jnp_mod.float32)
+                        if g_arr.ndim == 2:
+                            g_arr = g_arr[None, :, :]
+                        if g_arr.ndim == 3:
+                            if int(g_arr.shape[1]) < cap_seq_len:
+                                pad_w = cap_seq_len - int(g_arr.shape[1])
+                                g_arr = jnp_mod.pad(g_arr, ((0, 0), (0, pad_w), (0, 0)))
+                            elif int(g_arr.shape[1]) > cap_seq_len:
+                                raise ValueError(
+                                    f"Callback gradient sequence length {int(g_arr.shape[1])} "
+                                    f"exceeds capacity {cap_seq_len}"
+                                )
+                            valid_3d = (jnp_mod.asarray(b_seq_mask) > 0)[None, :, None]
+                            g_arr = jnp_mod.where(valid_3d, g_arr, jnp_mod.zeros_like(g_arr))
+                        grad_in = dict(raw_g)
+                        grad_in["seq"] = g_arr
+                    else:
+                        grad_in = raw_g
+                if can_fused:
+                    dev = jax_mod.devices()[0]
+                    if "seq" in self._params and not (
+                        isinstance(self._params["seq"], jax_mod.Array)
+                        and self._params["seq"].dtype == jnp_mod.float32
+                    ):
+                        self._params["seq"] = jax_mod.device_put(
+                            jnp_mod.asarray(self._params["seq"], dtype=jnp_mod.float32),
+                            dev,
+                        )
+                    padded_step = get_jitted_padded_opt_step(
+                        opt_name,
+                        norm_seq_grad=bool(self.opt["norm_seq_grad"]),
+                        cdu_mod=cdu,
+                    )
+                    self._state, new_grad, self._params = padded_step(
+                        self._state,
+                        grad_in,
+                        self._params,
+                        cdu.np.float32(lr),
+                        b_seq_mask,
+                    )
+                    cropped_grad = af2_padding.crop_seq_tree(new_grad, real_b)
+                    if isinstance(self.aux, _LazyHostAuxDict):
+                        self.aux._set_deferred_value("grad", cropped_grad)
+                    else:
+                        self.aux["grad"] = cropped_grad
+                else:
+                    valid_3d = (jnp_mod.asarray(b_seq_mask) > 0)[None, :, None]
+                    grad_work = dict(grad_in) if isinstance(grad_in, dict) else grad_in
+                    seq_shape = None
+                    if isinstance(grad_work, dict) and "seq" in grad_work:
+                        g_seq = jnp_mod.where(
+                            valid_3d,
+                            jnp_mod.asarray(grad_work["seq"], dtype=jnp_mod.float32),
+                            jnp_mod.zeros_like(grad_work["seq"], dtype=jnp_mod.float32),
+                        )
+                        seq_shape = g_seq.shape
+                        if self.opt["norm_seq_grad"]:
+                            g_seq = get_jitted_padded_norm_seq_grad(cdu)(g_seq, b_seq_mask)
+                        grad_work["seq"] = g_seq
+                    if seq_shape is not None:
+                        self._state = jax_mod.tree_util.tree_map(
+                            lambda leaf: jnp_mod.where(valid_3d, leaf, jnp_mod.zeros_like(leaf))
+                            if getattr(leaf, "shape", None) == seq_shape
+                            else leaf,
+                            self._state,
+                        )
+                        self._params["seq"] = jnp_mod.where(
+                            valid_3d,
+                            jnp_mod.asarray(self._params["seq"], dtype=jnp_mod.float32),
+                            jnp_mod.zeros_like(self._params["seq"], dtype=jnp_mod.float32),
+                        )
+                    self._state, upd_grad = self._optimizer(self._state, grad_work, self._params)
+                    if seq_shape is not None:
+                        self._state = jax_mod.tree_util.tree_map(
+                            lambda leaf: jnp_mod.where(valid_3d, leaf, jnp_mod.zeros_like(leaf))
+                            if getattr(leaf, "shape", None) == seq_shape
+                            else leaf,
+                            self._state,
+                        )
+                        if isinstance(upd_grad, dict) and "seq" in upd_grad:
+                            upd_grad = dict(upd_grad)
+                            upd_grad["seq"] = jnp_mod.where(
+                                valid_3d, upd_grad["seq"], jnp_mod.zeros_like(upd_grad["seq"])
+                            )
+                    self._params = jax_mod.tree_util.tree_map(
+                        lambda x, g: x - lr * g, self._params, upd_grad
+                    )
+                    if seq_shape is not None and isinstance(self._params, dict) and "seq" in self._params:
+                        self._params["seq"] = jnp_mod.where(
+                            valid_3d, self._params["seq"], jnp_mod.zeros_like(self._params["seq"])
+                        )
+                    self.aux["grad"] = af2_padding.crop_seq_tree(upd_grad, real_b)
+            elif can_fused:
                 dev = jax_mod.devices()[0]
                 if "seq" in self._params and not (
                     isinstance(self._params["seq"], jax_mod.Array)
@@ -1661,10 +1934,20 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
             if e_tries is None:
                 e_tries = tries
 
+            from . import af2_padding
+
+            is_pad_design = af2_padding.is_padded_design_model(self)
+            real_b = int(self._fbc_real_binder_len) if is_pad_design else None
+
+            def _logical_bias():
+                b_arr = self._inputs["bias"]
+                return np_mod.asarray(b_arr[:real_b]) if is_pad_design else b_arr
+
             if hasattr(self, "aux"):
                 seq = np_mod.asarray(self.aux["seq"]["logits"]).argmax(-1)
             else:
-                seq = np_mod.asarray(self._params["seq"] + self._inputs["bias"]).argmax(-1)
+                p_seq = self._params["seq"][:, :real_b] if is_pad_design else self._params["seq"]
+                seq = np_mod.asarray(p_seq + _logical_bias()).argmax(-1)
 
             if seq_logits is None:
                 seq_logits = 0
@@ -1695,7 +1978,7 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                 num_tries = int(tries + (e_tries - tries) * ((i + 1) / iters))
                 if num_tries <= 0:
                     raise ValueError("attempt to get argmin of an empty sequence")
-                biased_logits = seq_logits + self._inputs["bias"]
+                biased_logits = seq_logits + _logical_bias()
 
                 best_loss = None
                 best_aux = None
@@ -1790,7 +2073,7 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
 
                 self.aux = best_aux
                 seq = best_seq
-                self.set_seq(seq=seq, bias=self._inputs["bias"])
+                self.set_seq(seq=seq, bias=_logical_bias())
                 self._save_results(save_best=save_best, verbose=verbose)
 
                 plddt = best_aux["plddt"]

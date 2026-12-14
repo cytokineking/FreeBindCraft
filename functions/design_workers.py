@@ -4,7 +4,7 @@
 
 """Multi-GPU / Apple Silicon campaign planning, supervision, and single-owner finalization.
 
-Follows BindCraft2's multi-GPU setting nomenclature plus unified memory capping:
+Multi-GPU setting nomenclature and unified memory capping:
   - auto_multi_gpu / --auto-multi-gpu / --no-auto-multi-gpu / BINDCRAFT_AUTO_MULTI_GPU
   - gpu_ids / --gpu-ids / BINDCRAFT_GPU_IDS
   - design_workers / --design-workers / BINDCRAFT_DESIGN_WORKERS
@@ -54,17 +54,29 @@ def _load_contract_constants():
                     mod.recommended_cuda_unchunked_max_len,
                     mod.recommended_cuda_val_unchunked_max_len,
                     mod.recommended_cuda_flash_chunk_size,
+                    mod.cuda_expanded_tiers_allowed,
+                    mod.effective_design_lru_slots,
                 )
         except Exception:
             pass
-    fallback_tiers = ((14.5, 512), (22.0, 768), (42.0, 1024), (68.0, 1280))
+    fallback_legacy_tiers = ((14.5, 512), (22.0, 768), (42.0, 1024), (68.0, 1280))
+    fallback_tiers = (
+        (10.5, 448),
+        (14.5, 512),
+        (17.0, 640),
+        (22.0, 768),
+        (34.5, 960),
+        (42.0, 1024),
+        (68.0, 1280),
+    )
     fallback_val_tiers = ((10.0, 640), (15.0, 1024), (28.0, 1280), (48.0, 1536), (68.0, 2048))
     fallback_chunk_sizes = (32, 64, 128)
 
-    def _fallback_max_len(effective_vram_gib: float) -> int:
+    def _fallback_max_len(effective_vram_gib: float, *, allow_expanded: bool = True) -> int:
         if math.isnan(effective_vram_gib) or effective_vram_gib <= 0.0:
             return 384
-        for threshold_gib, max_len in reversed(fallback_tiers):
+        tiers = fallback_tiers if allow_expanded else fallback_legacy_tiers
+        for threshold_gib, max_len in reversed(tiers):
             if effective_vram_gib >= threshold_gib:
                 return max_len
         return 384
@@ -79,15 +91,50 @@ def _load_contract_constants():
 
     def _fallback_flash_chunk(total_len: int, effective_vram_gib: float) -> int:
         n = max(1, int(total_len))
-        if effective_vram_gib <= 0.0:
+        vram = float(effective_vram_gib)
+        if math.isnan(vram) or vram <= 0.0:
             return 32
         base_gib = 3.5 + (18432.0 * n * n) / float(1024 ** 3)
-        headroom_gib = float(effective_vram_gib) - base_gib
-        if headroom_gib >= 12.0 and n <= 1536 and effective_vram_gib >= 22.0:
+        headroom_gib = vram - base_gib
+        if headroom_gib >= 12.0 and n <= 1536 and vram >= 22.0:
             return 128
-        if headroom_gib >= 4.5 and n <= 2048 and effective_vram_gib >= 10.0:
+        if n > 576 and vram < 17.0:
+            return 32
+        if headroom_gib >= 4.5 and n <= 2048 and vram >= 10.0:
             return 64
         return 32
+
+    def _fallback_expanded_allowed(environ=None, *, workers_per_gpu=None, mps_active=None, **_kw) -> bool:
+        if workers_per_gpu is not None and int(workers_per_gpu) > 1:
+            return False
+        if mps_active is not None:
+            return not bool(mps_active)
+        env_map = os.environ if environ is None else environ
+        if sys.platform != "darwin" and (
+            str(env_map.get("CUDA_MPS_PIPE_DIRECTORY", "") or "").strip()
+            or str(env_map.get("CUDA_MPS_LOG_DIRECTORY", "") or "").strip()
+        ):
+            return False
+        return True
+
+    def _fallback_effective_design_slots(
+        base_design_slots: int,
+        *,
+        effective_vram_gib: float | None = None,
+        max_total_len: int | None = None,
+        backend: str | None = None,
+    ) -> int:
+        slots = max(1, int(base_design_slots))
+        if slots <= 1 or effective_vram_gib is None or max_total_len is None:
+            return slots
+        if backend is not None and str(backend).strip().lower() not in ("gpu", "cuda"):
+            return slots
+        vram = float(effective_vram_gib)
+        if not math.isfinite(vram) or vram <= 0.0 or vram >= 42.0:
+            return slots
+        if int(max_total_len) > _fallback_max_len(vram, allow_expanded=False):
+            return 1
+        return slots
 
     return (
         0.85,
@@ -99,6 +146,8 @@ def _load_contract_constants():
         _fallback_max_len,
         _fallback_val_max_len,
         _fallback_flash_chunk,
+        _fallback_expanded_allowed,
+        _fallback_effective_design_slots,
     )
 
 
@@ -112,6 +161,8 @@ def _load_contract_constants():
     recommended_cuda_unchunked_max_len,
     recommended_cuda_val_unchunked_max_len,
     recommended_cuda_flash_chunk_size,
+    cuda_expanded_tiers_allowed,
+    effective_design_lru_slots,
 ) = _load_contract_constants()
 
 _METAL_POLICY_MOD = None
@@ -542,7 +593,7 @@ def _has_explicit_setting(args, settings: dict | None, key: str, env_name: str) 
 
 
 def resolve_multi_gpu_config(args, advanced_settings: dict) -> dict:
-    """Resolve BindCraft2-named multi-GPU controls (CLI > env > JSON > default)."""
+    """Resolve multi-GPU controls (CLI > env > JSON > default)."""
     settings = advanced_settings or {}
     return {
         "auto_multi_gpu": _pick_setting(args, settings, "auto_multi_gpu", "BINDCRAFT_AUTO_MULTI_GPU", True, _parse_bool),
@@ -1586,6 +1637,7 @@ def _effective_unchunked_cap_for_slice(
     *,
     kernel_mode: str,
     worker_count: int,
+    mps_active: bool | None = None,
     environ: dict | None = None,
 ) -> int:
     env = os.environ if environ is None else environ
@@ -1600,8 +1652,15 @@ def _effective_unchunked_cap_for_slice(
         except ValueError:
             pass
     # Apply boundary buffer for k >= 2 so float/driver jitter never drops a worker off a tier cliff.
+    # Suppress expanded tiers when multi-worker packing (k >= 2) or NVIDIA MPS is active.
     margin = TIER_SAFETY_MARGIN_GB if worker_count >= 2 else 0.0
-    return recommended_cuda_unchunked_max_len(max(0.0, actual_bfc_gib - margin))
+    allow_expanded = cuda_expanded_tiers_allowed(
+        environ=env, workers_per_gpu=worker_count, mps_active=mps_active
+    )
+    return recommended_cuda_unchunked_max_len(
+        max(0.0, actual_bfc_gib - margin),
+        allow_expanded=allow_expanded,
+    )
 
 
 def _effective_val_unchunked_cap_for_slice(
@@ -1893,13 +1952,30 @@ def choose_cuda_workers_for_card(
         actual_bfc = _bounded_slice_bfc_gib(
             eff_frac, effective_total, free, k, has_telemetry=has_telemetry,
         )
+        eff_slots_k = effective_design_lru_slots(
+            cache_slots,
+            effective_vram_gib=actual_bfc,
+            max_total_len=residue_count,
+            backend="cuda",
+        )
+        bfc_need_k = (
+            estimate_design_bfc_memory_gb(
+                residue_count,
+                kernel_mode=kernel_mode,
+                trajectory_cache=trajectory_cache,
+                cache_slots=eff_slots_k,
+            )
+            if residue_count
+            else 0.0
+        )
+        packed_bfc_need_k = bfc_need_k * (1.0 + PACK_FIT_SLACK) if k >= 2 else bfc_need_k
         tier_cap = _effective_unchunked_cap_for_slice(
-            actual_bfc, kernel_mode=kernel_mode, worker_count=k, environ=env,
+            actual_bfc, kernel_mode=kernel_mode, worker_count=k, mps_active=mps_active, environ=env,
         )
         chunked = bool(residue_count and int(residue_count) > tier_cap)
-        fits_mem = (k == 1) or (
+        fits_mem = (
             eff_frac >= MIN_XLA_MEM_FRACTION
-            and (not residue_count or actual_bfc >= packed_bfc_need)
+            and (not residue_count or actual_bfc >= packed_bfc_need_k)
         )
         rel_tput = estimate_relative_throughput(
             k,
@@ -1920,6 +1996,8 @@ def choose_cuda_workers_for_card(
             "k": k,
             "fits_mem": fits_mem,
             "actual_bfc": actual_bfc,
+            "eff_cache_slots": eff_slots_k,
+            "bfc_need": bfc_need_k,
             "tier_cap": tier_cap,
             "chunked": chunked,
             "rel_tput": rel_tput,

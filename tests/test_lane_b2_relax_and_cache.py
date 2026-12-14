@@ -3112,5 +3112,415 @@ for line in sys.stdin:
         self.assertIn("alphafold.common.residue_constants", lic_text)
 
 
+class TestOmmRelaxAutoBuildAndInstallerGuard(unittest.TestCase):
+    """Tests for omm-relax auto-build guard, build_omm_relax.sh hash/arch parity, installer & Docker wiring."""
+
+    def setUp(self):
+        self.rb = bindcraft_stdlib.load_stdlib_module(
+            "functions.relax_backends", "functions/relax_backends.py", repo_root=ROOT, reload=True
+        )
+        self.addCleanup(self.rb.shutdown_omm_relax_workers)
+
+    def _make_fake_vendor_repo(self, td_path: Path, *, nvcc_release: str = "12.9", fail_build: bool = False):
+        vendor_dir = td_path / "third_party" / "omm_relax"
+        (vendor_dir / "lbfgs").mkdir(parents=True)
+        for rel in self.rb._OMM_RELAX_SOURCE_FILES:
+            (vendor_dir / rel).write_text(f"// stub {rel}\n", encoding="utf-8")
+        shutil.copy2(ROOT / "third_party" / "omm_relax" / "build_omm_relax.sh", vendor_dir / "build_omm_relax.sh")
+        (vendor_dir / "build_omm_relax.sh").chmod(0o755)
+
+        build_log = td_path / "nvcc_calls.jsonl"
+        mock_nvcc = _write_mock_executable(
+            td_path / "mock_nvcc",
+            f"""
+import json, os, stat, sys, time
+args = sys.argv[1:]
+if "--version" in args:
+    print("Cuda compilation tools, release {nvcc_release}, V{nvcc_release}.86")
+    sys.exit(0)
+if {fail_build!r}:
+    sys.stderr.write("nvcc fatal: synthetic compile failure\\n")
+    sys.exit(2)
+out_idx = args.index("-o") + 1
+out_path = args[out_idx]
+time.sleep(0.05)
+with open({str(build_log)!r}, "a", encoding="utf-8") as lf:
+    lf.write(json.dumps(args) + "\\n")
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write("#!/bin/sh\\nif [ \\"$1\\" = \\"--help\\" ]; then echo ok; exit 0; fi\\nexit 0\\n")
+os.chmod(out_path, os.stat(out_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+""",
+        )
+        return vendor_dir, mock_nvcc, build_log
+
+    def test_build_script_portable_archs_and_python_source_sha_parity(self):
+        rb = self.rb
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            vendor_dir, mock_nvcc_129, log_129 = self._make_fake_vendor_repo(td_path / "r129", nvcc_release="12.9")
+            out_bin = vendor_dir / "bin" / "omm-relax"
+            res = subprocess.run(
+                ["bash", str(vendor_dir / "build_omm_relax.sh"), f"--nvcc={mock_nvcc_129}", "--archs=portable"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertTrue(out_bin.is_file())
+            meta = rb._read_omm_relax_meta(str(out_bin))
+            self.assertEqual(meta.get("archs"), "80,86,89,90,100,120")
+            self.assertEqual(meta.get("ptx_arch"), "120")
+            self.assertEqual(meta.get("sources_sha256"), rb._omm_relax_sources_sha256(str(vendor_dir)))
+            self.assertEqual(len(log_129.read_text(encoding="utf-8").splitlines()), 1)
+
+            # B200 (sm_100) must report up_to_date against the CUDA 12.9 portable binary
+            with patch.object(rb, "_repo_root", return_value=str(td_path / "r129")), \
+                 patch.object(rb, "_probe_visible_cuda_sm_caps", return_value=(100,)):
+                self.assertEqual(rb.omm_relax_binary_needs_build(str(out_bin)), (False, "up_to_date"))
+
+            # Re-running build_omm_relax.sh with unchanged sources hits stamp cache (0 extra nvcc calls)
+            res2 = subprocess.run(
+                ["bash", str(vendor_dir / "build_omm_relax.sh"), f"--nvcc={mock_nvcc_129}", "--archs=portable"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+            self.assertIn("up to date", res2.stdout)
+            self.assertEqual(len(log_129.read_text(encoding="utf-8").splitlines()), 1)
+
+            # Composable --archs=portable,103 expands and deduplicates cleanly (and portable,100 dedupes 100)
+            res_103 = subprocess.run(
+                ["bash", str(vendor_dir / "build_omm_relax.sh"), f"--nvcc={mock_nvcc_129}", "--archs=portable,103"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_103.returncode, 0, res_103.stderr + res_103.stdout)
+            meta_103 = rb._read_omm_relax_meta(str(out_bin))
+            self.assertEqual(meta_103.get("archs"), "80,86,89,90,100,120,103")
+            self.assertEqual(meta_103.get("ptx_arch"), "120")
+
+            res_75 = subprocess.run(
+                ["bash", str(vendor_dir / "build_omm_relax.sh"), f"--nvcc={mock_nvcc_129}", "--archs=portable,100,75"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_75.returncode, 0, res_75.stderr + res_75.stdout)
+            meta_75 = rb._read_omm_relax_meta(str(out_bin))
+            self.assertEqual(meta_75.get("archs"), "80,86,89,90,100,120,75")
+            self.assertEqual(meta_75.get("ptx_arch"), "120")
+
+            # CUDA 12.4 nvcc portable arch list omits sm_100/sm_120 (uses 80,86,89,90 + PTX 90)
+            v124, mock_nvcc_124, _ = self._make_fake_vendor_repo(td_path / "r124", nvcc_release="12.4")
+            res_124 = subprocess.run(
+                ["bash", str(v124 / "build_omm_relax.sh"), f"--nvcc={mock_nvcc_124}", "--archs=portable"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_124.returncode, 0, res_124.stderr + res_124.stdout)
+            meta_124 = rb._read_omm_relax_meta(str(v124 / "bin" / "omm-relax"))
+            self.assertEqual(meta_124.get("archs"), "80,86,89,90")
+            self.assertEqual(meta_124.get("ptx_arch"), "90")
+
+    def test_nvcc_auto_discovery_skips_broken_wrapper_and_sorts_cuda_versions_numerically(self):
+        rb = self.rb
+        build_sh = str(ROOT / "third_party" / "omm_relax" / "build_omm_relax.sh")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_usr_local = td_path / "usr_local"
+
+            # 1) Broken wrapper on PATH (/usr/local/bin/nvcc) with NO cuda_runtime.h headers
+            stub_bin_dir = fake_usr_local / "bin"
+            stub_bin_dir.mkdir(parents=True)
+            stub_nvcc = _write_mock_executable(stub_bin_dir / "nvcc", "import sys; sys.exit(1)\n")
+
+            # 2) Valid toolkit under cuda-12.9 (standard include/cuda_runtime.h)
+            (fake_usr_local / "cuda-12.9" / "bin").mkdir(parents=True)
+            c129_nvcc = _write_mock_executable(
+                fake_usr_local / "cuda-12.9" / "bin" / "nvcc",
+                'print("Cuda compilation tools, release 12.9, V12.9.86")\n',
+            )
+            (fake_usr_local / "cuda-12.9" / "include").mkdir(parents=True)
+            (fake_usr_local / "cuda-12.9" / "include" / "cuda_runtime.h").write_text("// ok\n", encoding="utf-8")
+
+            base_env = {
+                "PATH": f"{stub_bin_dir}:/usr/bin:/bin",
+                "OMM_RELAX_NVCC": "",
+                "CONDA_PREFIX": "",
+                "CUDA_HOME": "",
+                "CUDA_PATH": "",
+                "_OMM_RELAX_CUDA_SEARCH_ROOT": str(fake_usr_local),
+            }
+            with patch.dict(os.environ, base_env, clear=False):
+                # Both Python find_nvcc() and build_omm_relax.sh --print-nvcc skip stub and select cuda-12.9
+                self.assertEqual(rb.find_nvcc(), os.path.realpath(c129_nvcc))
+                sh_res = subprocess.run(
+                    ["bash", build_sh, "--print-nvcc"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(sh_res.returncode, 0, sh_res.stderr)
+                self.assertEqual(sh_res.stdout.strip(), os.path.realpath(c129_nvcc))
+
+            # 3) Add cuda-12.10 with targets/x86_64-linux/include/cuda_runtime.h -> must beat cuda-12.9 numerically
+            (fake_usr_local / "cuda-12.10" / "bin").mkdir(parents=True)
+            c1210_nvcc = _write_mock_executable(
+                fake_usr_local / "cuda-12.10" / "bin" / "nvcc",
+                'print("Cuda compilation tools, release 12.10, V12.10.1")\n',
+            )
+            (fake_usr_local / "cuda-12.10" / "targets" / "x86_64-linux" / "include").mkdir(parents=True)
+            (fake_usr_local / "cuda-12.10" / "targets" / "x86_64-linux" / "include" / "cuda_runtime.h").write_text(
+                "// ok\n", encoding="utf-8"
+            )
+            with patch.dict(os.environ, base_env, clear=False):
+                self.assertEqual(rb.find_nvcc(), os.path.realpath(c1210_nvcc))
+                sh_res_10 = subprocess.run(
+                    ["bash", build_sh, "--print-nvcc"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(sh_res_10.returncode, 0, sh_res_10.stderr)
+                self.assertEqual(sh_res_10.stdout.strip(), os.path.realpath(c1210_nvcc))
+
+            # 4) Symlink on PATH pointing to valid toolkit nvcc resolves to real toolkit nvcc and passes header check
+            sym_dir = td_path / "sym_bin"
+            sym_dir.mkdir()
+            sym_nvcc = sym_dir / "nvcc"
+            sym_nvcc.symlink_to(c129_nvcc)
+            sym_env = dict(base_env, PATH=f"{stub_bin_dir}:{sym_dir}:/usr/bin:/bin")
+            with patch.dict(os.environ, sym_env, clear=False):
+                self.assertEqual(rb.find_nvcc(), os.path.realpath(c129_nvcc))
+                sh_sym = subprocess.run(
+                    ["bash", build_sh, "--print-nvcc"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(sh_sym.returncode, 0, sh_sym.stderr)
+                self.assertEqual(sh_sym.stdout.strip(), os.path.realpath(c129_nvcc))
+
+            # 5) Explicit OMM_RELAX_NVCC / --nvcc stays strict (never silently substitutes another compiler)
+            strict_env = dict(base_env, OMM_RELAX_NVCC=stub_nvcc)
+            with patch.dict(os.environ, strict_env, clear=False):
+                self.assertEqual(rb.find_nvcc(), os.path.abspath(stub_nvcc))
+                sh_strict = subprocess.run(
+                    ["bash", build_sh, "--print-nvcc"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(sh_strict.returncode, 0, sh_strict.stderr)
+                self.assertEqual(sh_strict.stdout.strip(), stub_nvcc)
+
+            missing_strict = dict(base_env, OMM_RELAX_NVCC=str(td_path / "no_such_nvcc"))
+            with patch.dict(os.environ, missing_strict, clear=False):
+                self.assertIsNone(rb.find_nvcc())
+                sh_miss = subprocess.run(
+                    ["bash", build_sh, "--print-nvcc"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(sh_miss.returncode, 0)
+
+    def test_ensure_omm_relax_auto_build_staleness_arch_mismatch_and_lock(self):
+        rb = self.rb
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            vendor_dir, mock_nvcc, build_log = self._make_fake_vendor_repo(td_path, nvcc_release="12.9")
+            expected_bin = str(vendor_dir / "bin" / "omm-relax")
+            clean_env = {
+                "BINDCRAFT_OMM_RELAX_BIN": "",
+                "BINDCRAFT_OMM_RELAX_AUTO_BUILD": "1",
+                "OMM_RELAX_NVCC": mock_nvcc,
+                "OMM_RELAX_ARCHS": "",
+            }
+            with patch.object(rb, "_repo_root", return_value=str(td_path)), \
+                 patch.object(rb, "_probe_visible_cuda_sm_caps", return_value=(89,)), \
+                 patch.dict(os.environ, clean_env, clear=False), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                # 1) Missing binary -> concurrent threads compile exactly ONCE under build lock
+                results: list[str] = []
+                errors: list[Exception] = []
+
+                def _worker():
+                    try:
+                        results.append(rb.require_omm_relax_binary())
+                    except Exception as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=_worker) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(errors, [])
+                self.assertEqual(results, [expected_bin] * 4)
+                self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), 1)
+
+                # 2) Subsequent call on portable/matching binary is an immediate fast-path hit
+                self.assertEqual(rb.require_omm_relax_binary(), expected_bin)
+                self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), 1)
+
+                # 3) Future GPU (sm_130 >= ptx_arch=120) stays up-to-date via PTX forward-compat
+                with patch.object(rb, "_probe_visible_cuda_sm_caps", return_value=(130,)):
+                    self.assertEqual(rb.omm_relax_binary_needs_build(expected_bin), (False, "up_to_date"))
+
+                # 4) Modifying a vendored source file triggers automatic rebuild
+                (vendor_dir / "relax_main.cu").write_text("// updated source\n", encoding="utf-8")
+                needs, reason = rb.omm_relax_binary_needs_build(expected_bin)
+                self.assertTrue(needs)
+                self.assertEqual(reason, "sources_changed")
+                self.assertEqual(rb.require_omm_relax_binary(), expected_bin)
+                self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), 2)
+
+                # 5) Binary compiled only for sm_120 running on sm_89 triggers portable rebuild including sm_100
+                Path(f"{expected_bin}.meta").write_text(
+                    f"sources_sha256={rb._omm_relax_sources_sha256(str(vendor_dir))}\narchs=120\nptx_arch=120\n",
+                    encoding="utf-8",
+                )
+                needs_arch, reason_arch = rb.omm_relax_binary_needs_build(expected_bin)
+                self.assertTrue(needs_arch)
+                self.assertTrue(reason_arch.startswith("arch_mismatch"), reason_arch)
+                self.assertEqual(rb.require_omm_relax_binary(), expected_bin)
+                self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), 3)
+                self.assertEqual(rb._read_omm_relax_meta(expected_bin).get("archs"), "80,86,89,90,100,120")
+
+                # 6) GPU arch not in portable (e.g. sm_103) passes --archs=portable,103 so next call is up_to_date (no loop)
+                with patch.object(rb, "_probe_visible_cuda_sm_caps", return_value=(103,)):
+                    needs_103, reason_103 = rb.omm_relax_binary_needs_build(expected_bin)
+                    self.assertTrue(needs_103)
+                    self.assertIn("sm_103", reason_103)
+                    self.assertEqual(rb.require_omm_relax_binary(), expected_bin)
+                    self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), 4)
+                    self.assertEqual(rb._read_omm_relax_meta(expected_bin).get("archs"), "80,86,89,90,100,120,103")
+                    self.assertEqual(rb.omm_relax_binary_needs_build(expected_bin), (False, "up_to_date"))
+                    self.assertEqual(rb.require_omm_relax_binary(), expected_bin)
+                    self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), 4)
+
+                # 7) Pre-built compatible binary in runtime container with NO nvcc still succeeds cleanly
+                with patch.object(rb, "find_nvcc", return_value=None):
+                    self.assertEqual(rb.require_omm_relax_binary(), expected_bin)
+
+                # 8) Confirmed arch_mismatch when nvcc is absent or auto-build=0 MUST fail fast (not crash mid-run)
+                Path(f"{expected_bin}.meta").write_text(
+                    f"sources_sha256={rb._omm_relax_sources_sha256(str(vendor_dir))}\narchs=80,86,89,90,120\nptx_arch=120\n",
+                    encoding="utf-8",
+                )
+                with patch.object(rb, "_probe_visible_cuda_sm_caps", return_value=(100,)):
+                    with patch.object(rb, "find_nvcc", return_value=None):
+                        with self.assertRaises(rb.OmmRelaxUnavailableError) as mm_ctx:
+                            rb.require_omm_relax_binary()
+                        self.assertIn("arch_mismatch", str(mm_ctx.exception))
+                        self.assertIn("--archs=portable,100", str(mm_ctx.exception))
+                    with patch.dict(os.environ, {"BINDCRAFT_OMM_RELAX_AUTO_BUILD": "0"}, clear=False):
+                        with self.assertRaises(rb.OmmRelaxUnavailableError) as dis_ctx:
+                            rb.require_omm_relax_binary()
+                        self.assertIn("BINDCRAFT_OMM_RELAX_AUTO_BUILD=0", str(dis_ctx.exception))
+                        self.assertIn("arch_mismatch", str(dis_ctx.exception))
+
+    def test_probe_visible_cuda_sm_caps_supports_indices_and_uuids(self):
+        rb = self.rb
+        fake_stdout = "GPU-aaaa-1111, 8.6\nGPU-bbbb-2222, 10.0\n"
+        fake_proc = subprocess.CompletedProcess([], 0, stdout=fake_stdout, stderr="")
+        with patch.object(rb.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+             patch.object(rb.subprocess, "run", return_value=fake_proc):
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False):
+                self.assertEqual(rb._probe_visible_cuda_sm_caps(), (86, 100))
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "1"}, clear=False):
+                self.assertEqual(rb._probe_visible_cuda_sm_caps(), (100,))
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-bbbb-2222"}, clear=False):
+                self.assertEqual(rb._probe_visible_cuda_sm_caps(), (100,))
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "none"}, clear=False):
+                self.assertEqual(rb._probe_visible_cuda_sm_caps(), ())
+
+    def test_ensure_omm_relax_fail_fast_controls_and_no_fallthrough(self):
+        rb = self.rb
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            _, mock_nvcc, build_log = self._make_fake_vendor_repo(td_path, nvcc_release="12.9")
+            with patch.object(rb, "_repo_root", return_value=str(td_path)):
+                # 1) BINDCRAFT_OMM_RELAX_AUTO_BUILD=0 refuses to compile and raises OmmRelaxUnavailableError
+                with patch.dict(
+                    os.environ,
+                    {
+                        "BINDCRAFT_OMM_RELAX_BIN": "",
+                        "BINDCRAFT_OMM_RELAX_AUTO_BUILD": "0",
+                        "OMM_RELAX_NVCC": mock_nvcc,
+                    },
+                    clear=False,
+                ):
+                    with self.assertRaises(rb.OmmRelaxUnavailableError) as ctx:
+                        rb.require_omm_relax_binary()
+                    self.assertIn("BINDCRAFT_OMM_RELAX_AUTO_BUILD=0", str(ctx.exception))
+                    self.assertFalse(build_log.exists())
+
+                # 2) Explicit missing path NEVER triggers auto-build
+                with patch.dict(
+                    os.environ,
+                    {
+                        "BINDCRAFT_OMM_RELAX_BIN": "",
+                        "BINDCRAFT_OMM_RELAX_AUTO_BUILD": "1",
+                        "OMM_RELAX_NVCC": mock_nvcc,
+                    },
+                    clear=False,
+                ):
+                    with self.assertRaises(rb.OmmRelaxUnavailableError):
+                        rb.require_omm_relax_binary(explicit_path=str(td_path / "missing_custom"))
+                    self.assertFalse(build_log.exists())
+
+                # 3) Missing nvcc fails fast with actionable error
+                with patch.dict(
+                    os.environ,
+                    {"BINDCRAFT_OMM_RELAX_BIN": "", "BINDCRAFT_OMM_RELAX_AUTO_BUILD": "1"},
+                    clear=False,
+                ), patch.object(rb, "find_nvcc", return_value=None):
+                    with self.assertRaises(rb.OmmRelaxUnavailableError) as nvcc_ctx:
+                        rb.require_omm_relax_binary()
+                    self.assertIn("nvcc", str(nvcc_ctx.exception))
+
+            # 4) Failing nvcc build raises OmmRelaxUnavailableError with stderr excerpt
+            fail_root = td_path / "fail_repo"
+            _, fail_nvcc, _ = self._make_fake_vendor_repo(fail_root, fail_build=True)
+            with patch.object(rb, "_repo_root", return_value=str(fail_root)), \
+                 patch.dict(
+                     os.environ,
+                     {
+                         "BINDCRAFT_OMM_RELAX_BIN": "",
+                         "BINDCRAFT_OMM_RELAX_AUTO_BUILD": "1",
+                         "OMM_RELAX_NVCC": fail_nvcc,
+                     },
+                     clear=False,
+                 ), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(rb.OmmRelaxUnavailableError) as fail_ctx:
+                    rb.require_omm_relax_binary()
+                self.assertIn("synthetic compile failure", str(fail_ctx.exception))
+
+    def test_installer_dockerfile_and_coordinator_omm_relax_wiring(self):
+        install_sh = (ROOT / "install_linux.sh").read_text(encoding="utf-8")
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+        bindcraft_py = (ROOT / "bindcraft.py").read_text(encoding="utf-8")
+
+        self.assertIn("third_party/omm_relax/build_omm_relax.sh", install_sh)
+        self.assertIn("--print-nvcc", install_sh)
+        self.assertIn("--archs=portable", install_sh)
+        self.assertIn("AS omm-builder", dockerfile)
+        self.assertIn("build_omm_relax.sh --archs=portable --force", dockerfile)
+        self.assertIn("COPY --from=omm-builder /omm_build/bin/ /app/third_party/omm_relax/bin/", dockerfile)
+        self.assertIn("third_party/omm_relax/bin/", dockerignore)
+
+        # Coordinator must ensure omm-relax before launch_design_workers in multi-worker mode
+        coord_pos = bindcraft_py.index("_coord_relax_mod.require_omm_relax_binary()")
+        launch_pos = bindcraft_py.index("_design_workers_mod.launch_design_workers(")
+        self.assertLess(coord_pos, launch_pos)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,178 @@ _SETUP_UPGRADE_LOCK = threading.RLock()
 MPNN_FEATURES_RNG_KEYS = 1
 MPNN_ENCODER_RNG_KEYS_PER_LAYER = 4
 DEFAULT_MPNN_JIT_CACHE_MAX_SIZE = 8
+PAD_MPNN_ENV = "FREEBINDCRAFT_PAD_MPNN"
+MPNN_LENGTH_RANGE_ENV = "BINDCRAFT_MPNN_TOTAL_LENGTH_RANGE"
+DEFAULT_MPNN_PAD_ALIGNMENT = 16
+DEFAULT_MPNN_PAD_SLOTS = 4
+_MPNN_TOTAL_LENGTH_RANGE: tuple[int, int] | None = None
+
+
+def configure_mpnn_length_range(min_total: int | None, max_total: int | None = None) -> tuple[int, int] | None:
+    """Configure inclusive total complex length range ``(min_total, max_total)`` for adaptive MPNN bucketing."""
+    global _MPNN_TOTAL_LENGTH_RANGE
+    if min_total is None:
+        _MPNN_TOTAL_LENGTH_RANGE = None
+        return None
+    if max_total is None:
+        from . import af2_padding
+
+        _MPNN_TOTAL_LENGTH_RANGE = af2_padding.normalize_length_range(min_total)
+    else:
+        lo, hi = int(min_total), int(max_total)
+        if lo < 1 or hi < 1:
+            _MPNN_TOTAL_LENGTH_RANGE = None
+        else:
+            _MPNN_TOTAL_LENGTH_RANGE = (min(lo, hi), max(lo, hi))
+    return _MPNN_TOTAL_LENGTH_RANGE
+
+
+def resolve_mpnn_capacity(
+    real_len: int,
+    *,
+    k_neighbors: int = 64,
+    length_range: tuple[int, int] | None = None,
+    environ=None,
+) -> tuple[int, bool]:
+    """Resolve ``(capacity, padded_active)`` for ProteinMPNN under ``FREEBINDCRAFT_PAD_MPNN=auto|on|off``."""
+    from . import af2_padding
+    from .padding import choose_capacity, plan_capacities
+
+    n = int(real_len)
+    if n <= int(k_neighbors):
+        return n, False
+    mode = af2_padding.parse_pad_mode(PAD_MPNN_ENV, default="off", environ=environ)
+    if mode == "off":
+        return n, False
+
+    lrange = length_range
+    if lrange is None:
+        lrange = af2_padding.parse_length_range_env(MPNN_LENGTH_RANGE_ENV, environ=environ)
+    if lrange is None:
+        lrange = _MPNN_TOTAL_LENGTH_RANGE
+
+    max_cache = mpnn_jit_cache_max_size()
+    if lrange is not None:
+        lo, hi = int(lrange[0]), int(lrange[1])
+        if n < lo or n > hi:
+            if mode == "auto":
+                return n, False
+            lo, hi = min(lo, n), max(hi, n)
+        width = hi - lo + 1
+        if mode == "auto" and width <= max_cache:
+            return n, False
+        slots = min(DEFAULT_MPNN_PAD_SLOTS, max_cache)
+        if width <= slots:
+            cap = -(-n // DEFAULT_MPNN_PAD_ALIGNMENT) * DEFAULT_MPNN_PAD_ALIGNMENT
+            return cap, True
+        caps = plan_capacities(lo, hi, slots, alignment=DEFAULT_MPNN_PAD_ALIGNMENT)
+        if not caps:
+            return n, False
+        return choose_capacity(n, caps), True
+
+    if mode == "auto":
+        return n, False
+    step = 32
+    return -(-n // step) * step, True
+
+
+def _pad_mpnn_jit_inputs(
+    jit_inputs: dict, *, real_len: int, capacity: int, k_neighbors: int = 64
+) -> dict | None:
+    """Right-pad MPNN JIT inputs from ``real_len`` to ``capacity`` with zero mask and sentinel chain."""
+    import numpy as np
+
+    n = int(real_len)
+    cap = int(capacity)
+    if cap <= n:
+        return jit_inputs
+    if any(k in jit_inputs for k in ("fix_pos", "decoding_order", "ar_mask", "offset", "S_true")):
+        return None
+    pad = cap - n
+    out = dict(jit_inputs)
+
+    x_arr = np.asarray(out["X"])
+    if x_arr.ndim < 2 or int(x_arr.shape[0]) != n:
+        return None
+    x_pad = np.broadcast_to(x_arr[:1], (pad,) + x_arr.shape[1:])
+    out["X"] = np.concatenate([x_arr, x_pad], axis=0)
+
+    mask_arr = np.asarray(out["mask"])
+    if mask_arr.shape != (n,):
+        return None
+    valid_count = int(np.count_nonzero(mask_arr > 0))
+    if valid_count <= int(k_neighbors) or valid_count < n:
+        return None
+    out["mask"] = np.pad(mask_arr, (0, pad), mode="constant", constant_values=0)
+
+    res_arr = np.asarray(out["residue_idx"])
+    if res_arr.shape != (n,):
+        return None
+    res_start = int(np.max(res_arr)) + 1 if res_arr.size > 0 else 0
+    res_tail = np.arange(res_start, res_start + pad, dtype=res_arr.dtype)
+    out["residue_idx"] = np.concatenate([res_arr, res_tail], axis=0)
+
+    chain_arr = np.asarray(out["chain_idx"])
+    if chain_arr.shape != (n,):
+        return None
+    chain_sentinel = int(np.max(chain_arr)) + 1 if chain_arr.size > 0 else 1
+    out["chain_idx"] = np.pad(chain_arr, (0, pad), mode="constant", constant_values=chain_sentinel)
+
+    if "fix_mask" in out and out["fix_mask"] is not None:
+        fm = np.asarray(out["fix_mask"], dtype=np.bool_)
+        if fm.shape != (n,):
+            return None
+        out["fix_mask"] = np.pad(fm, (0, pad), mode="constant", constant_values=False)
+
+    if "S" in out and out["S"] is not None:
+        s_arr = np.asarray(out["S"])
+        if s_arr.ndim < 1 or int(s_arr.shape[0]) != n:
+            return None
+        widths = [(0, pad)] + [(0, 0)] * (s_arr.ndim - 1)
+        out["S"] = np.pad(s_arr, widths, mode="constant", constant_values=0)
+
+    if "bias" in out and out["bias"] is not None:
+        b_arr = np.asarray(out["bias"])
+        if b_arr.ndim < 1 or int(b_arr.shape[0]) != n:
+            return None
+        widths = [(0, pad)] + [(0, 0)] * (b_arr.ndim - 1)
+        out["bias"] = np.pad(b_arr, widths, mode="constant", constant_values=0)
+
+    handled = {"X", "mask", "residue_idx", "chain_idx", "fix_mask", "S", "bias", "lengths", "temperature"}
+    for key, val in out.items():
+        if key in handled or val is None:
+            continue
+        shape = getattr(val, "shape", None)
+        if shape is not None and len(shape) >= 1 and int(shape[0]) == n:
+            return None
+    return out
+
+
+def _crop_mpnn_outputs(O: dict, *, real_len: int) -> dict:
+    """Crop padded MPNN outputs back to ``real_len`` (filtering out-of-bounds decoding indices)."""
+    import numpy as np
+
+    n = int(real_len)
+    out = dict(O)
+    for key in ("S", "logits"):
+        if key in out and out[key] is not None:
+            arr = out[key]
+            if getattr(arr, "ndim", 0) >= 2 and int(arr.shape[-2]) > n:
+                out[key] = arr[..., :n, :]
+    if "decoding_order" in out and out["decoding_order"] is not None:
+        do = np.asarray(out["decoding_order"])
+        if do.ndim == 1 and int(do.shape[0]) > n:
+            out["decoding_order"] = do[do < n][:n]
+        elif do.ndim == 2 and int(do.shape[-1]) > n:
+            out["decoding_order"] = np.stack([row[row < n][:n] for row in do], axis=0)
+        elif do.ndim == 2 and int(do.shape[0]) > n and int(do.shape[1]) == 1:
+            flat = do[:, 0]
+            out["decoding_order"] = flat[flat < n][:n, None]
+        elif do.ndim == 3 and int(do.shape[1]) > n:
+            out["decoding_order"] = np.stack(
+                [row[row[:, 0] < n][:n] for row in do], axis=0
+            )
+    return out
 
 
 def mpnn_encoder_rng_advance_count(num_encoder_layers: int = 3) -> int:
@@ -928,11 +1100,28 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
         keys = jax.random.split(key, batch)
         jit_I = _prepare_jit_inputs_with_static_fix_mask(I)
         score_I = _prepare_score_inputs(I)
+        real_len = _infer_length(jit_I)
+        padded_len = None
+        if real_len is not None and not self._tied_lengths:
+            cfg, _, _ = _live_model_config(self)
+            k_nbrs = int(cfg.get("k_neighbors", 64))
+            cap, pad_active = resolve_mpnn_capacity(
+                real_len, k_neighbors=k_nbrs
+            )
+            if pad_active and cap > real_len:
+                padded_I = _pad_mpnn_jit_inputs(
+                    jit_I, real_len=real_len, capacity=cap, k_neighbors=k_nbrs
+                )
+                if padded_I is not None:
+                    jit_I = padded_I
+                    padded_len = real_len
         temp_val = float(temperature) if type(temperature) in (int, float) else temperature
         O = self._sample_parallel(keys, jit_I, temp_val, self._tied_lengths)
         if rescore:
             O = self._rescore_parallel(keys, jit_I, O["S"], O["decoding_order"])
         O = jax.tree_util.tree_map(np.array, O)
+        if padded_len is not None:
+            O = _crop_mpnn_outputs(O, real_len=padded_len)
         O.update(self._get_seq(O))
         O.update(self._get_score(score_I, O))
         return O
@@ -963,7 +1152,24 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
         key = I.pop("key", self.key())
         jit_I = _prepare_jit_inputs_with_static_fix_mask(I)
         score_I = _prepare_score_inputs(I)
+        real_len = _infer_length(jit_I)
+        padded_len = None
+        if real_len is not None and not self._tied_lengths:
+            cfg, _, _ = _live_model_config(self)
+            k_nbrs = int(cfg.get("k_neighbors", 64))
+            cap, pad_active = resolve_mpnn_capacity(
+                real_len, k_neighbors=k_nbrs
+            )
+            if pad_active and cap > real_len:
+                padded_I = _pad_mpnn_jit_inputs(
+                    jit_I, real_len=real_len, capacity=cap, k_neighbors=k_nbrs
+                )
+                if padded_I is not None:
+                    jit_I = padded_I
+                    padded_len = real_len
         O = jax.tree_util.tree_map(np.array, self._score(**jit_I, key=key))
+        if padded_len is not None:
+            O = _crop_mpnn_outputs(O, real_len=padded_len)
         O.update(self._get_score(score_I, O))
         return O
 

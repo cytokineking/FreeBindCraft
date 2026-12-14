@@ -1,20 +1,25 @@
 # FreeBindCraft
 
 <p align="center">
-  <img src="free-bindcraft.png" alt="FreeBindCraft" width="220" />
+  <img src="free-bindcraft.png" alt="FreeBindCraft" width="100%" />
 </p>
 
-FreeBindCraft runs Martin Pacesa’s BindCraft v1.5.2 protein binder design workflow on
+FreeBindCraft runs Martin Pacesa’s BindCraft protein binder design workflow on
 Linux NVIDIA GPUs and Apple Silicon. It adds PyRosetta-free scoring (`tmol` and OpenMM),
-ipSAE ranking, and automatic multi-worker GPU packing.
+ipSAE ranking, and optional automatic multi-worker GPU packing (default: 1 worker per GPU;
+enable with `--workers-per-gpu auto`).
 
-Compared to `v1.0.7`, FreeBindCraft `v2.2.0` runs campaigns up to **6.17× faster**
-with CUDA MPS (**84% fewer GPU-hours**; **4.68× faster** without MPS), cuts peak GPU
-memory by up to **47%**, and fits much larger target–binder complexes: up to **768
-residues on a 24 GB RTX 4090, 1,024 on a 48 GB L40, and 1,280 on a 96 GB RTX PRO 6000**.
-On a 128 GB Apple M5 Max, it runs AlphaFold2 design steps up to **2.76× faster** and
-handles complexes up to **617 residues**.
-[Upstream BindCraft](https://github.com/martinpacesa/BindCraft) · [Quick start](#quick-start)
+In same-GPU benchmarks on an RTX PRO 6000, FreeBindCraft `v2.3.0` runs fixed-workload
+campaigns up to **6.12× faster** than `v1.0.7` with three NVIDIA MPS workers (**84% fewer
+GPU-hours**; **4.79× faster** with two non-MPS workers), cuts single-worker 10-sequence
+Ubiquitin wall time by **15–17%** over `v2.2.0` (**+20.1% to +25.7%** steady-state
+throughput), reduces peak GPU memory by up to **58%** compared to stock `v1.0.7` kernels
+at 768 residues, and fits substantially larger target–binder complexes under shipping
+memory limits: **448 residues on 16 GB (RTX A4000)**, **640 on 24 GB (RTX 4090)**,
+**1,024 on 48 GB (L40S; 960 unchunked)**, and **1,280 unchunked on 96 GB (RTX PRO 6000)**.
+On a 128 GB Apple M5 Max, it runs AlphaFold2 design steps up to **2.76× faster** than
+stock Metal and handles complexes up to **617 residues**.
+[Upstream BindCraft](https://github.com/martinpacesa/BindCraft) · [Quick start](#quick-start) · [Changelog](CHANGELOG.md)
 
 FreeBindCraft is source-available and free for academic research, internal commercial
 use (including biotech and pharmaceutical drug discovery on your own hardware or private
@@ -25,53 +30,97 @@ license ([license summary](#citations-and-license) · [full license](LICENSE)).
 
 ## Benchmarks
 
-End-to-end binder design throughput (`v1.0.7 → v2.0.0 → v2.1.0 → v2.2.0`) and maximum
-complex size across 24, 48, and 96 GB NVIDIA GPUs:
+Fixed-workload trajectory throughput (`v1.0.7 → v2.3.0`) on RTX PRO 6000 and live
+`v1.0.7` (stock AF2) vs. `v2.3.0` complex-size limits across 16–96 GB NVIDIA GPUs:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="performance_data/figures/freebindcraft_hero_dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="performance_data/figures/freebindcraft_hero_light.svg" />
-  <img src="performance_data/figures/freebindcraft_hero_light.svg" width="1120" alt="Ubiquitin throughput rose from 14.2 to 57.4 to 65.0 to 87.9 trajectories per hour (66.7 non-MPS) across FreeBindCraft v1.0.7, v2.0.0, v2.1.0, and v2.2.0 on RTX PRO 6000. v2.1/v2.2 kept Flash attention active through 768, 1,024, and 1,280 residues on 24, 48, and 96 GB NVIDIA GPUs." />
+  <img src="performance_data/figures/freebindcraft_hero_light.svg" width="100%" alt="Ubiquitin trajectory throughput rose from 14.2 to 87.2 trajectories per hour with 3 NVIDIA MPS workers (6.12x vs. v1.0.7, +6.0% paired same-host vs. v2.2.0; 68.2/hr non-MPS, 4.79x), while v2.3.0 sped up all seven same-host benchmarks by 4.4% to 20.1% (up to +25.7% warm) and ran complexes up to 448, 640, 1,024 (960 unchunked), and 1,280 (unchunked) residues on 16, 24, 48, and 96 GB GPUs." />
 </picture>
 
-On a single RTX PRO 6000, `v2.2.0` completed a 6-trajectory Ubiquitin campaign in
-**4 min 06 s** with CUDA MPS (`87.9 /hr`, `auto w=3` — **6.17× faster** than `v1.0.7`'s
-**25 min 16 s**) and **5 min 24 s** without MPS (`66.7 /hr`, `auto w=2` — **4.68×** vs.
-`v1.0.7`, `+8.0%` paired same-host vs. `v2.1.0`), ran 406-residue CA2 campaigns
-**4.22× faster** (`17.5 /hr` warm), and cut fresh-process Ubiquitin time-to-first-design
-to **86 s** (`4.57×` vs. `v1.0.7`, `24/24` XLA cache hits). On larger targets, custom
-attention kernels cut peak GPU memory by up to **47%** (`25.5 → 13.4 GiB` on an A100
-80 GB for CA2) and keep fast-path design running cleanly up to **1,280 residues**. Full
-tables, H200 and RTX PRO 6000 MPS packing results, Apple Silicon results, and cross-GPU
-comparisons (`RTX PRO 6000`, `H200`, `H100`, `A100`, `L40`, `RTX 4090`, `M5 Max`) are in
-[benchmark methods and campaign data](performance_data/README.md).
+On one RTX PRO 6000 in a paired same-host comparison against `v2.2.0`, `v2.3.0` improved
+every tested fixed-workload benchmark (**+4.4% to +20.1%** external throughput; **+1.6%
+to +25.7%** warm steady-state): six Ubiquitin trajectories finished in **4 min 08 s** with
+three NVIDIA MPS workers (`87.2 /hr` — **+6.0%** over `v2.2.0` on the same machine and
+**6.12×** faster than `v1.0.7`'s **25 min 16 s** OpenMM run) and **5 min 17 s** without
+MPS (`68.2 /hr`, **4.79×** vs. `v1.0.7`, `+4.4%` vs. `v2.2.0`); single-worker 10-sequence
+Ubiquitin campaigns reached **60.5 /hr** warm (**+25.7%**, cutting total wall time from
+`327.6 → 272.9 s`, **−16.7%**); fresh-restart time to first trajectory dropped **14.9%**
+(`109 → 93 s`, **4.23×** vs. `v1.0.7`, reusing all `24/24` cached models); four-length
+PD-L1 sweeps (`65–150` residues) ran **6.1% faster** overall (**+11.4%** warm, **−45.6%**
+validation/scoring wait); and 406-residue CA2 campaigns reached **4.33×** `v1.0.7`
+(`14.8 /hr` external, `18.1 /hr` warm, `+4.5%` over `v2.2.0`). These benchmarks disable
+acceptance filters (`no_filters.json`) to measure fixed computational work per trajectory;
+the number of accepted or experimentally active binders depends on the target and filter
+thresholds. Full paired tables, hardware caveats, multi-GPU ladders, and Apple Silicon
+data are in [benchmark methods and campaign data](performance_data/README.md).
 
-## What's new in v2.2.0
+## What's new in v2.3.0
 
-Improvements over `v2.1.0` (with mathematically equivalent default design and `tmol` scoring):
+Improvements over `v2.2.0` on NVIDIA GPUs (focused on faster everyday single-worker runs,
+fewer variable-length compilation pauses, and larger complexes on 16–48 GB GPUs):
+
+- **Faster out-of-the-box single-worker campaigns through overlapped relaxation and
+  in-memory scoring (`+4.4%` to `+20.1%` end-to-end; up to `+25.7%` warm steady-state).**
+  FreeBindCraft can now start designing the next binder candidate while finishing `tmol`
+  structural relaxation and scoring for the previous one, reuses each relaxed structure in
+  memory for interface scoring (still writing the requested PDBs while avoiding an
+  intermediate reload), and relaxes up to 8 candidates per batch on 80+ GB GPUs. On the
+  3-trajectory × 10-sequence Ubiquitin benchmark, foreground waiting time for validation
+  and scoring dropped from `156.1` to `102.5 s` (**−34.3%**, lifting warm throughput from
+  `48.2 → 60.5 /hr` and cutting total time **4.33×** vs. `v1.0.7`), and in-memory scoring
+  matched standalone rescoring of the same relaxed structures within **≤ 0.01 REU**
+  (**≤ 0.04 REU** after `Bio.PDB` re-alignment across 20 tested complexes).
+- **Fewer compilation pauses across variable-length binder sweeps.** When exploring a
+  binder length range (such as `65–150` residues on PD-L1) with 4-stage design on NVIDIA
+  GPUs, FreeBindCraft automatically groups nearby lengths into shared padded shapes so
+  AlphaFold2 compiles only a few times instead of recompiling for every new length, while
+  still writing exact-length binder structures. In a separate 8-length PD-L1 ablation
+  (`65–150` residues, padding off vs. auto), cold runtime shape misses dropped from **8
+  to 3** (**−19.2%** AlphaFold2 design time, **−11.3%** total cold wall time,
+  **122/122** padded-run PDBs verified exact length), with a **+2.8%** warm replay
+  trade-off ([details](performance_data/README.md#improvements-in-v230)).
+- **Larger target–binder complexes without chunking on 16–48 GB GPUs (`2.0–3.3×` vs.
+  `v1.0.7`).** Recalibrated memory tiers raise single-worker (non-MPS) unchunked limits
+  from **384 → 448 residues on 16 GB** (RTX A4000, **1.25×** faster step and **−1.35 GiB**
+  peak memory at `448 aa`), **512 → 640 residues on 24 GB** (RTX 4090, **1.13×** faster
+  and **−2.78 GiB** at `640 aa` vs. `v2.2.0`; **2.61×** faster and **−43%** memory at
+  `512 aa` vs. stock `v1.0.7`, which OOMs at `617 aa`), and **768 → 960 residues on 48 GB**
+  (L40S, **1.16×** faster and **−6.39 GiB** at `960 aa` vs. `v2.2.0`; **2.81×** faster and
+  **−51%** memory at `617 aa` vs. stock `v1.0.7`, which OOMs at `768 aa`, with Flash
+  chunking extending to **1,024 residues**)—while 96 GB RTX PRO 6000 runs **1,280
+  residues** unchunked (**3.91×** faster and **−58%** memory at `768 aa` vs. stock
+  `v1.0.7`). AlphaFold2 validation passes also ran **7.8–16.7% faster** on L40S
+  (**0.9–17.0%** across four tested lengths on RTX PRO 6000; **4.3–17.0%** on 8-aligned
+  lengths).
+
+<a id="whats-new-in-v220"></a>
+<details>
+<summary>Previous release: What's new in v2.2.0</summary>
+
+Improvements over `v2.1.0`:
 
 - **1.07–1.24× faster single-worker campaigns (`1.12–1.27×` with opt-in `omm-cuda` trajectory relaxation).**
-  Scoped AlphaFold2 runtime residency with bounded LRU eviction (`--trajectory-cache` now
-  on by default, **3.74 GiB** live / **4.93 GiB** peak JAX memory across a 20-trajectory
-  multi-length soak), post-step-1 background validation compilation (**17.2–21.5×** faster
-  first-complex validation on variable-length PD-L1 campaigns), pure-JAX `jax.lax.scan`
-  validation (`val_scan`), static-mask hoisted ProteinMPNN (**4.9–6.7×** faster sequence
-  generation), GPU-pipelined design updates with plots/animations off by default
-  (`--plots` / `--animations` opt-in), split forward/gradient CUDA unchunked caps, and
-  **24/24 (100%)** fresh-process XLA disk-cache hits cut single-worker `ubq_fixed_trajcache`
-  wall time by **20.4%** (**+33.2%** warm throughput vs. `v2.1.0`).
-- **Flagship CUDA MPS auto-packing (up to 6.17× vs. `v1.0.7`).** Fail-closed per-GPU
-  NVIDIA CUDA MPS detection automatically unlocks `auto k=3` (`N ≤ 160`, **+77%** on
-  RTX PRO 6000 / **+112%** on H200) and `auto k=2` (`160 < N ≤ 224`, **+45%** / **+56%**)
-  for default `tmol` on dedicated `≥ 70 GiB` Hopper/Blackwell GPUs (`cc ≥ 9.0`, `≥ 120` SMs),
-  with non-intrusive startup tips when MPS is not yet active
-  ([NVIDIA CUDA MPS setup](docs/platforms.md#nvidia-cuda-mps)).
+  Enabled `--trajectory-cache` by default with bounded memory eviction (`3.74 GiB` live /
+  `4.93 GiB` peak JAX memory across a 20-trajectory soak), added background validation
+  compilation (**17.1–21.5×** lower aggregate first-model complex validation time on
+  variable-length PD-L1), consolidated AlphaFold2 validation graphs (`24/24` fresh-process
+  cache hits), sped up ProteinMPNN sequence generation **4.9–6.7×**, turned off trajectory
+  plots/animations by default (`--plots` / `--animations` opt-in), and cut 3-trajectory
+  Ubiquitin wall time by **20.4%** (**+33.2%** warm throughput vs. `v2.1.0`).
+- **Flagship NVIDIA MPS auto-packing.** Automatic per-GPU MPS detection unlocks
+  `auto k=3` (`N ≤ 160`, **+77%** on RTX PRO 6000 / **+112%** on H200) and `auto k=2`
+  (`161–224` residues, **+44.5%** / **+55.6%**) for default `tmol` on dedicated `≥ 70 GiB`
+  Hopper/Blackwell GPUs ([NVIDIA CUDA MPS setup](docs/platforms.md#nvidia-cuda-mps)).
 - **Opt-in GPU AMBER trajectory relaxation & multi-worker hardening.** Optional
-  `--trajectory-relax-backend omm-cuda` runs **27–58×** faster GPU AMBER `ff14SB`
-  pre-MPNN trajectory relaxation (`70/70` exact clash concordance) while preserving default
-  `tmol` `beta_nov16` MPNN scoring. Also fixes a multi-worker AF2 parameter-loading race
-  under concurrent background compilation (`0/240` corrupted folds across 24 `k=3` MPS
-  stress workers on RTX PRO 6000 and H200).
+  `--trajectory-relax-backend omm-cuda` runs **27–58×** faster GPU AMBER pre-MPNN
+  trajectory relaxation (`70/70` exact clash concordance) while preserving default `tmol`
+  MPNN scoring, and fixes a multi-worker AlphaFold2 parameter-loading race (`0/240`
+  corrupted MPNN rows across 24 worker runs executed in 3-worker MPS waves on RTX PRO
+  6000 and H200).
+
+</details>
 
 <details>
 <summary>Previous release: What's new in v2.1.0</summary>
@@ -156,6 +205,7 @@ With `--no-pyrosetta`, it follows **tmol → openmm**.
 - [Install, scale and troubleshoot](docs/platforms.md)
 - [Look up options, metrics and output files](docs/reference.md)
 - [Inspect benchmark methods and campaign data](performance_data/README.md)
+- [Release history and changelog](CHANGELOG.md)
 
 ## Citations and license
 

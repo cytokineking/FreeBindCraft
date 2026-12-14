@@ -582,7 +582,7 @@ class VectorizedSasaAndBatchScoringParityTests(unittest.TestCase):
             with patch.object(tmol_worker, "_query_cuda_device_vram_gib", return_value=40.0):
                 self.assertEqual(tmol_worker._resolve_relax_batch_size(cuda_dev), 4)
             with patch.object(tmol_worker, "_query_cuda_device_vram_gib", return_value=96.0):
-                self.assertEqual(tmol_worker._resolve_relax_batch_size(cuda_dev), 4)
+                self.assertEqual(tmol_worker._resolve_relax_batch_size(cuda_dev), 8)
             with patch.object(tmol_worker.sys, "platform", "darwin"), \
                  patch.object(tmol_worker.platform, "machine", return_value="arm64"):
                 self.assertEqual(tmol_worker._resolve_relax_batch_size(cpu_dev), 4)
@@ -1177,13 +1177,37 @@ class TmolScoreBatchAndAsyncErrorHandlingTests(unittest.TestCase):
                     ):
                         self.assertTrue(tmol_utils.async_tmol_enabled())
 
-                # Explicit FREEBINDCRAFT_ASYNC_TMOL=1/0 overrides auto policy authoritatively.
+                # Explicit FREEBINDCRAFT_ASYNC_TMOL=1 still fails closed on multi-worker tenancy
+                # and <40 GiB CUDA unless explicit unsafe override is opted into on single-worker.
                 with patch.object(tmol_utils, "_query_cuda_vram_gib", return_value=16.0):
                     with patch.dict(
                         os.environ,
                         {"FREEBINDCRAFT_ASYNC_TMOL": "1", "BINDCRAFT_GPU_CO_TENANTS": "2"},
                     ):
+                        self.assertFalse(tmol_utils.async_tmol_enabled())
+                    with patch.dict(
+                        os.environ,
+                        {"FREEBINDCRAFT_ASYNC_TMOL": "1", "BINDCRAFT_GPU_CO_TENANTS": "1"},
+                    ):
+                        self.assertFalse(tmol_utils.async_tmol_enabled())
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "FREEBINDCRAFT_ASYNC_TMOL": "1",
+                            "BINDCRAFT_GPU_CO_TENANTS": "1",
+                            "FREEBINDCRAFT_ASYNC_TMOL_UNSAFE_OVERRIDE": "1",
+                        },
+                    ):
                         self.assertTrue(tmol_utils.async_tmol_enabled())
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "FREEBINDCRAFT_ASYNC_TMOL": "1",
+                            "BINDCRAFT_GPU_CO_TENANTS": "2",
+                            "FREEBINDCRAFT_ASYNC_TMOL_UNSAFE_OVERRIDE": "1",
+                        },
+                    ):
+                        self.assertFalse(tmol_utils.async_tmol_enabled())
 
         for off_val in ("0", "false", "OFF", "no"):
             with patch.dict(os.environ, {"FREEBINDCRAFT_ASYNC_TMOL": off_val}):

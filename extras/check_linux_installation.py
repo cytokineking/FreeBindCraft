@@ -177,4 +177,16 @@ if not args.no_tmol:
     tmol_report['python'] = tmol_python
     report['tmol'] = tmol_report
 
+from functions import relax_backends as _relax_backends
+_omm_bin = _relax_backends.resolve_omm_relax_binary()
+_omm_needs, _omm_reason = (
+    _relax_backends.omm_relax_binary_needs_build(_omm_bin) if _omm_bin else (True, 'missing')
+)
+report['omm_relax'] = {
+    'available': _omm_bin is not None,
+    'binary': _omm_bin,
+    'status': 'up_to_date' if (_omm_bin and not _omm_needs) else _omm_reason,
+    'nvcc': _relax_backends.find_nvcc(),
+}
+
 print(json.dumps(report, indent=2))

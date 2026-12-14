@@ -25,6 +25,7 @@ import warnings
 from .contracts import (
     CUDA_UNCHUNKED_TIERS_GIB as CUDA_GRAD_UNCHUNKED_TIERS_GIB,
     CUDA_VAL_UNCHUNKED_TIERS_GIB,
+    cuda_expanded_tiers_allowed,
 )
 
 ENV_GRAD_UNCHUNKED_MAX_LEN = "FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"
@@ -69,11 +70,14 @@ def recommended_unchunked_max_len(
     effective_vram_gib: float,
     *,
     validation_only: bool = False,
+    allow_expanded: bool | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> int:
     """Return conservative unchunked length cap for O(N^2) cueq_tri_attn by allocator-capped GiB.
 
     When ``validation_only=False``, delegates to ``contracts.recommended_cuda_unchunked_max_len``
-    (gradient tiers: ``384 / 512 / 768 / 1024 / 1280`` for ``<14.5 / >=14.5 / >=22 / >=42 / >=68 GiB``).
+    (expanded single-tenant non-MPS tiers ``384 / 448 / 512 / 640 / 768 / 960 / 1024 / 1280``,
+    or legacy tiers ``384 / 512 / 768 / 1024 / 1280`` under multi-worker or NVIDIA MPS packing).
     When ``validation_only=True``, delegates to ``contracts.recommended_cuda_val_unchunked_max_len``
     (forward tiers: ``384 / 640 / 1024 / 1280 / 1536 / 2048`` for ``<10 / >=10 / >=15 / >=28 / >=48 / >=68 GiB``).
     """
@@ -86,7 +90,12 @@ def recommended_unchunked_max_len(
         return recommended_cuda_val_unchunked_max_len(vram)
     from .contracts import recommended_cuda_unchunked_max_len
 
-    return recommended_cuda_unchunked_max_len(vram)
+    expanded = (
+        cuda_expanded_tiers_allowed(environ=environ)
+        if allow_expanded is None
+        else bool(allow_expanded)
+    )
+    return recommended_cuda_unchunked_max_len(vram, allow_expanded=expanded)
 
 
 def recommended_flash_chunk_size(
@@ -143,7 +152,9 @@ def resolve_unchunked_caps(
     if env_grad_cap is not None:
         grad_cap = env_grad_cap
     else:
-        grad_cap = recommended_unchunked_max_len(effective_vram_gib, validation_only=False)
+        grad_cap = recommended_unchunked_max_len(
+            effective_vram_gib, validation_only=False, environ=environ
+        )
 
     if val_max_len is not None:
         resolved_val = max(384, int(val_max_len))
@@ -216,5 +227,6 @@ def cuda_subbatch_threshold(
         return recommended_unchunked_max_len(
             float(effective_vram_gib),
             validation_only=False,
+            environ=environ,
         )
     return 384

@@ -17,26 +17,52 @@ The legacy CUDA selection flag is accepted for compatibility. Pip installs the p
 For an image build without a visible GPU, `--skip-gpu-check` skips the hardware check.
 Run the full verifier on a GPU host after deployment.
 
+When `nvcc` is present on the host, the Linux installer also compiles the optional native
+CUDA Amber relax helper (`third_party/omm_relax/bin/omm-relax`, used by
+`--relax-backend omm-cuda` and `--trajectory-relax-backend omm-cuda`). If `nvcc` is absent
+during install, the standard `tmol` and OpenMM backends install normally, and FreeBindCraft
+will compile `omm-relax` automatically on first `omm-cuda` use whenever `nvcc` becomes
+available (set `BINDCRAFT_OMM_RELAX_AUTO_BUILD=0` to disable on-demand compilation). The
+Docker image pre-builds a portable multi-architecture `omm-relax` binary during image build.
+
 ### Kernels and the compilation cache
 
-Fast kernels activate automatically on supported NVIDIA GPUs with compute capability `sm_80+`.
-The attention path uses cuEquivariance when available and falls back to cuDNN when needed.
-The planner considers per-worker effective BFC VRAM before selecting unchunked execution:
-`< 14.5 / 14.5 / 22 / 42 GiB` select unchunked length caps of `384 / 512 / 768 / 1024`.
-Above the unchunked cap under BF16 `cueq_tri_attn`, Flash-safe cliff chunking selects a
-VRAM-tiered `subbatch_size` in `{32, 64, 128}` (overrideable via
-`FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE` or disabled via `FREEBINDCRAFT_CUDA_FLASH_CHUNKS=0`)
-so `cueq_tri_attn` stays active across full chunks and remainder shards instead of dropping
-to non-Flash `subbatch_size=4`; FP32 and non-cuEquivariance paths retain `subbatch_size=4`.
-Use `--no-fast-kernels` for a stock-kernel comparison.
+Accelerated AlphaFold2 kernels activate automatically on Ampere and newer NVIDIA GPUs
+(`sm_80+`), using `cuEquivariance` when installed and falling back to cuDNN when needed.
+Count the residues in your **target and binder together** when estimating GPU memory
+requirements. On single-worker runs using `cuEquivariance` (without an active NVIDIA MPS
+daemon), FreeBindCraft selects the largest combined length that runs without splitting
+attention into memory-saving chunks:
 
-The CUDA XLA compilation cache is on by default, with persistence thresholds lowered to
-`0` s / `-1` B (`FREEBINDCRAFT_CUDA_CACHE_THRESHOLDS=1`) and a 4 GiB LRU size bound when
-managed. Compiled executables are keyed by shape and compilation configuration. Compatible
-trajectories, workers and resumed jobs can load them after `clear_mem()` releases in-memory
-compilations. A new length can require a new compile. The default private cache lives below
-`~/.cache/freebindcraft/jax_xla_cache/` (or XDG cache home), with a namespace for the runtime
-versions. Set `FREEBINDCRAFT_CUDA_COMPILATION_CACHE=0` to opt out.
+| Illustrative NVIDIA GPU tier | Single-worker unchunked ceiling (`v2.3.0`) | Verified production-cap max (`0.85 + tmol`) |
+| --- | ---: | ---: |
+| **16 GB** (e.g. RTX A4000) | **448 residues** *(up from 384)* | **448 residues** *(staged calibration)* |
+| **24 GB** (e.g. RTX 4090) | **640 residues** *(up from 512)* | **640 residues\*** *(unchunked; `768` OOMs)* |
+| **32 GB** (e.g. RTX 5090) | **768 residues** | **768 residues** *(staged calibration)* |
+| **48 GB** (e.g. L40 / L40S) | **960 residues** *(up from 768)* | **1,024 residues** *(Flash-chunked; `960` unchunked)* |
+| **64–80 GB** (e.g. A100 / H100) | **1,024 residues** *(policy tier)* | — |
+| **96+ GB** (e.g. RTX PRO 6000 / H200 / B200) | **1,280 residues** | **1,280 residues** *(unchunked; highest tested)* |
+
+*\*Under shipping `0.85 + tmol` memory budgets on a 24 GB RTX 4090, `640` residues runs
+unchunked (`13.6 GiB`, `6.2 s/step`) with zero OOMs while `768` residues hits a cuSOLVER
+workspace OOM (`768` only succeeded in an earlier `v2.1.0` isolated JAX-only probe).*
+
+Actual tier selection is based on each worker's usable JAX memory budget rather than
+nominal card VRAM alone (exact allocator thresholds and chunk-size overrides are listed in
+[CUDA environment options](reference.md#cuda-environment)). Multi-worker GPU packing,
+cuDNN fallback, and **any run while an NVIDIA MPS daemon is active (even with 1 worker)**
+retain conservative unchunked limits (`384 / 512 / 768 / 1,024 / 1,280`) to protect
+shared GPU memory. Above the unchunked limit, FreeBindCraft switches to memory-saving
+chunked attention so larger complexes may still run when GPU memory permits, though
+automatic chunking cannot prevent every out-of-memory failure. Use `--no-fast-kernels`
+for a stock-kernel comparison.
+
+The persistent CUDA compilation cache is on by default (stored under
+`~/.cache/freebindcraft/jax_xla_cache/` or `$XDG_CACHE_HOME`, bounded to 4 GiB, with
+`FREEBINDCRAFT_CUDA_CACHE_THRESHOLDS=1` so fast-compiling stages are also saved).
+Restarted campaigns, resumed jobs, and parallel workers reuse cached compiled models
+automatically instead of waiting through cold compilations; set
+`FREEBINDCRAFT_CUDA_COMPILATION_CACHE=0` to opt out.
 
 ## Apple Silicon
 
@@ -62,10 +88,10 @@ under the default `0.75` cap, or an explicit `--gpu-memory-cap` (up to `0.90`) o
 `FREEBINDCRAFT_METAL_CHUNKING=1` when other applications occupy unified memory. Smaller unified-memory
 tiers (`<= 96 GiB`), packed multi-worker runs (`k >= 2`), and non-NAX backends retain the
 conservative cubic preflight above 406 residues until physically qualified.
-M1–M4 machines use the portable kernels supported by the device by default; portable
-`simdgroup_matrix` Flash Attention (`FREEBINDCRAFT_METAL_SIMDGROUP_FLASH=1`, requiring
-`MetalJAX 0.11.9+fbc5` / `caps & 0x30 == 0x30`) remains experimental opt-in pending physical
-M1–M4 hardware qualification.
+M1–M4 machines use the portable kernels supported by the device by default; experimental
+Flash Attention (`FREEBINDCRAFT_METAL_SIMDGROUP_FLASH=1`, see
+[Apple environment options](reference.md#apple-environment)) remains opt-in pending
+physical M1–M4 hardware qualification.
 
 | Launcher control | Effect |
 | --- | --- |
@@ -131,14 +157,22 @@ on the device. On unified-memory Macs, other applications also consume that budg
 
 ### NVIDIA CUDA MPS
 
-On dedicated flagship Hopper and Blackwell GPUs (`>= 70 GiB` effective VRAM, compute capability
-`>= 9.0`, `>= 120` SMs — e.g. RTX PRO 6000, H200, B200), starting NVIDIA Multi-Process Service
-(MPS) removes multi-context switching overhead when running `--workers-per-gpu auto` with default
-`tmol` and `cuEquivariance` fast kernels. When verified MPS coverage is active, `auto` expands
-packing to **`k=3` for `N <= 160`** and **`k=2` for `N <= 224`**, adding `+44%` to `+112%`
-steady-state throughput over a single worker on the same card (while keeping `N >= 400` saturated
-targets at `k=1` and withholding `auto` MPS uplift from opt-in `omm-cuda` relax overrides, which
-can still request explicit `--workers-per-gpu N`).
+On dedicated flagship Hopper and Blackwell GPUs (`>= 70 GiB` usable VRAM, compute
+capability `>= 9.0`, `>= 120` SMs — e.g., RTX PRO 6000, H200, B200), starting NVIDIA
+Multi-Process Service (MPS) lets multiple workers share the GPU efficiently when running
+`--workers-per-gpu auto` with default `tmol` and `cuEquivariance` kernels. When MPS is
+active on an eligible GPU, `auto` packs **`k=3` workers for `N <= 160` total residues**
+and **`k=2` workers for `161–224` residues** (`+44.5%` to `+112.2%` steady-state
+throughput over a single worker on the same card), while keeping saturated large targets
+(`N >= 400`) at `k=1` and withholding automatic MPS packing from opt-in `omm-cuda` relax
+overrides (which can still request explicit `--workers-per-gpu N`).
+
+> **Important for single-worker runs:** Whenever an NVIDIA MPS daemon is detected,
+> FreeBindCraft conservatively disables both expanded `v2.3.0` unchunked length limits and
+> background async `tmol` overlap—even when running only 1 worker (`--workers-per-gpu 1`).
+> Stop the MPS daemon (`echo quit | nvidia-cuda-mps-control`) or set
+> `BINDCRAFT_CUDA_MPS_ACTIVE=0` (if MPS is not serving your GPU) before running solo
+> single-worker campaigns.
 
 On native Linux (same user as `bindcraft.py`):
 
@@ -160,11 +194,10 @@ docker run --rm --gpus all --ipc=host --ulimit nofile=65536:65536 \
   python bindcraft.py --settings /inputs/target.json --backend tmol --workers-per-gpu auto
 ```
 
-MPS detection is strictly fail-closed per GPU: FreeBindCraft requires a responsive
-`nvidia-cuda-mps-control` daemon (`CUDA_MPS_PIPE_DIRECTORY`, default `/tmp/nvidia-mps`) and
-verifies per-GPU `nvidia-cuda-mps-server` attachment via `nvidia-smi` on multi-GPU or
-Exclusive-mode hosts (allowing lazy server startup only on a single-GPU Default-mode host).
-Unverified or uncovered cards fall back cleanly to the non-MPS policy (`k=1` on Exclusive cards).
+FreeBindCraft checks each GPU for an already-running NVIDIA MPS daemon (it never starts
+one automatically) and only packs multiple workers onto GPUs whose compute mode and
+`nvidia-smi` server attachment allow shared access; uncovered or Exclusive-mode GPUs fall
+back cleanly to the standard non-MPS policy.
 
 ## Troubleshooting
 

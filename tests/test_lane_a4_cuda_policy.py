@@ -116,22 +116,33 @@ class TestLaneA4VramTierTables(unittest.TestCase):
             ("negative", -4.0, 384, 384),
             ("nan", float("nan"), 384, 384),
             ("tiny_8gib", 8.0, 384, 384),
-            # 16 GB RTX A4000 (0.70-0.85 BFC -> ~10.9-13.6 GiB)
-            ("a4000_16gb_070", 10.9, 384, 640),
-            ("a4000_16gb_075", 12.0, 384, 640),
-            ("a4000_16gb_085", 13.6, 384, 640),
-            # 24 GB RTX 4090 (0.70-0.85 BFC -> ~16.5-20.4 GiB; 14.5 tight edge)
+            # 16 GB RTX A4000 (0.68-0.85 BFC -> ~10.6-13.6 GiB; 10.5..14.5 -> 448 grad, 640 val)
+            ("below_16gb_threshold", 10.4, 384, 640),
+            ("a4000_16gb_prod_tmol_085", 10.64, 448, 640),
+            ("a4000_16gb_070", 10.9, 448, 640),
+            ("a4000_16gb_075", 12.0, 448, 640),
+            ("a4000_16gb_085", 13.6, 448, 640),
+            # 24 GB tight (14.5..16.9 GiB -> 512 grad) & 24 GB RTX 4090 (17.0..21.9 GiB -> 640 grad, 1024 val)
             ("rtx4090_24gb_tight_edge", 14.5, 512, 640),
+            ("rtx4090_24gb_tight_16", 16.0, 512, 1024),
             ("rtx4090_24gb_070", 16.5, 512, 1024),
-            ("rtx4090_24gb_075", 18.0, 512, 1024),
-            ("rtx4090_24gb_085", 20.4, 512, 1024),
-            ("rtx4090_24gb_upper_edge", 21.9, 512, 1024),
-            # 32 GB / 48 GB L40 / L40S / RTX 6000 Ada (0.70-0.85 BFC -> ~33.6-40.8 GiB)
+            ("rtx4090_24gb_floor_17", 17.0, 640, 1024),
+            ("rtx4090_24gb_prod_tmol_085", 17.31, 640, 1024),
+            ("rtx4090_24gb_075", 18.0, 640, 1024),
+            ("rtx4090_24gb_085", 20.4, 640, 1024),
+            ("rtx4090_24gb_upper_edge", 21.9, 640, 1024),
+            # 32 GB RTX 5090 (22.0..34.4 GiB -> 768 grad; 30 GiB/896 tier held pending floor qualification)
             ("gpu_32gb_070", 22.4, 768, 1024),
+            ("rtx5090_32gb_prod_tmol_085", 24.02, 768, 1024),
+            ("rtx5090_32gb_085_raw", 27.1, 768, 1024),
+            ("gpu_32gb_upper_edge", 29.9, 768, 1280),
+            # 48 GB L40 / L40S / RTX 6000 Ada (34.5..41.9 -> 960 grad, 1280 val; <34.5 stays 768)
+            ("l40s_48gb_ecc_070", 31.5, 768, 1280),
             ("l40_48gb_070", 33.6, 768, 1280),
-            ("l40_48gb_075", 36.0, 768, 1280),
-            ("l40_48gb_085", 40.8, 768, 1280),
-            ("l40_48gb_upper_edge", 41.9, 768, 1280),
+            ("l40s_48gb_ecc_prod_tmol_085", 34.89, 960, 1280),
+            ("l40_48gb_075", 36.0, 960, 1280),
+            ("l40_48gb_085", 40.8, 960, 1280),
+            ("l40_48gb_upper_edge", 41.9, 960, 1280),
             # 80 GB H100 / A100 (0.70-0.85 BFC -> ~55.4-67.7 GiB; stays at 1024 grad!)
             ("gpu_64gb_edge", 42.0, 1024, 1280),
             ("h100_80gb_070", 55.4, 1024, 1536),
@@ -166,7 +177,11 @@ class TestLaneA4VramTierTables(unittest.TestCase):
                     self.assertEqual(contracts.recommended_cuda_unchunked_max_len(vram), exp_grad)
 
     def test_tier_monotonicity_and_val_never_below_grad(self):
-        vram_ladder = (0.0, 5.0, 9.9, 10.0, 12.0, 14.4, 14.5, 14.9, 15.0, 18.0, 21.9, 22.0, 27.9, 28.0, 41.9, 42.0, 47.9, 48.0, 67.9, 68.0, 81.6, 153.0)
+        vram_ladder = (
+            0.0, 5.0, 9.9, 10.0, 10.4, 10.5, 12.0, 14.4, 14.5, 14.9, 15.0,
+            16.4, 16.5, 18.0, 21.9, 22.0, 24.0, 27.9, 28.0, 29.9, 30.0,
+            34.4, 34.5, 41.9, 42.0, 47.9, 48.0, 67.9, 68.0, 81.6, 153.0,
+        )
         prev_grad = 0
         prev_val = 0
         for vram in vram_ladder:
@@ -195,10 +210,25 @@ class TestLaneA4VramTierTables(unittest.TestCase):
             dw._effective_unchunked_cap_for_slice(65.4, kernel_mode="cueq_o2", worker_count=1, environ={}),
             1024,
         )
-        # Solo 24 GB 4090 (~17.9 GiB) stays strictly at 512
+        # Solo 48 GB ECC L40S under default 0.85 cap + tmol (~34.9 GiB) plans 960
+        self.assertEqual(
+            dw._effective_unchunked_cap_for_slice(34.9, kernel_mode="cueq_o2", worker_count=1, environ={}),
+            960,
+        )
+        # Solo 32 GB RTX 5090 under default 0.85 cap + tmol (~24.0 GiB) stays at 768
+        self.assertEqual(
+            dw._effective_unchunked_cap_for_slice(24.0, kernel_mode="cueq_o2", worker_count=1, environ={}),
+            768,
+        )
+        # Solo 24 GB 4090 (~17.9 GiB) plans 640
         self.assertEqual(
             dw._effective_unchunked_cap_for_slice(17.9, kernel_mode="cueq_o2", worker_count=1, environ={}),
-            512,
+            640,
+        )
+        # Solo 16 GB A4000 (~10.64 GiB) plans 448
+        self.assertEqual(
+            dw._effective_unchunked_cap_for_slice(10.64, kernel_mode="cueq_o2", worker_count=1, environ={}),
+            448,
         )
 
     def test_policy_module_has_zero_heavy_imports_and_zero_mutable_runtime_globals(self):
@@ -294,41 +324,41 @@ class TestLaneA4PrepSplitAndOverrides(unittest.TestCase):
             os.environ.pop("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", None)
             os.environ.pop("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE", None)
             got = cuda_utils.enable_cuda_unchunked_prep(require_cuda=False)
-            self.assertEqual(got, 512)
+            self.assertEqual(got, 640)
             cuda_utils._CUDA_ACTIVE_FLASH_BACKEND = "cueq_tri_attn"
-            self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=False), 512)
+            self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=False), 640)
             self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=True), 1024)
 
             shared_cfg = _Cfg(bf16=True)
 
-            # N=512: both unchunked (single build)
-            d512 = _Dummy([312, 200], shared_cfg)
-            d512._prep_model()
-            self.assertIsNone(d512._cfg.model.global_config.subbatch_size)
-            self.assertEqual(d512._model["grad_fn"][:3], ("grad_fn", None, False))
-            self.assertEqual(d512._model["fn"][:3], ("fn", None, False))
-            self.assertEqual(d512.build_calls, [(None, False)])
+            # N=640: both unchunked (single build)
+            d640 = _Dummy([440, 200], shared_cfg)
+            d640._prep_model()
+            self.assertIsNone(d640._cfg.model.global_config.subbatch_size)
+            self.assertEqual(d640._model["grad_fn"][:3], ("grad_fn", None, False))
+            self.assertEqual(d640._model["fn"][:3], ("fn", None, False))
+            self.assertEqual(d640.build_calls, [(None, False)])
 
-            # N=513: split grad chunked (64) + forward fn/prev_fn unchunked (None)
-            d513 = _Dummy([313, 200], shared_cfg)
-            d513._prep_model()
-            self.assertEqual(d513._cfg.model.global_config.subbatch_size, 64)
-            self.assertEqual(d513._model["grad_fn"][:3], ("grad_fn", 64, False))
-            self.assertEqual(d513._model["fn"][:3], ("fn", None, False))
-            self.assertEqual(d513._model["prev_fn"][:3], ("prev_fn", None, False))
-            self.assertIs(d513._model["_fbc_prev_fn_compiled"], False)
-            self.assertNotIn("_fbc_fori_predict_cache", d513._model)
-            self.assertEqual(d513.build_calls, [(64, False), (None, False)])
-            self.assertEqual(d513._fbc_cuda_subbatch_size, 64)
-            self.assertIsNone(d513._fbc_cuda_fwd_subbatch_size)
+            # N=641: split grad chunked (64) + forward fn/prev_fn unchunked (None)
+            d641 = _Dummy([441, 200], shared_cfg)
+            d641._prep_model()
+            self.assertEqual(d641._cfg.model.global_config.subbatch_size, 64)
+            self.assertEqual(d641._model["grad_fn"][:3], ("grad_fn", 64, False))
+            self.assertEqual(d641._model["fn"][:3], ("fn", None, False))
+            self.assertEqual(d641._model["prev_fn"][:3], ("prev_fn", None, False))
+            self.assertIs(d641._model["_fbc_prev_fn_compiled"], False)
+            self.assertNotIn("_fbc_fori_predict_cache", d641._model)
+            self.assertEqual(d641.build_calls, [(64, False), (None, False)])
+            self.assertEqual(d641._fbc_cuda_subbatch_size, 64)
+            self.assertIsNone(d641._fbc_cuda_fwd_subbatch_size)
             # Runner configs are completely isolated and shared_cfg is never mutated!
-            self.assertEqual(d513._model["runner"].config.model.global_config.subbatch_size, 64)
-            self.assertIsNone(d513._model["_fbc_fwd_runner"].config.model.global_config.subbatch_size)
+            self.assertEqual(d641._model["runner"].config.model.global_config.subbatch_size, 64)
+            self.assertIsNone(d641._model["_fbc_fwd_runner"].config.model.global_config.subbatch_size)
             self.assertEqual(shared_cfg.model.global_config.subbatch_size, 4)
 
-            # Re-preparing N=513 with unchanged policy MUST NOT spuriously rebuild
-            d513._prep_model()
-            self.assertEqual(d513.build_calls, [(64, False), (None, False)])
+            # Re-preparing N=641 with unchanged policy MUST NOT spuriously rebuild
+            d641._prep_model()
+            self.assertEqual(d641.build_calls, [(64, False), (None, False)])
 
             # N=768: grad chunked Flash (32 at 18.0 GiB), forward fn/prev_fn unchunked (None)
             d768 = _Dummy([568, 200], shared_cfg)
@@ -369,11 +399,11 @@ class TestLaneA4PrepSplitAndOverrides(unittest.TestCase):
         ):
             os.environ.pop("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN", None)
             os.environ.pop("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", None)
-            # Even with FLASH_CHUNKS=0, val_cap=640 > 384 installs _cuda_prep_model on 16 GB!
+            # Even with FLASH_CHUNKS=0, val_cap=640 > grad_cap=448 installs _cuda_prep_model on 16 GB!
             got = cuda_utils.enable_cuda_unchunked_prep(require_cuda=False)
-            self.assertEqual(got, 384)
+            self.assertEqual(got, 448)
             cuda_utils._CUDA_ACTIVE_FLASH_BACKEND = "cueq_tri_attn"
-            self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=False), 384)
+            self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=False), 448)
             self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=True), 640)
 
             # N=500 design with FLASH_CHUNKS=0: stays conservatively at stock subbatch_size=4
@@ -519,19 +549,19 @@ class TestLaneA4PrepSplitAndOverrides(unittest.TestCase):
             768,
         )
 
-        # 3c. Explicit programmatic val_max_len=640 wins consistently at BOTH install time and lookup time
+        # 3c. Explicit programmatic val_max_len=768 wins consistently at BOTH install time and lookup time
         #     even when BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN=384 is set in the environment (P2-1)
         _restore_cuda_patch_state(self._snap)
         with (
             patch.object(cuda_utils, "_effective_gpu_vram_gib", return_value=18.0),
             patch.dict(os.environ, {"BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN": "384"}, clear=False),
         ):
-            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(val_max_len=640, require_cuda=False), 512)
+            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(val_max_len=768, require_cuda=False), 640)
             cuda_utils._CUDA_ACTIVE_FLASH_BACKEND = "cueq_tri_attn"
-            self.assertEqual(cuda_utils._CUDA_VAL_UNCHUNKED_MAX_LEN, 640)
+            self.assertEqual(cuda_utils._CUDA_VAL_UNCHUNKED_MAX_LEN, 768)
             self.assertTrue(cuda_utils._CUDA_VAL_UNCHUNKED_EXPLICIT)
-            self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=False), 512)
-            self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=True), 640)
+            self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=False), 640)
+            self.assertEqual(cuda_utils.cuda_subbatch_threshold(validation_only=True), 768)
 
         # 4. Clamp below 384 and warn on invalid env strings
         self.assertEqual(
@@ -555,7 +585,7 @@ class TestLaneA4PrepSplitAndOverrides(unittest.TestCase):
                 environ={"FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN": "oops"},
             )
         self.assertEqual(got_bad_val, 1024)
-        self.assertEqual(got_bad_grad, 512)
+        self.assertEqual(got_bad_grad, 640)
         self.assertTrue(any("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN" in str(w.message) for w in caught))
         self.assertTrue(any("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN" in str(w.message) for w in caught))
 
@@ -608,7 +638,7 @@ class TestLaneA4PrepSplitAndOverrides(unittest.TestCase):
         ):
             os.environ.pop("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN", None)
             os.environ.pop("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", None)
-            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(require_cuda=False), 512)
+            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(require_cuda=False), 640)
             cuda_utils._CUDA_ACTIVE_FLASH_BACKEND = "cueq_tri_attn"
 
             rt = colabdesign_utils.ValidationModelRuntime()
@@ -620,17 +650,17 @@ class TestLaneA4PrepSplitAndOverrides(unittest.TestCase):
                     side_effect=lambda **kw: mk_afdesign_model(model_names=[], **kw),
                 ),
             ):
-                # Ubiquitin (76 aa) + 500 aa binder = 576 aa > grad_cap (512) yet <= val_cap (1024)!
-                c_model = rt.get_complex_model(pdb, "A", pdb, 500, settings, True)
-                b_model = rt.get_binder_model(500, settings, True)
+                # Ubiquitin (76 aa) + 600 aa binder = 676 aa > grad_cap (640) yet <= val_cap (1024)!
+                c_model = rt.get_complex_model(pdb, "A", pdb, 600, settings, True)
+                b_model = rt.get_binder_model(600, settings, True)
 
             # Both validation models must stay unchunked (None) and carry fbc_val_only=True
-            self.assertEqual(sum(c_model._lengths), 576)
+            self.assertEqual(sum(c_model._lengths), 676)
             self.assertIsNone(c_model._cfg.model.global_config.subbatch_size)
             self.assertIs(c_model._cfg.model.global_config.fbc_val_only, True)
             self.assertIsNone(b_model._cfg.model.global_config.subbatch_size)
             self.assertIs(b_model._cfg.model.global_config.fbc_val_only, True)
-            # Signature reflects the forward cap (1024), NOT the gradient cap (512)
+            # Signature reflects the forward cap (1024), NOT the gradient cap (640)
             self.assertEqual(rt.complex_signature[1], 1024)
             self.assertEqual(rt.binder_signature[1], 1024)
 
@@ -646,14 +676,14 @@ class TestLaneA4PrepSplitAndOverrides(unittest.TestCase):
             os.environ.pop("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN", None)
             os.environ.pop("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", None)
             os.environ.pop("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE", None)
-            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(require_cuda=False), 512)
+            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(require_cuda=False), 640)
             cuda_utils._CUDA_ACTIVE_FLASH_BACKEND = "cueq_tri_attn"
 
             m = mk_afdesign_model(protocol="binder", model_names=[], use_multimer=True)
-            # N = 76 + 500 = 576 aa: inside 24 GB split band (grad_cap=512 < 576 <= val_cap=1024)
-            m.prep_inputs(pdb_filename=pdb, chain="A", binder_len=500)
+            # N = 76 + 600 = 676 aa: inside 24 GB split band (grad_cap=640 < 676 <= val_cap=1024)
+            m.prep_inputs(pdb_filename=pdb, chain="A", binder_len=600)
 
-            self.assertEqual(sum(m._lengths), 576)
+            self.assertEqual(sum(m._lengths), 676)
             self.assertEqual(m._cfg.model.global_config.subbatch_size, 64)
             self.assertIs(m._cfg.model.global_config.fbc_val_only, False)
             self.assertEqual(m._model["runner"].config.model.global_config.subbatch_size, 64)
@@ -703,7 +733,7 @@ class TestLaneA4Iteration2CouncilFixes(unittest.TestCase):
                 self.assertEqual(d700_stock._model["prev_fn"][:3], ("prev_fn", 4, False))
 
     def test_p1_1_trajectory_design_runtime_invalidates_warm_cache_when_val_cap_lowers(self):
-        """Lowering val_cap in-process (1024 -> 512) at N=576 must invalidate TrajectoryDesignRuntime cache."""
+        """Lowering val_cap in-process (1024 -> 640) at N=676 must invalidate TrajectoryDesignRuntime cache."""
         from colabdesign import mk_afdesign_model
 
         settings = json.loads((ROOT / "settings_advanced/default_4stage_multimer.json").read_text(encoding="utf-8"))
@@ -717,7 +747,7 @@ class TestLaneA4Iteration2CouncilFixes(unittest.TestCase):
             os.environ.pop("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", None)
             os.environ.pop("FREEBINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", None)
             os.environ.pop("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE", None)
-            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(require_cuda=False), 512)
+            self.assertEqual(cuda_utils.enable_cuda_unchunked_prep(require_cuda=False), 640)
             cuda_utils._CUDA_ACTIVE_FLASH_BACKEND = "cueq_tri_attn"
 
             rt = colabdesign_utils.TrajectoryDesignRuntime()
@@ -729,21 +759,21 @@ class TestLaneA4Iteration2CouncilFixes(unittest.TestCase):
                     side_effect=lambda **kw: mk_afdesign_model(model_names=[], **kw),
                 ),
             ):
-                # 1. N = 76 + 500 = 576 with val_cap=1024 -> split: grad chunked (64), fn unchunked (None)
-                m1 = rt.prepare(pdb, "A", None, 500, 1, 0.0, settings)
+                # 1. N = 76 + 600 = 676 with val_cap=1024 -> split: grad chunked (64), fn unchunked (None)
+                m1 = rt.prepare(pdb, "A", None, 600, 1, 0.0, settings)
                 self.assertTrue(rt.last_prepare_fresh)
                 self.assertEqual(m1._cfg.model.global_config.subbatch_size, 64)
                 self.assertIn("_fbc_fwd_runner", m1._model)
                 self.assertIsNone(m1._model["_fbc_fwd_runner"].config.model.global_config.subbatch_size)
 
                 # Same val_cap=1024 -> fast warm reuse (no rebuild)
-                m1_reuse = rt.prepare(pdb, "A", None, 500, 2, 0.0, settings)
+                m1_reuse = rt.prepare(pdb, "A", None, 600, 2, 0.0, settings)
                 self.assertIs(m1_reuse, m1)
                 self.assertFalse(rt.last_prepare_fresh)
 
-                # 2. Lower val_cap 1024 -> 512 in-process -> MUST invalidate cache and chunk fn to 64!
-                with patch.dict(os.environ, {"BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN": "512"}, clear=False):
-                    m2 = rt.prepare(pdb, "A", None, 500, 3, 0.0, settings)
+                # 2. Lower val_cap 1024 -> 640 in-process -> MUST invalidate cache and chunk fn to 64!
+                with patch.dict(os.environ, {"BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN": "640"}, clear=False):
+                    m2 = rt.prepare(pdb, "A", None, 600, 3, 0.0, settings)
                     self.assertTrue(rt.last_prepare_fresh)
                     self.assertIsNot(m2, m1)
                     self.assertEqual(m2._cfg.model.global_config.subbatch_size, 64)
@@ -774,6 +804,7 @@ class TestLaneA4Iteration2CouncilFixes(unittest.TestCase):
                 ):
                     eff = cuda_utils._effective_gpu_vram_gib()
                     self.assertAlmostEqual(eff, 18.0, places=3)
+                    # Multi-worker packing (BINDCRAFT_GPU_CO_TENANTS=4) suppresses expanded tiers to legacy 512
                     self.assertEqual(cuda_policy.recommended_unchunked_max_len(eff, validation_only=False), 512)
                     self.assertEqual(cuda_policy.recommended_unchunked_max_len(eff, validation_only=True), 1024)
 
@@ -808,7 +839,7 @@ class TestLaneA4Iteration2CouncilFixes(unittest.TestCase):
                     eff = cuda_utils._effective_gpu_vram_gib()
                     self.assertIn("--query-gpu=memory.total,memory.free", seen_cmds[-1])
                     self.assertAlmostEqual(eff, 20.0, places=3)
-                    self.assertEqual(cuda_policy.recommended_unchunked_max_len(eff, validation_only=False), 512)
+                    self.assertEqual(cuda_policy.recommended_unchunked_max_len(eff, validation_only=False), 640)
                     self.assertEqual(cuda_policy.recommended_unchunked_max_len(eff, validation_only=True), 1024)
 
     def test_p2_1_design_workers_managed_env_preserves_split_and_respects_single_knob_user_override(self):
@@ -1026,7 +1057,7 @@ class TestLaneA4Iteration3CouncilFixes(unittest.TestCase):
             plan = dw.plan_design_workers(cfg, residue_count=560, backend="tmol")
             self.assertEqual(len(plan), 2)
             for w in plan:
-                self.assertEqual(w["unchunked_max_len"], 512)
+                self.assertEqual(w["unchunked_max_len"], 640)
                 self.assertEqual(w["val_unchunked_max_len"], 1024)
 
             with tempfile.TemporaryDirectory() as td:
@@ -1063,9 +1094,9 @@ class TestLaneA4Iteration3CouncilFixes(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 for wid in ("0", "1"):
                     cenv = json.loads((td_p / f"env_{wid}.json").read_text(encoding="utf-8"))
-                    self.assertEqual(cenv["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"], "512")
+                    self.assertEqual(cenv["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"], "640")
                     self.assertEqual(cenv["BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN"], "1024")
-                    self.assertEqual(cuda_policy.resolve_unchunked_caps(96.0, environ=cenv), (512, 1024))
+                    self.assertEqual(cuda_policy.resolve_unchunked_caps(96.0, environ=cenv), (640, 1024))
 
     def test_iter3_p2_threshold_accessor_matches_prep_on_cpu_without_cueq_and_early_return_flash_chunks_off(self):
         """Accessor agrees with _cuda_prep_model on CPU require_cuda=False (no cuEq) AND early-return FLASH_CHUNKS=0."""
@@ -1284,13 +1315,13 @@ class TestLaneA4Iteration3CouncilFixes(unittest.TestCase):
         ):
             plan = dw.plan_design_workers(cfg, residue_count=560, backend="tmol")
             w = plan[0]
-            self.assertEqual((w["unchunked_max_len"], w["val_unchunked_max_len"]), (512, 1024))
+            self.assertEqual((w["unchunked_max_len"], w["val_unchunked_max_len"]), (640, 1024))
             res = dw.apply_single_worker_memory_env(cfg, backend="tmol", gpu_id=card, planned_worker=w)
             self.assertEqual(res["reason"], "explicit_xla_fraction")
             self.assertEqual(os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"], "0.85")
-            self.assertEqual(os.environ["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"], "512")
+            self.assertEqual(os.environ["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"], "640")
             self.assertEqual(os.environ["BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN"], "1024")
-            self.assertEqual(cuda_policy.resolve_unchunked_caps(81.6, environ=os.environ), (512, 1024))
+            self.assertEqual(cuda_policy.resolve_unchunked_caps(81.6, environ=os.environ), (640, 1024))
 
         # 2. Unenforceable allocator (XLA_PYTHON_CLIENT_ALLOCATOR=platform) still exports planned caps
         env_plat = {"XLA_PYTHON_CLIENT_ALLOCATOR": "platform"}
@@ -1302,7 +1333,7 @@ class TestLaneA4Iteration3CouncilFixes(unittest.TestCase):
         ):
             res2 = dw.apply_single_worker_memory_env(cfg, backend="tmol", gpu_id=card, planned_worker=w)
             self.assertEqual(res2["reason"], "unenforceable_allocator")
-            self.assertEqual(os.environ["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"], "512")
+            self.assertEqual(os.environ["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"], "640")
             self.assertEqual(os.environ["BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN"], "1024")
 
     def test_iter4_p2_cpu_programmatic_cap_without_cueq_matches_prep_stock_384(self):

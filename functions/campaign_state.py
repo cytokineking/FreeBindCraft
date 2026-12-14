@@ -1582,7 +1582,7 @@ def read_campaign_state(design_path: str | os.PathLike) -> dict | None:
 
 
 def format_campaign_close_messages(state: dict) -> list[str]:
-    """Format BindCraft2-style exhaustion and close summary lines."""
+    """Format multi-worker exhaustion and close summary lines."""
     lines: list[str] = []
     accepted = int(state.get("accepted_designs", 0))
     target = int(state.get("target_designs", 0))
@@ -1798,6 +1798,12 @@ class CampaignState:
             self._assert_invocation(state, expected_invocation_id)
             if not state.get("latched_stop_reason"):
                 state["latched_stop_reason"] = str(reason)
+
+    def completed_trajectories_count(self) -> int:
+        """Return authoritative persisted completed trajectory count from the campaign ledger."""
+        with locked_file(self.lock_path):
+            state = self._load_unlocked()
+            return int(state.get("completed_trajectories", 0))
 
     def remaining_trajectory_budget(self) -> int | None:
         with locked_file(self.lock_path):

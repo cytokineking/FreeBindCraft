@@ -35,7 +35,7 @@ def _cos_sim(a, b) -> float:
 def _snapshot_cuda_patch_state():
     """Capture all mutable global state touched by functions/cuda_utils.py."""
     from colabdesign.af import prep as af_prep
-    from colabdesign.af.alphafold.model import modules
+    from colabdesign.af.alphafold.model import common_modules, modules
     from functions import af2_kernels_pallas, val_scan
     from functions.af2_graph_patches import snapshot_af2_graph_patch_state
 
@@ -46,6 +46,8 @@ def _snapshot_cuda_patch_state():
         "ta_flag": getattr(modules.TriangleAttention, "_fbc_cuda_tri_attn_ctx_patched", None),
         "tm_call": modules.TriangleMultiplication.__call__,
         "tm_flag": getattr(modules.TriangleMultiplication, "_fbc_cuda_tm_patched", None),
+        "ln_call": common_modules.LayerNorm.__call__,
+        "ln_flag": getattr(common_modules.LayerNorm, "_fbc_cuda_ln_patched", None),
         "af2_graph_snap": snapshot_af2_graph_patch_state(),
         "val_scan_snap": val_scan.snapshot_val_scan_state(),
         "val_pallas_snap": af2_kernels_pallas.snapshot_pallas_validation_state(),
@@ -69,7 +71,7 @@ def _snapshot_cuda_patch_state():
 def _restore_cuda_patch_state(snap):
     """Restore all mutable global state captured by _snapshot_cuda_patch_state."""
     from colabdesign.af import prep as af_prep
-    from colabdesign.af.alphafold.model import modules
+    from colabdesign.af.alphafold.model import common_modules, modules
     from functions import af2_kernels_pallas, val_scan
     from functions.af2_graph_patches import restore_af2_graph_patch_state
 
@@ -93,6 +95,14 @@ def _restore_cuda_patch_state(snap):
             delattr(modules.TriangleMultiplication, "_fbc_cuda_tm_patched")
     else:
         modules.TriangleMultiplication._fbc_cuda_tm_patched = snap["tm_flag"]
+
+    if "ln_call" in snap:
+        common_modules.LayerNorm.__call__ = snap["ln_call"]
+        if snap["ln_flag"] is None:
+            if hasattr(common_modules.LayerNorm, "_fbc_cuda_ln_patched"):
+                delattr(common_modules.LayerNorm, "_fbc_cuda_ln_patched")
+        else:
+            common_modules.LayerNorm._fbc_cuda_ln_patched = snap["ln_flag"]
 
     restore_af2_graph_patch_state(snap["af2_graph_snap"])
     if "val_scan_snap" in snap:
@@ -216,13 +226,19 @@ class CudaUtilsPortableTest(unittest.TestCase):
 
     def test_vram_gated_unchunked_thresholds_and_cudnn_keeps_384(self):
         # Empirically calibrated allocator-capped GiB tiers:
-        # 16 GB (~11-12) -> 384, 24 GB (~15.7-18) -> 512, 32-48 GB (~22-41) -> 768, 64-96 GB (>=42) -> 1024
+        # <10.5 -> 384, 16 GB (10.5-14.4) -> 448, 24 GB tight (14.5-16.9) -> 512,
+        # 24 GB (17.0-21.9) -> 640, 32 GB (22.0-34.4) -> 768,
+        # 48 GB (34.5-41.9) -> 960, 64-80 GB (42.0-67.9) -> 1024, 96 GB+ (>=68.0) -> 1280
         self.assertEqual(cuda_utils._recommended_unchunked_max_len(0.0), 384)
-        self.assertEqual(cuda_utils._recommended_unchunked_max_len(12.0), 384)
-        self.assertEqual(cuda_utils._recommended_unchunked_max_len(16.0), 512)
+        self.assertEqual(cuda_utils._recommended_unchunked_max_len(10.0), 384)
+        self.assertEqual(cuda_utils._recommended_unchunked_max_len(12.0), 448)
+        self.assertEqual(cuda_utils._recommended_unchunked_max_len(16.5), 512)
+        self.assertEqual(cuda_utils._recommended_unchunked_max_len(18.0), 640)
         self.assertEqual(cuda_utils._recommended_unchunked_max_len(22.5), 768)
-        self.assertEqual(cuda_utils._recommended_unchunked_max_len(41.5), 768)
+        self.assertEqual(cuda_utils._recommended_unchunked_max_len(30.5), 768)
+        self.assertEqual(cuda_utils._recommended_unchunked_max_len(41.5), 960)
         self.assertEqual(cuda_utils._recommended_unchunked_max_len(42.5), 1024)
+        self.assertEqual(cuda_utils._recommended_unchunked_max_len(68.0), 1280)
 
         # Pre-Ampere (sm_75) skips FlashAttention probes cleanly
         with patch.object(cuda_utils, "_is_cuda_backend", return_value=True), \

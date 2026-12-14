@@ -40,6 +40,8 @@ is bitwise deterministic across runs.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+import contextlib
 import contextvars
 import copy
 import ctypes
@@ -79,6 +81,19 @@ _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
 _CTX_IN_TRIANGLE_ATTENTION: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_fbc_cuda_in_triangle_attention", default=False,
 )
+_CTX_CUDA_PALLAS_LN_VAL_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_fbc_cuda_pallas_ln_val_active", default=False,
+)
+
+
+@contextlib.contextmanager
+def cuda_layernorm_val_context(active: bool = True):
+    """Explicitly mark a validation-only, ``backprop=False`` trace/call eligible for Pallas LN."""
+    tok = _CTX_CUDA_PALLAS_LN_VAL_ACTIVE.set(bool(active))
+    try:
+        yield
+    finally:
+        _CTX_CUDA_PALLAS_LN_VAL_ACTIVE.reset(tok)
 
 # Explicit dependency-ordered soname patterns (never globbing libnvblas or .alt variants)
 _EXPLICIT_NVIDIA_PRELOADS = (
@@ -107,7 +122,10 @@ def _persistent_caches_disabled(*, check_selftest_env: bool = False) -> bool:
 
 
 def _is_cuda_backend() -> bool:
-    """Return True when JAX's active default backend is an NVIDIA CUDA GPU."""
+    """Return True when JAX's active default backend positively identifies an NVIDIA CUDA GPU.
+
+    Fails closed on unknown or empty device kinds (e.g. generic non-CUDA GPUs).
+    """
     try:
         backend = jax.default_backend().lower()
     except Exception:
@@ -118,23 +136,37 @@ def _is_cuda_backend() -> bool:
         devices = jax.devices()
     except Exception:
         return False
-    non_nvidia_markers = ("metal", "amd", "radeon", "instinct", "rocm", "gfx")
+    non_nvidia = ("metal", "amd", "radeon", "instinct", "rocm", "gfx", "apple", "intel", "arc")
+    nvidia_markers = (
+        "nvidia", "cuda", "geforce", "rtx", "tesla", "quadro", "titan",
+        "a100", "h100", "h200", "b100", "b200", "gb200", "gh200",
+        "l40", "l4", "v100", "t4", "a10", "a30", "a40", "a6000",
+    )
     for d in devices:
-        if getattr(d, "platform", "").lower() not in ("gpu", "cuda"):
+        platform = str(getattr(d, "platform", "") or "").lower()
+        if platform not in ("gpu", "cuda"):
             continue
-        kind = getattr(d, "device_kind", "").lower()
-        if any(m in kind for m in non_nvidia_markers):
+        kind = str(getattr(d, "device_kind", "") or "").lower()
+        if any(m in kind for m in non_nvidia):
             continue
-        return True
+        client_ver = str(getattr(getattr(d, "client", None), "platform_version", "") or "").lower()
+        if any(m in client_ver for m in ("rocm", "hip", "metal")):
+            continue
+        has_cc = getattr(d, "compute_capability", None) is not None
+        if (
+            platform == "cuda"
+            or has_cc
+            or any(m in kind for m in nvidia_markers)
+            or "cuda" in client_ver
+        ):
+            return True
     return False
 
 
-def _cuda_compute_capability() -> tuple[int, int]:
-    """Return (major, minor) CUDA compute capability of device 0, or (0, 0) if unknown."""
-    if not _is_cuda_backend():
-        return (0, 0)
+def _parse_device_compute_capability(device) -> tuple[int, int]:
+    """Return ``(major, minor)`` CUDA compute capability for ``device``, or ``(0, 0)`` if unknown."""
     try:
-        raw = getattr(jax.devices()[0], "compute_capability", None)
+        raw = getattr(device, "compute_capability", None)
         if raw is None:
             return (0, 0)
         if isinstance(raw, tuple) and len(raw) >= 2:
@@ -142,6 +174,65 @@ def _cuda_compute_capability() -> tuple[int, int]:
         parts = str(raw).strip().split(".")
         if len(parts) >= 2:
             return (int(parts[0]), int(parts[1]))
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def _is_positive_nvidia_cuda_device(device) -> bool:
+    """Return True iff ``device`` positively identifies an NVIDIA CUDA GPU."""
+    if device is None:
+        return False
+    platform = str(getattr(device, "platform", "") or "").lower()
+    if platform not in ("gpu", "cuda"):
+        return False
+    non_nvidia = ("metal", "amd", "radeon", "instinct", "rocm", "gfx", "apple", "intel", "arc")
+    nvidia_markers = (
+        "nvidia", "cuda", "geforce", "rtx", "tesla", "quadro", "titan",
+        "a100", "h100", "h200", "b100", "b200", "gb200", "gh200",
+        "l40", "l4", "v100", "t4", "a10", "a30", "a40", "a6000",
+    )
+    kind = str(getattr(device, "device_kind", "") or "").lower()
+    if any(m in kind for m in non_nvidia):
+        return False
+    client_ver = str(getattr(getattr(device, "client", None), "platform_version", "") or "").lower()
+    if any(m in client_ver for m in ("rocm", "hip", "metal")):
+        return False
+    has_cc = getattr(device, "compute_capability", None) is not None
+    return (
+        platform == "cuda"
+        or has_cc
+        or any(m in kind for m in nvidia_markers)
+        or "cuda" in client_ver
+    )
+
+
+def _is_cuda_device_eligible_for_pallas_ln(device=None) -> bool:
+    """Return True iff the actual executing CUDA device is a verified ``sm_80+`` NVIDIA GPU."""
+    if not _is_cuda_backend():
+        return False
+    target_dev = device
+    if target_dev is None:
+        try:
+            devices = jax.devices()
+            target_dev = devices[0] if devices else None
+        except Exception:
+            return False
+    if not _is_positive_nvidia_cuda_device(target_dev):
+        return False
+    cc = _parse_device_compute_capability(target_dev)
+    return cc >= (8, 0)
+
+
+def _cuda_compute_capability() -> tuple[int, int]:
+    """Return (major, minor) CUDA compute capability of device 0, or (0, 0) if unknown."""
+    if not _is_cuda_backend():
+        return (0, 0)
+    try:
+        devices = jax.devices()
+        if not devices:
+            return (0, 0)
+        return _parse_device_compute_capability(devices[0])
     except Exception:
         pass
     return (0, 0)
@@ -1123,6 +1214,43 @@ def _make_linear_param_getter():
     return _LinearParams
 
 
+def cuda_trimul_post_bias_mode(environ=None) -> str:
+    """Resolve `FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS` mode (`'off'`, `'val_aligned8'`, or `'all'`).
+
+    Default (`''`/`'1'`/`'auto'`/`'val'`) is `'val_aligned8'`: strictly validation-only
+    (`is_validation_only_config(gc)`) AND 8-aligned length (`n % 8 == 0`), capturing the
+    +10.5% aligned-validation speedup (including all padded validation buckets) while
+    guaranteeing zero design-gradient numerical regression.
+    """
+    env = os.environ if environ is None else environ
+    raw = str(env.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
+    if raw in _FALSE_VALUES:
+        return "off"
+    if raw in ("all", "force", "grad"):
+        return "all"
+    return "val_aligned8"
+
+
+def is_cuda_trimul_post_bias_enabled(
+    environ=None,
+    *,
+    validation_only: bool | None = None,
+    length: int | None = None,
+) -> bool:
+    """Return True when TriMul post-transpose bias should activate for this call."""
+    mode = cuda_trimul_post_bias_mode(environ=environ)
+    if mode == "off":
+        return False
+    if mode == "all":
+        return True
+    # Default 'val_aligned8': validation-only AND N % 8 == 0 (never design grad or unaligned shapes).
+    if validation_only is False:
+        return False
+    if length is not None and (int(length) % 8 != 0):
+        return False
+    return True
+
+
 def enable_cuda_tri_mul(*, require_cuda: bool = True) -> bool:
     """Route AF2 TriangleMultiplication to fused PG4 + strided batched cuBLAS GEMMs.
 
@@ -1178,7 +1306,6 @@ def enable_cuda_tri_mul(*, require_cuda: bool = True) -> bool:
                 c_in, 2 * c_mid, norm_act.dtype, initializer=utils.final_init(gc), bias_init=1.0,
             )
             w_pg = jnp.concatenate([w_p, w_g], axis=1)
-            b_pg = jnp.concatenate([b_p, b_g], axis=0)
         else:
             norm_act = common_modules.LayerNorm(
                 axis=[-1], create_scale=True, create_offset=True, name="layer_norm_input",
@@ -1196,14 +1323,29 @@ def enable_cuda_tri_mul(*, require_cuda: bool = True) -> bool:
                 c_in, c_mid, norm_act.dtype, initializer=utils.final_init(gc), bias_init=1.0,
             )
             w_pg = jnp.concatenate([w_lp, w_rp, w_lg, w_rg], axis=1)
-            b_pg = jnp.concatenate([b_lp, b_rp, b_lg, b_rg], axis=0)
+            b_p = jnp.concatenate([b_lp, b_rp], axis=0)
+            b_g = jnp.concatenate([b_lg, b_rg], axis=0)
 
         norm_2d = norm_act.reshape((n * n, c_in))
-        pg = (jnp.matmul(norm_2d, w_pg) + b_pg).reshape((n, n, 4 * c_mid))
-        p, g = jnp.split(pg, 2, axis=-1)
-        ab = p * jax.nn.sigmoid(g) * left_mask[..., None].astype(norm_act.dtype)
-        ab_t = jnp.transpose(ab, (2, 0, 1))
-        a_t, b_t = ab_t[:c_mid], ab_t[c_mid:]
+        if is_cuda_trimul_post_bias_enabled(
+            validation_only=af2_kernels_pallas.is_validation_only_config(gc),
+            length=n,
+        ):
+            pg = jnp.matmul(norm_2d, w_pg).reshape((n, n, 4 * c_mid))
+            pg_t = jnp.transpose(pg, (2, 0, 1))
+            p_t, g_t = jnp.split(pg_t, 2, axis=0)
+            ab_t = (
+                (p_t + b_p[:, None, None])
+                * jax.nn.sigmoid(g_t + b_g[:, None, None])
+                * left_mask[None, :, :].astype(norm_act.dtype)
+            )
+        else:
+            b_pg = jnp.concatenate([b_p, b_g], axis=0)
+            pg = (jnp.matmul(norm_2d, w_pg) + b_pg).reshape((n, n, 4 * c_mid))
+            p, g = jnp.split(pg, 2, axis=-1)
+            ab = p * jax.nn.sigmoid(g) * left_mask[..., None].astype(norm_act.dtype)
+            ab_t = jnp.transpose(ab, (2, 0, 1))
+        a_t, b_t = jnp.split(ab_t, 2, axis=0)
         if incoming:
             # 'kjc,kic->ijc': sum_k left[k,j,c] * right[k,i,c] = (b_t^T @ a_t)
             act_t = jnp.matmul(jnp.swapaxes(b_t, -1, -2), a_t)
@@ -1574,6 +1716,234 @@ def enable_cuda_compilation_cache() -> str | None:
         return None
 
 
+_CUDA_LN_SUPPORTED_WIDTHS: tuple[int, ...] = (64, 128, 256, 512)
+_CUDA_LN_MAX_I32_ELEMS: int = (1 << 31) - 1
+
+
+def _is_last_axis_spec(spec, ndim: int, *, allow_empty: bool = False) -> bool:
+    """Return True if a Haiku axis/param_axis spec refers solely to the last axis."""
+    if spec is None:
+        return allow_empty
+    if isinstance(spec, (int, np.integer)) and not isinstance(spec, bool):
+        return int(spec) in (-1, ndim - 1)
+    if isinstance(spec, (tuple, list)):
+        if len(spec) == 0:
+            return allow_empty
+        return (
+            len(spec) == 1
+            and isinstance(spec[0], (int, np.integer))
+            and not isinstance(spec[0], bool)
+            and int(spec[0]) in (-1, ndim - 1)
+        )
+    return False
+
+
+def active_cuda_layernorm_scope(env: Mapping[str, str] | None = None) -> str:
+    """Resolve Pallas BF16 LayerNorm dispatch scope: ``'val'`` (default), ``'all'``, or ``'off'``."""
+    environ = os.environ if env is None else env
+    raw = str(environ.get("FREEBINDCRAFT_CUDA_LN_SCOPE", "val")).strip().lower()
+    if raw in ("", "val", "validation", "val_only", "val-only"):
+        return "val"
+    if raw == "all":
+        return "all"
+    if raw in _FALSE_VALUES or raw in ("none", "stock", "disabled"):
+        return "off"
+    warnings.warn(
+        f"Invalid FREEBINDCRAFT_CUDA_LN_SCOPE={raw!r}; expected 'val', 'all', or 'off'. Disabling Pallas LN.",
+        RuntimeWarning,
+    )
+    return "off"
+
+
+def _has_pallas_triton_support() -> bool:
+    """Return True iff JAX exposes ``jax.experimental.pallas`` and ``pallas.triton``."""
+    try:
+        from jax.experimental import pallas as _pl  # noqa: F401
+        from jax.experimental.pallas import triton as _pltriton  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def active_cuda_layernorm_mode(
+    fast_kernels: bool = True,
+    *,
+    allow_interpret: bool = False,
+    env: Mapping[str, str] | None = None,
+    is_cuda: bool | None = None,
+    role: str | None = None,
+    device=None,
+) -> str:
+    """Resolve effective CUDA LayerNorm backend (``'pallas'`` or ``'stock'``).
+
+    Shared single source of truth for LayerNorm dispatch, startup reporting,
+    and persistent disk-cache shape marker signatures. Defaults to
+    validation-only (``FREEBINDCRAFT_CUDA_LN_SCOPE=val``) so design ``grad``
+    and design forward-only calls remain on stock XLA LayerNorm unless
+    ``FREEBINDCRAFT_CUDA_LN_SCOPE=all`` is explicitly opted into.
+    """
+    environ = os.environ if env is None else env
+    if (
+        not fast_kernels
+        or str(environ.get("FREEBINDCRAFT_CUDA_FAST_KERNELS", "1")).strip().lower() in _FALSE_VALUES
+        or str(environ.get("FREEBINDCRAFT_CUDA_FUSED_LN", "1")).strip().lower() in _FALSE_VALUES
+    ):
+        return "stock"
+    scope = active_cuda_layernorm_scope(env=environ)
+    if scope == "off":
+        return "stock"
+    if role is not None:
+        norm_role = str(role).strip().lower()
+        if norm_role in ("design", "grad", "grad_fn", "design_fn") and scope != "all":
+            return "stock"
+    if is_cuda is False:
+        cuda_ok = False
+    else:
+        # Even when callers pass explicit is_cuda=True, always verify sm_80+ NVIDIA CUDA capability.
+        cuda_ok = _is_cuda_device_eligible_for_pallas_ln(device=device)
+    if not (cuda_ok or allow_interpret):
+        return "stock"
+    impl = str(environ.get("FREEBINDCRAFT_CUDA_LN_IMPL", "pallas")).strip().lower()
+    if impl in ("", "pallas"):
+        if not allow_interpret and not _has_pallas_triton_support():
+            return "stock"
+        return "pallas"
+    return "stock"
+
+
+def _resolve_input_exec_device(x):
+    """Return the single concrete executing JAX device for ``x`` (or active default_device), else None."""
+    if isinstance(x, jax.core.Tracer):
+        try:
+            default_dev = getattr(jax.config, "jax_default_device", None)
+            if default_dev is not None and getattr(default_dev, "platform", None) is not None:
+                return default_dev
+        except Exception:
+            pass
+        return None
+    try:
+        devs_fn = getattr(x, "devices", None)
+        if callable(devs_fn):
+            devs = devs_fn()
+            if len(devs) == 1:
+                return next(iter(devs))
+    except Exception:
+        pass
+    return None
+
+
+def cuda_layernorm_forward(ln_module, x: jnp.ndarray, *, interpret: bool | None = None):
+    """Fused single-pass CUDA BF16 LayerNorm via Pallas Triton.
+
+    Preserves ``common_modules.LayerNorm``'s exact Haiku parameter contract
+    (``'scale'``, ``'offset'``, vector shape ``(C,)``, ``dtype=float32``,
+    ``scale_init``/``offset_init``, and ``_temp_create_scale``/``_temp_create_offset``
+    flags). Always uses single-pass centered variance in FP32 (even when AF2
+    callers pass ``use_fast_variance=True``) to avoid catastrophic cancellation
+    on near-constant high-magnitude BF16 rows. Under the default
+    ``FREEBINDCRAFT_CUDA_LN_SCOPE=val`` policy, dispatches ONLY inside an active
+    ``cuda_layernorm_val_context(True)`` (validation-only, ``backprop=False``)
+    so design ``grad`` and design forward-only calls remain 100% stock XLA.
+    Returns ``None`` whenever disabled or ineligible so ``common_modules.LayerNorm``
+    falls back cleanly to stock.
+    """
+    scope = active_cuda_layernorm_scope()
+    if scope == "off":
+        return None
+    if scope == "val" and not _CTX_CUDA_PALLAS_LN_VAL_ACTIVE.get():
+        return None
+
+    exec_dev = _resolve_input_exec_device(x) if interpret is not True else None
+    if (
+        active_cuda_layernorm_mode(
+            fast_kernels=True,
+            allow_interpret=(interpret is True),
+            device=exec_dev,
+        )
+        != "pallas"
+    ):
+        return None
+
+    if not hasattr(x, "dtype") or x.dtype != jnp.bfloat16 or x.ndim < 2:
+        return None
+
+    c = int(x.shape[-1])
+    if c not in _CUDA_LN_SUPPORTED_WIDTHS:
+        return None
+
+    m = math.prod(int(dim) for dim in x.shape[:-1])
+    if m <= 0 or m * c > _CUDA_LN_MAX_I32_ELEMS:
+        return None
+
+    if not _is_last_axis_spec(getattr(ln_module, "axis", None), x.ndim, allow_empty=False):
+        return None
+
+    create_scale = bool(getattr(ln_module, "_temp_create_scale", False))
+    create_offset = bool(getattr(ln_module, "_temp_create_offset", False))
+    if (create_scale or create_offset) and not _is_last_axis_spec(
+        getattr(ln_module, "param_axis", (-1,)), x.ndim, allow_empty=True
+    ):
+        return None
+
+    try:
+        eps = float(ln_module.eps)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not math.isfinite(eps) or eps <= 0.0:
+        return None
+
+    import haiku as hk
+
+    param_shape = (c,)
+    scale = None
+    offset = None
+    if create_scale:
+        scale = hk.get_parameter("scale", param_shape, jnp.float32, init=ln_module.scale_init)
+    if create_offset:
+        offset = hk.get_parameter("offset", param_shape, jnp.float32, init=ln_module.offset_init)
+
+    from . import pallas_ln_cuda
+
+    return pallas_ln_cuda.pallas_layernorm_bf16(
+        x, scale=scale, offset=offset, eps=eps, interpret=interpret
+    )
+
+
+def enable_cuda_fused_layernorm(*, require_cuda: bool = True, interpret: bool | None = None) -> bool:
+    """Route eligible AF2 ``common_modules.LayerNorm`` calls to Pallas Triton BF16 LayerNorm.
+
+    Fails closed (no-op returning False) on Apple Metal, CPU, non-CUDA GPUs, or
+    when disabled via ``FREEBINDCRAFT_CUDA_FAST_KERNELS=0`` / ``FREEBINDCRAFT_CUDA_FUSED_LN=0``.
+    """
+    allow_interp = (not require_cuda) and (interpret is True)
+    if active_cuda_layernorm_mode(fast_kernels=True, allow_interpret=allow_interp) != "pallas":
+        return False
+
+    from haiku._src import module as hk_module
+    from colabdesign.af.alphafold.model import common_modules
+
+    cls = getattr(common_modules, "LayerNorm", None)
+    if cls is None:
+        return False
+    if getattr(cls, "_fbc_ln_patched", False):
+        return False
+    if getattr(cls, "_fbc_cuda_ln_patched", False):
+        return True
+
+    orig_call = cls.__call__
+    orig_unbound = getattr(orig_call, "__wrapped__", orig_call)
+
+    def _patched_cuda_ln_call(self, x):
+        out = cuda_layernorm_forward(self, x, interpret=interpret)
+        if out is not None:
+            return out
+        return orig_unbound(self, x)
+
+    cls.__call__ = hk_module.wrap_method("__call__", _patched_cuda_ln_call, lambda c=cls: c)
+    cls._fbc_cuda_ln_patched = True
+    return True
+
+
 def enable_cuda_fast_kernels() -> dict:
     """Enable accelerated CUDA AF2 kernels automatically on supported NVIDIA GPUs.
 
@@ -1607,6 +1977,10 @@ def enable_cuda_fast_kernels() -> dict:
     if not _env_disabled("FREEBINDCRAFT_CUDA_TRI_MUL"):
         if enable_cuda_tri_mul():
             enabled["tri_mul"] = True
+
+    if active_cuda_layernorm_mode(fast_kernels=True) == "pallas":
+        if enable_cuda_fused_layernorm():
+            enabled["fused_ln"] = "pallas"
 
     if (
         not _env_disabled("FREEBINDCRAFT_AF2_GRAPH_PATCHES")
