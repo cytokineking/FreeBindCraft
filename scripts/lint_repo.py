@@ -43,7 +43,6 @@ STDLIB_ONLY_MODULES = (
     "bindcraft_stdlib.py",
     "functions/campaign_state.py",
     "functions/design_workers.py",
-    "functions/trajectory_scheduler.py",
     "functions/contracts.py",
     "functions/mol1_utils.py",
     "functions/telemetry_utils.py",
@@ -945,8 +944,6 @@ def check_bindcraft_parser_ast_slice(src_text: str | None = None) -> list[str]:
         )
         env = {
             "argparse": argparse,
-            "DEFAULT_TRAJECTORY_REPEATS": 5,
-            "DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS": 1,
         }
         with contextlib.redirect_stderr(io.StringIO()), patch.object(sys, "argv", ["bindcraft.py", "--backend", "tmol"]):
             exec(code, env)

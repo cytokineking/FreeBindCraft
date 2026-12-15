@@ -38,9 +38,6 @@ def _load_stdlib_module(module_name, relative_path):
     return _bindcraft_stdlib.load_stdlib_module(module_name, relative_path, repo_root=_BINDCRAFT_ROOT)
 
 
-_trajectory_scheduler_mod = _load_stdlib_module(
-    "_bindcraft_trajectory_scheduler", os.path.join("functions", "trajectory_scheduler.py")
-)
 _campaign_state_mod = _load_stdlib_module(
     "_bindcraft_campaign_state", os.path.join("functions", "campaign_state.py")
 )
@@ -54,13 +51,6 @@ _design_workers_mod = _load_stdlib_module(
 _telemetry_mod = _load_stdlib_module(
     "_bindcraft_telemetry_utils", os.path.join("functions", "telemetry_utils.py")
 )
-
-DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS = _trajectory_scheduler_mod.DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS
-DEFAULT_TRAJECTORY_REPEATS = _trajectory_scheduler_mod.DEFAULT_TRAJECTORY_REPEATS
-TrajectoryScheduleCheckpoint = _trajectory_scheduler_mod.TrajectoryScheduleCheckpoint
-scheduling_identity = _trajectory_scheduler_mod.scheduling_identity
-legacy_scheduling_identity = _trajectory_scheduler_mod.legacy_scheduling_identity
-legacy_scheduling_identities = _trajectory_scheduler_mod.legacy_scheduling_identities
 
 def _bump_open_files_limit(min_soft=65536):
     """Attempt to raise the soft RLIMIT_NOFILE up to min_soft (not above hard)."""
@@ -136,11 +126,11 @@ parser.add_argument('--early-filter-prune', action='store_true',
 parser.add_argument('--max-attempts', type=int, default=None,
                     help='Stop after this many new trajectories, including rejected ones')
 parser.add_argument('--trajectory-cache', action=argparse.BooleanOptionalAction, default=None,
-                    help='Reuse a compiled design runtime within exact-length blocks (default on; --no-trajectory-cache disables)')
-parser.add_argument('--attempts-per-length', type=int, default=DEFAULT_TRAJECTORY_REPEATS,
-                    help='Maximum trajectory attempts per cached length visit, including the first (default: 5)')
-parser.add_argument('--accepted-per-length', type=int, default=DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS,
-                    help='Accepted-design target per cached length visit (default: 1; checked after each trajectory)')
+                    help=argparse.SUPPRESS)
+parser.add_argument('--attempts-per-length', type=int, default=None,
+                    help=argparse.SUPPRESS)
+parser.add_argument('--accepted-per-length', type=int, default=None,
+                    help=argparse.SUPPRESS)
 parser.add_argument('--seed', type=int, default=None,
                     help='Seed trajectory length/model sampling for reproducible local checks')
 parser.add_argument('--verbose', action='store_true',
@@ -210,9 +200,9 @@ if args.finalize_only and args.warmup_only:
     parser.error('--finalize-only cannot be combined with --warmup-only')
 if args.max_attempts is not None and args.max_attempts < 1:
     parser.error('--max-attempts must be positive')
-if args.attempts_per_length < 1:
+if args.attempts_per_length is not None and args.attempts_per_length < 1:
     parser.error('--attempts-per-length must be positive')
-if args.accepted_per_length < 1:
+if args.accepted_per_length is not None and args.accepted_per_length < 1:
     parser.error('--accepted-per-length must be positive')
 if args.design_workers is not None and args.design_workers < 1:
     parser.error('--design-workers must be positive')
@@ -642,11 +632,24 @@ if not args.finalize_only and not args.warmup_only:
     with open(filters_path, 'r') as _f:
         filters = json.load(_f)
 
-cache_enabled = args.trajectory_cache
-if cache_enabled is None:
-    cache_enabled = advanced_settings.get("trajectory_cache", True)
-if type(cache_enabled) is not bool:
+_legacy_tc_json = advanced_settings.get("trajectory_cache")
+if _legacy_tc_json is not None and type(_legacy_tc_json) is not bool:
     parser.error('trajectory_cache must be true or false')
+_deprecated_length_flags = []
+if getattr(args, "trajectory_cache", None) is not None:
+    _deprecated_length_flags.append("--trajectory-cache" if args.trajectory_cache else "--no-trajectory-cache")
+if getattr(args, "attempts_per_length", None) is not None:
+    _deprecated_length_flags.append("--attempts-per-length")
+if getattr(args, "accepted_per_length", None) is not None:
+    _deprecated_length_flags.append("--accepted-per-length")
+if _legacy_tc_json is not None:
+    _deprecated_length_flags.append("advanced.trajectory_cache")
+if _deprecated_length_flags and not _design_workers_mod.running_as_design_worker():
+    print(
+        f"Note: ignoring deprecated {', '.join(_deprecated_length_flags)}.",
+        file=sys.stderr,
+        flush=True,
+    )
 
 if getattr(args, "plots", False):
     advanced_settings["save_design_trajectory_plots"] = True
@@ -872,8 +875,6 @@ def _build_worker_command(cli_args, s_path, f_path, a_path):
         "--settings", os.path.abspath(s_path),
         "--filters", os.path.abspath(f_path),
         "--advanced", os.path.abspath(a_path),
-        "--attempts-per-length", str(cli_args.attempts_per_length),
-        "--accepted-per-length", str(cli_args.accepted_per_length),
         "--rank-by", str(cli_args.rank_by),
         "--no-auto-multi-gpu",
     ]
@@ -891,10 +892,6 @@ def _build_worker_command(cli_args, s_path, f_path, a_path):
         cmd.append("--early-filter-prune")
     if cli_args.max_attempts is not None:
         cmd.extend(["--max-attempts", str(cli_args.max_attempts)])
-    if cli_args.trajectory_cache is True:
-        cmd.append("--trajectory-cache")
-    elif cli_args.trajectory_cache is False:
-        cmd.append("--no-trajectory-cache")
     if cli_args.seed is not None:
         cmd.extend(["--seed", str(cli_args.seed)])
     if cli_args.verbose:
@@ -1089,35 +1086,32 @@ else:
     _max_binder_len = int(max(_lengths_cfg))
     _total_res = (_target_res + _max_binder_len) if _target_res else None
     _min_total_res = (_target_res + _min_binder_len) if _target_res else None
-    if cache_enabled:
-        _coord_rl_mod = None
-        try:
-            _coord_rl_mod = _load_stdlib_module(
-                "_bindcraft_runtime_lifecycle_coord", os.path.join("functions", "runtime_lifecycle.py")
-            )
-        except Exception:
-            _coord_rl_mod = None
-        _coord_platform = "metal" if sys.platform == "darwin" else "cuda"
-        _coord_mem_cap = _design_workers_mod.resolve_effective_gpu_memory_cap(
-            multi_gpu_config.get("gpu_memory_cap", "auto"), platform_name=_coord_platform
+    _coord_rl_mod = None
+    try:
+        _coord_rl_mod = _load_stdlib_module(
+            "_bindcraft_runtime_lifecycle_coord", os.path.join("functions", "runtime_lifecycle.py")
         )
-        _coord_env = dict(os.environ)
-        _coord_wpg = multi_gpu_config.get("workers_per_gpu")
-        if isinstance(_coord_wpg, int) and _coord_wpg > 1 and not _coord_env.get("BINDCRAFT_GPU_CO_TENANTS"):
-            _coord_env["BINDCRAFT_GPU_CO_TENANTS"] = str(_coord_wpg)
-        if _coord_rl_mod is not None and hasattr(_coord_rl_mod, "recommended_runtime_lru_slots"):
-            _cache_slots = int(
-                _coord_rl_mod.recommended_runtime_lru_slots(memory_cap=_coord_mem_cap, env=_coord_env)
-            )
-        else:
-            _cache_slots_raw = (
-                os.environ.get("BINDCRAFT_RUNTIME_LRU_SLOTS")
-                or os.environ.get("FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS")
-                or ""
-            ).strip()
-            _cache_slots = int(_cache_slots_raw) if (_cache_slots_raw.isdigit() and int(_cache_slots_raw) >= 1) else 2
+    except Exception:
+        _coord_rl_mod = None
+    _coord_platform = "metal" if sys.platform == "darwin" else "cuda"
+    _coord_mem_cap = _design_workers_mod.resolve_effective_gpu_memory_cap(
+        multi_gpu_config.get("gpu_memory_cap", "auto"), platform_name=_coord_platform
+    )
+    _coord_env = dict(os.environ)
+    _coord_wpg = multi_gpu_config.get("workers_per_gpu")
+    if isinstance(_coord_wpg, int) and _coord_wpg > 1 and not _coord_env.get("BINDCRAFT_GPU_CO_TENANTS"):
+        _coord_env["BINDCRAFT_GPU_CO_TENANTS"] = str(_coord_wpg)
+    if _coord_rl_mod is not None and hasattr(_coord_rl_mod, "recommended_runtime_lru_slots"):
+        _cache_slots = int(
+            _coord_rl_mod.recommended_runtime_lru_slots(memory_cap=_coord_mem_cap, env=_coord_env)
+        )
     else:
-        _cache_slots = 1
+        _cache_slots_raw = (
+            os.environ.get("BINDCRAFT_RUNTIME_LRU_SLOTS")
+            or os.environ.get("FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS")
+            or ""
+        ).strip()
+        _cache_slots = int(_cache_slots_raw) if (_cache_slots_raw.isdigit() and int(_cache_slots_raw) >= 1) else 2
     _trajectory_budget = _campaign_ledger.remaining_trajectory_budget()
     _single_worker_gpu = None
     _planned_single_worker = None
@@ -1141,7 +1135,6 @@ else:
                 trajectory_budget=_trajectory_budget,
                 backend=_backend_hint,
                 fast_kernels_enabled=not getattr(args, "no_fast_kernels", False),
-                trajectory_cache=bool(cache_enabled),
                 cache_slots=_cache_slots,
                 return_unbounded_count=True,
                 relax_backend=getattr(args, "relax_backend", None),
@@ -1543,7 +1536,7 @@ if _telemetry_mod is not None and _telemetry_mod.telemetry_enabled():
                 design_path=target_settings["design_path"],
                 worker_count=int(worker_count or 1),
                 scoring_backend=scoring_backend,
-                cache_enabled=bool(cache_enabled),
+                cache_enabled=True,
                 memory_cap=_tel_memory_cap,
                 fast_kernels_enabled=_fast_kernels_active,
                 extra={
@@ -1631,18 +1624,6 @@ _worker_count = int(globals().get("worker_count", 1) or 1)
 _state_worker_id = 0 if _worker_id is None else int(_worker_id)
 _coordinator_worker = bool(globals().get("is_coordinator_worker", False))
 _invocation_id = globals().get("invocation_id")
-_legacy_identity_fn = globals().get("legacy_scheduling_identity")
-_legacy_identities_fn = globals().get("legacy_scheduling_identities")
-_scheduler_bin_count = (
-    _dw_mod.compute_scheduler_bin_count(
-        min(target_settings["lengths"]),
-        max(target_settings["lengths"]),
-        int(target_settings["number_of_final_designs"]),
-        _worker_count,
-    )
-    if (_dw_mod is not None and _worker_count > 1)
-    else None
-)
 _driver_stop_reason = None
 _tmol_prewarm_triggered = False
 _mol1_inline_state = {"deferred": False, "manifest": None, "cf_bin": None}
@@ -1681,7 +1662,7 @@ _val_length_range = None
 if isinstance(target_settings.get("lengths"), (list, tuple)) and target_settings["lengths"]:
     _val_length_range = (int(min(target_settings["lengths"])), int(max(target_settings["lengths"])))
 
-if cache_enabled and _rl_mod is not None and hasattr(_rl_mod, "resolve_effective_runtime_role_slots"):
+if _rl_mod is not None and hasattr(_rl_mod, "resolve_effective_runtime_role_slots"):
     _design_slots, _complex_slots, _binder_slots = _rl_mod.resolve_effective_runtime_role_slots(
         memory_cap=_worker_mem_cap,
         target_len=globals().get("_target_res"),
@@ -1689,42 +1670,9 @@ if cache_enabled and _rl_mod is not None and hasattr(_rl_mod, "resolve_effective
         max_total_len=globals().get("_total_res"),
         starting_pdb=target_settings.get("starting_pdb"),
         chain=target_settings.get("chains"),
-        backend=globals().get("_backend_hint"),
     )
-    _runtime_lru_slots = max(_design_slots, _complex_slots, _binder_slots)
 else:
-    if cache_enabled and _rl_mod is not None and hasattr(_rl_mod, "recommended_runtime_lru_slots"):
-        try:
-            _runtime_lru_slots = _rl_mod.recommended_runtime_lru_slots(memory_cap=_worker_mem_cap)
-        except TypeError:
-            _runtime_lru_slots = _rl_mod.recommended_runtime_lru_slots()
-    else:
-        _runtime_lru_slots = None
-
-    if _runtime_lru_slots is not None and _rl_mod is not None and hasattr(_rl_mod, "runtime_role_slots"):
-        _design_slots, _complex_slots, _binder_slots = _rl_mod.runtime_role_slots(_runtime_lru_slots)
-    else:
-        _design_slots = _complex_slots = _binder_slots = _runtime_lru_slots
-
-    if (
-        cache_enabled
-        and _design_slots is not None
-        and int(_design_slots) > 1
-        and globals().get("_backend_hint") != "metal"
-        and globals().get("_total_res")
-    ):
-        try:
-            from functions import contracts as _contracts_res_mod, cuda_utils as _cuda_res_mod
-
-            _eff_vram_res = _cuda_res_mod._effective_gpu_vram_gib()
-            _design_slots = _contracts_res_mod.effective_design_lru_slots(
-                int(_design_slots),
-                effective_vram_gib=float(_eff_vram_res),
-                max_total_len=int(globals()["_total_res"]),
-                backend=globals().get("_backend_hint") or "cuda",
-            )
-        except Exception:
-            pass
+    _design_slots = _complex_slots = _binder_slots = None
 
 try:
     from functions import mpnn_patches as _mpnn_patches_mod
@@ -1740,41 +1688,17 @@ try:
 except Exception:
     pass
 
-def _instantiate_cached_runtime(runtime_cls, lru_slots, **extra_kwargs):
-    if lru_slots is not None:
-        if extra_kwargs:
-            try:
-                return runtime_cls(max_cached_lengths=lru_slots, **extra_kwargs)
-            except TypeError:
-                pass
-        try:
-            return runtime_cls(max_cached_lengths=lru_slots)
-        except TypeError:
-            return runtime_cls()
-    if extra_kwargs:
-        try:
-            return runtime_cls(**extra_kwargs)
-        except TypeError:
-            pass
-    return runtime_cls()
-
-trajectory_runtime = (
-    _instantiate_cached_runtime(
-        TrajectoryDesignRuntime,
-        _design_slots,
-        length_range=_val_length_range,
-    )
-    if cache_enabled
-    else None
+trajectory_runtime = TrajectoryDesignRuntime(
+    max_cached_lengths=_design_slots,
+    length_range=_val_length_range,
 )
 validation_runtime = (
-    _instantiate_cached_runtime(
-        ValidationModelRuntime,
-        _complex_slots,
+    ValidationModelRuntime(
+        max_cached_lengths=_complex_slots,
         max_binder_lengths=_binder_slots,
         length_range=_val_length_range,
     )
-    if (cache_enabled and "ValidationModelRuntime" in globals())
+    if ("ValidationModelRuntime" in globals())
     else None
 )
 _seen_design_lengths = set()
@@ -1787,37 +1711,6 @@ if _rl_mod is not None and hasattr(_rl_mod, "BackgroundRuntimeCompiler"):
         _bg_compiler = _rl_mod.BackgroundRuntimeCompiler(in_campaign_loop=True)
 else:
     _bg_compiler = None
-length_scheduler = None
-schedule_checkpoint = None
-_legacy_schedule_identities = None
-if cache_enabled:
-    if _worker_count > 1 and _worker_id is not None:
-        schedule_identity = scheduling_identity(
-            target_settings, advanced_settings, filters,
-            worker_id=_worker_id, worker_count=_worker_count,
-            bin_count=_scheduler_bin_count,
-        )
-        if _legacy_identities_fn is not None:
-            _legacy_schedule_identities = _legacy_identities_fn(
-                target_settings, advanced_settings, filters,
-                worker_id=_worker_id, worker_count=_worker_count,
-                bin_count=_scheduler_bin_count,
-            )
-        schedule_path = os.path.join(
-            target_settings["design_path"], f'.trajectory-schedule.worker{_worker_id}.json'
-        )
-    else:
-        schedule_identity = scheduling_identity(target_settings, advanced_settings, filters)
-        if _legacy_identities_fn is not None:
-            _legacy_schedule_identities = _legacy_identities_fn(
-                target_settings, advanced_settings, filters
-            )
-        elif _legacy_identity_fn is not None:
-            _legacy_schedule_identities = [_legacy_identity_fn(target_settings, advanced_settings, filters)]
-        schedule_path = os.path.join(target_settings["design_path"], '.trajectory-schedule.json')
-else:
-    schedule_identity = None
-    schedule_path = os.path.join(target_settings["design_path"], '.trajectory-schedule.json')
 
 def accepted_output_names():
     return {name for name in os.listdir(design_paths["Accepted"])
@@ -1950,16 +1843,12 @@ def _log_rejected_mpnn(mpnn_name, sequence, failed_cols):
 _tmol_drain_slot_cls = globals().get("AsyncTmolDrainSlot")
 _tmol_drain_slot = _tmol_drain_slot_cls() if callable(_tmol_drain_slot_cls) else None
 _cross_traj_enabled_fn = globals().get("async_tmol_cross_traj_enabled")
-_predict_sched_len_fn = globals().get("predict_scheduler_next_length_if_invariant")
 _tmol_relax_and_score_fn = globals().get("tmol_relax_and_score_subprocess")
 _tmol_fused_enabled_fn = globals().get("tmol_fused_relax_score_enabled")
 try:
     while True:
         _attempt_start_mono_ns = time.monotonic_ns()
         _attempt_start_utc_ns = time.time_ns()
-        _deferred_sched_length = None
-        _deferred_sched_rem_designs = None
-        _deferred_sched_rem_attempts = None
         if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
             _dr_ok, _dr_res = _tmol_drain_slot.drain_if_ready()
             if _dr_ok:
@@ -1975,28 +1864,6 @@ try:
                 _can_overlap_cross_trajectory_budget()
                 and _check_cross_traj_runtime_ok(globals().get("relax_backend"))
             )
-            if _can_keep_cross and cache_enabled:
-                if (
-                    schedule_checkpoint is not None
-                    and length_scheduler is not None
-                    and callable(_predict_sched_len_fn)
-                ):
-                    _rem_d_peek = int(target_settings["number_of_final_designs"]) - _matched_accepted_count()
-                    _rem_a_peek = (
-                        None if args.max_attempts is None else (int(args.max_attempts) - attempted_trajectories)
-                    )
-                    _inv_ok, _pred_len = _predict_sched_len_fn(
-                        length_scheduler,
-                        _rem_d_peek,
-                        _rem_a_peek,
-                        traj_accepted_so_far=int(_tmol_drain_slot.get_meta("traj_accepted_so_far", 0)),
-                    )
-                    if _inv_ok and _pred_len is not None:
-                        _deferred_sched_length = int(_pred_len)
-                    else:
-                        _can_keep_cross = False
-                else:
-                    _can_keep_cross = False
             if not _can_keep_cross:
                 _dr_res = _tmol_drain_slot.drain()
                 if isinstance(_dr_res, dict):
@@ -2004,10 +1871,6 @@ try:
                     if _dr_res.get("trajectory_done"):
                         trajectory_n += 1
                 _cross_traj_active_here = False
-                _deferred_sched_length = None
-        if not _cross_traj_active_here and schedule_checkpoint is not None and schedule_checkpoint.inflight is not None:
-            if not schedule_checkpoint.finish_attempt(accepted_output_names()):
-                schedule_checkpoint = length_scheduler = None
 
         _c_mod_loop = globals().get("_contracts_mod")
         rank_by_column = (
@@ -2025,12 +1888,9 @@ try:
                         accepted_designs += int(_dr_res.get("accepted_delta", 0))
                         if _dr_res.get("trajectory_done"):
                             trajectory_n += 1
-                if schedule_checkpoint is not None and schedule_checkpoint.inflight is not None:
-                    if not schedule_checkpoint.finish_attempt(accepted_output_names()):
-                        schedule_checkpoint = length_scheduler = None
                 print("Coordinator process is no longer alive; stopping worker cleanly.")
                 break
-            active_claim_id, _stop_reason, _remaining_inv = _ledger.claim_trajectory(
+            active_claim_id, _stop_reason, _ = _ledger.claim_trajectory(
                 _state_worker_id,
                 design_paths=design_paths,
                 enable_rejection_check=bool(advanced_settings.get("enable_rejection_check", False)),
@@ -2045,9 +1905,6 @@ try:
                         accepted_designs += int(_dr_res.get("accepted_delta", 0))
                         if _dr_res.get("trajectory_done"):
                             trajectory_n += 1
-                if schedule_checkpoint is not None and schedule_checkpoint.inflight is not None:
-                    if not schedule_checkpoint.finish_attempt(accepted_output_names()):
-                        schedule_checkpoint = length_scheduler = None
                 _driver_stop_reason = _stop_reason
                 if _stop_reason == "max_attempts_reached":
                     print(f"Attempt limit of {args.max_attempts} reached, stopping execution.")
@@ -2103,59 +1960,8 @@ try:
             trajectory_start_time = time.time()
             seed = int(np.random.randint(0, high=999999, size=1, dtype=int)[0])
 
-            if cache_enabled:
-                if _deferred_sched_length is not None:
-                    length = _deferred_sched_length
-                else:
-                    accepted_names = accepted_output_names()
-                    remaining_designs = int(target_settings["number_of_final_designs"]) - _matched_accepted_count()
-                    if remaining_designs <= 0:
-                        _traj_skip_reason = "goal_already_reached"
-                        continue
-                    if _ledger is not None:
-                        remaining_attempts = None if args.max_attempts is None else max(1, _remaining_inv + 1)
-                    else:
-                        remaining_attempts = None if args.max_attempts is None else args.max_attempts - attempted_trajectories
-                    if schedule_checkpoint is not None:
-                        external_conflict = (
-                            bool(schedule_checkpoint.accepted - accepted_names)
-                            if _worker_count > 1
-                            else (accepted_names != schedule_checkpoint.accepted)
-                        )
-                        if external_conflict:
-                            warnings.warn('Accepted files changed outside the current attempt; starting fresh trajectory scheduling history.', RuntimeWarning)
-                            schedule_checkpoint = length_scheduler = None
-                    if length_scheduler is None:
-                        checkpoint_kwargs = dict(
-                            attempts_per_visit=args.attempts_per_length,
-                            accepted_per_visit=args.accepted_per_length,
-                        )
-                        if _worker_count > 1:
-                            checkpoint_kwargs.update(
-                                shared_output=True,
-                                worker_id=_worker_id,
-                                worker_count=_worker_count,
-                                bin_count=_scheduler_bin_count,
-                            )
-                        if _legacy_schedule_identities:
-                            checkpoint_kwargs["legacy_identities"] = _legacy_schedule_identities
-                        schedule_checkpoint = TrajectoryScheduleCheckpoint(
-                            schedule_path, schedule_identity,
-                            min(target_settings["lengths"]), max(target_settings["lengths"]),
-                            remaining_designs, remaining_attempts, accepted_names,
-                            **checkpoint_kwargs,
-                        )
-                        length_scheduler = schedule_checkpoint.scheduler
-                        if trajectory_runtime is not None and hasattr(trajectory_runtime, "eviction_candidate"):
-                            trajectory_runtime.eviction_candidate = getattr(length_scheduler, "eviction_candidate", None)
-                    previous_block = length_scheduler.current
-                    length = length_scheduler.next_length(remaining_designs, remaining_attempts)
-                    if length_scheduler.current is not previous_block:
-                        print(f"Length block: {length} residues; up to {args.attempts_per_length} attempts, "
-                              f"targeting {args.accepted_per_length} accepted designs")
-            else:
-                samples = np.arange(min(target_settings["lengths"]), max(target_settings["lengths"]) + 1)
-                length = np.random.choice(samples)
+            samples = np.arange(min(target_settings["lengths"]), max(target_settings["lengths"]) + 1)
+            length = int(np.random.choice(samples))
 
             helicity_value = load_helicity(advanced_settings)
 
@@ -2175,12 +1981,6 @@ try:
                 trajectory_exists = any(os.path.exists(os.path.join(design_paths[trajectory_dir], design_name + ".pdb")) for trajectory_dir in trajectory_dirs)
 
             if not trajectory_exists:
-                if length_scheduler is not None and _deferred_sched_length is None:
-                    if not schedule_checkpoint.begin_attempt(design_name, accepted_output_names()):
-                        warnings.warn('Accepted files changed before the attempt; starting fresh trajectory scheduling history.', RuntimeWarning)
-                        schedule_checkpoint = length_scheduler = None
-                        _traj_skip_reason = "checkpoint_conflict"
-                        continue
                 attempted_trajectories += 1
                 complex_prediction_model = None
                 binder_prediction_model = None
@@ -2281,7 +2081,7 @@ try:
                         else _bg_compiler.is_known(_val_bg_key)
                     )
                     if validation_runtime is not None:
-                        # Under --trajectory-cache, still overlap in-memory prep + XLA cache
+                        # With resident validation_runtime, still overlap in-memory prep + XLA cache
                         # deserialization whenever the shape/bucket is not resident.
                         _vr_has_warm = (
                             validation_runtime.has_warm_complex(
@@ -2364,9 +2164,7 @@ try:
                                                     target_settings["target_hotspot_residues"], length, seed, helicity_value,
                                                     design_models, advanced_settings, design_paths, failure_csv, **_bh_kwargs)
                 if _traj_tel is not None and hasattr(_traj_tel, "record_design_residency"):
-                    _traj_tel.record_design_residency(
-                        _seen_design_lengths, adopted=False, cache_enabled=bool(cache_enabled)
-                    )
+                    _traj_tel.record_design_residency(_seen_design_lengths)
                 if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
                     # Drain trajectory N's deferred tmol scoring now that trajectory N+1's
                     # AF2 design overlapped it cleanly, before N+1 touches tmol or CSVs.
@@ -2375,32 +2173,6 @@ try:
                         accepted_designs += int(_dr_res.get("accepted_delta", 0))
                         if _dr_res.get("trajectory_done"):
                             trajectory_n += 1
-                    if _deferred_sched_length is not None and schedule_checkpoint is not None:
-                        if schedule_checkpoint.inflight is not None:
-                            if not schedule_checkpoint.finish_attempt(accepted_output_names()):
-                                schedule_checkpoint = length_scheduler = None
-                        if schedule_checkpoint is not None and length_scheduler is not None:
-                            _rem_d_now = int(target_settings["number_of_final_designs"]) - _matched_accepted_count()
-                            if _ledger is not None:
-                                _rem_a_now = None if args.max_attempts is None else max(1, _remaining_inv + 1)
-                            else:
-                                _rem_a_now = None if args.max_attempts is None else max(1, args.max_attempts - (attempted_trajectories - 1))
-                            _prev_blk_now = length_scheduler.current
-                            _actual_len_now = length_scheduler.next_length(max(1, _rem_d_now), _rem_a_now)
-                            if int(_actual_len_now) != int(_deferred_sched_length):
-                                warnings.warn(
-                                    f"Deferred scheduler length prediction mismatch ({_deferred_sched_length} vs {_actual_len_now}); resetting trajectory scheduling history.",
-                                    RuntimeWarning,
-                                )
-                                schedule_checkpoint = length_scheduler = None
-                            else:
-                                if length_scheduler.current is not _prev_blk_now:
-                                    print(f"Length block: {_actual_len_now} residues; up to {args.attempts_per_length} attempts, "
-                                          f"targeting {args.accepted_per_length} accepted designs")
-                                if not schedule_checkpoint.begin_attempt(design_name, accepted_output_names()):
-                                    warnings.warn('Accepted files changed before the attempt; starting fresh trajectory scheduling history.', RuntimeWarning)
-                                    schedule_checkpoint = length_scheduler = None
-                        _deferred_sched_length = None
                 trajectory_metrics = copy_dict(trajectory._tmp["best"]["aux"]["log"]) # contains plddt, ptm, i_ptm, pae, i_pae, ipSAE
                 if trajectory_metrics.get("ipSAE") is None and trajectory.aux.get("log", {}).get("ipSAE") is not None:
                     trajectory_metrics["ipSAE"] = trajectory.aux["log"]["ipSAE"]
@@ -2609,7 +2381,6 @@ try:
                             # so XLA cache writes finish cleanly and zero bg CPU threads overlap mpnn_loop.
                             if _bg_compiler is not None and _val_bg_key is not None:
                                 _bg_compiler.wait_for_task(_val_bg_key)
-                            _prev_val_complex_sig = getattr(validation_runtime, "complex_signature", None) if validation_runtime is not None else None
                             if validation_runtime is not None:
                                 gc.collect()
                                 complex_prediction_model = validation_runtime.get_complex_model(
@@ -2867,7 +2638,6 @@ try:
                                     # tmol and finalizing complex statistics (phase 1). Otherwise preserve exact
                                     # legacy sequential order (phase 1 then phase 0) for pyrosetta/openmm/sync mode.
                                     _async_tmol_job = _async_tmol_scope.job if _async_tmol_scope is not None else None
-                                    _deferred_this_candidate = False
                                     _precomputed_unrelaxed = {}
                                     _pre_elapsed_s = 0.0
 
@@ -3326,26 +3096,6 @@ try:
                                             (not _has_more_mpnn)
                                             and _can_overlap_cross_trajectory_budget()
                                         )
-                                        if _can_defer_cross and cache_enabled:
-                                            if (
-                                                schedule_checkpoint is not None
-                                                and length_scheduler is not None
-                                                and callable(_predict_sched_len_fn)
-                                            ):
-                                                _rem_d_c = int(target_settings["number_of_final_designs"]) - _matched_accepted_count()
-                                                _rem_a_c = (
-                                                    None if args.max_attempts is None else (int(args.max_attempts) - attempted_trajectories)
-                                                )
-                                                _inv_c, _ = _predict_sched_len_fn(
-                                                    length_scheduler,
-                                                    _rem_d_c,
-                                                    _rem_a_c,
-                                                    traj_accepted_so_far=accepted_mpnn,
-                                                )
-                                                if not _inv_c:
-                                                    _can_defer_cross = False
-                                            else:
-                                                _can_defer_cross = False
 
                                         _should_defer_now = (
                                             _tmol_drain_slot is not None
@@ -3383,11 +3133,9 @@ try:
                                                 _async_tmol_scope,
                                                 _fin_fn,
                                                 abort_fn=_abort_fn,
-                                                meta={"traj_accepted_so_far": accepted_mpnn},
                                             )
                                             _scope_adopted = True
                                             _seq_reserved = False
-                                            _deferred_this_candidate = True
                                             mpnn_n += 1
                                             continue
                                         _cand_res = _fin_fn()
@@ -3488,26 +3236,6 @@ try:
                                     and _can_overlap_cross_trajectory_budget()
                                     and _check_cross_traj_runtime_ok(_handoff_relax_backend)
                                 )
-                                if _can_handoff_cross and cache_enabled:
-                                    if (
-                                        schedule_checkpoint is not None
-                                        and length_scheduler is not None
-                                        and callable(_predict_sched_len_fn)
-                                    ):
-                                        _rem_d_h = int(target_settings["number_of_final_designs"]) - _matched_accepted_count()
-                                        _rem_a_h = (
-                                            None if args.max_attempts is None else (int(args.max_attempts) - attempted_trajectories)
-                                        )
-                                        _inv_h, _ = _predict_sched_len_fn(
-                                            length_scheduler,
-                                            _rem_d_h,
-                                            _rem_a_h,
-                                            traj_accepted_so_far=_traj_accepted_mpnn_box[0],
-                                        )
-                                        if not _inv_h:
-                                            _can_handoff_cross = False
-                                    else:
-                                        _can_handoff_cross = False
                                 if _can_handoff_cross:
                                     _traj_fg_end_ns = time.monotonic_ns()
                                     _def_traj_pdb = trajectory_pdb
@@ -3612,7 +3340,6 @@ try:
                                     _tmol_drain_slot.attach_trajectory_finalizer(
                                         _finish_deferred_trajectory,
                                         traj_abort_fn=_abort_deferred_trajectory,
-                                        meta_updates={"traj_accepted_so_far": _traj_accepted_mpnn_box[0]},
                                     )
                                     _traj_deferred = True
                                 else:
@@ -3728,9 +3455,6 @@ try:
             accepted_designs += int(_dr_res.get("accepted_delta", 0))
             if _dr_res.get("trajectory_done"):
                 trajectory_n += 1
-    if schedule_checkpoint is not None and schedule_checkpoint.inflight is not None:
-        if not schedule_checkpoint.finish_attempt(accepted_output_names()):
-            schedule_checkpoint = length_scheduler = None
 except BaseException as _loop_exc:
     if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
         if isinstance(_loop_exc, Exception) and _tmol_drain_slot.has_trajectory_finalizer:
@@ -3740,8 +3464,6 @@ except BaseException as _loop_exc:
                     accepted_designs += int(_dr_res.get("accepted_delta", 0))
                     if _dr_res.get("trajectory_done"):
                         trajectory_n += 1
-                if schedule_checkpoint is not None and schedule_checkpoint.inflight is not None:
-                    schedule_checkpoint.finish_attempt(accepted_output_names())
             except BaseException:
                 _tmol_drain_slot.abort()
         else:
@@ -3769,21 +3491,12 @@ finally:
         _bg_still_active = bool(
             hasattr(_bg_compiler, "has_active_task") and _bg_compiler.has_active_task()
         )
-    if trajectory_runtime is not None and trajectory_runtime.model is not None:
-        try:
-            trajectory_runtime.invalidate(hard_reset=False)
-        except TypeError:
-            trajectory_runtime.invalidate()
+    if trajectory_runtime is not None:
+        trajectory_runtime.invalidate(hard_reset=False)
     # Keep exclusive ownership of validation_runtime while an active background daemon task
     # is still touching it during interrupt/early-exit shutdown.
     if validation_runtime is not None and not _bg_still_active:
-        try:
-            validation_runtime.invalidate(hard_reset=False)
-        except TypeError:
-            validation_runtime.invalidate()
-
-if schedule_checkpoint is not None and schedule_checkpoint.inflight is not None:
-    schedule_checkpoint.finish_attempt(accepted_output_names())
+        validation_runtime.invalidate(hard_reset=False)
 
 if _ledger is not None and not _coordinator_worker:
     _c_mod_fin = globals().get("_contracts_mod")

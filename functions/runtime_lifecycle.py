@@ -1003,7 +1003,9 @@ def _resolve_val_cuda_limit(*, backend: str, cuda_limit: int | None = None, cdu_
     if cuda_limit is not None:
         return int(cuda_limit)
     if str(backend or "").lower() == "metal":
-        return 384
+        from . import af2_padding
+
+        return int(af2_padding.resolve_metal_pad_limits()[0])
     cdu = _resolve_cdu(cdu_mod, require=False)
     if cdu is not None and hasattr(cdu, "_cuda_subbatch_threshold"):
         try:
@@ -1147,23 +1149,23 @@ def disk_cache_shape_marker_path(
     cuda_ln_mode_val = "stock"
     cuda_ln_mode_design = "stock"
     cuda_ln_scope = "off"
-    try:
-        cuda_mod = sys.modules.get("functions.cuda_utils")
-        if cuda_mod is None and backend in ("gpu", "cuda"):
-            from . import cuda_utils as cuda_mod
-        if cuda_mod is not None:
-            is_cuda_flag = None if backend in ("gpu", "cuda") else False
-            cuda_ln_scope = cuda_mod.active_cuda_layernorm_scope(env=environ)
-            cuda_ln_mode_val = cuda_mod.active_cuda_layernorm_mode(
-                env=environ, is_cuda=is_cuda_flag, role="val"
-            )
-            cuda_ln_mode_design = cuda_mod.active_cuda_layernorm_mode(
-                env=environ, is_cuda=is_cuda_flag, role="design"
-            )
-    except Exception:
-        cuda_ln_mode_val = "stock"
-        cuda_ln_mode_design = "stock"
-        cuda_ln_scope = "off"
+    if backend in ("gpu", "cuda"):
+        try:
+            cuda_mod = sys.modules.get("functions.cuda_utils")
+            if cuda_mod is None:
+                from . import cuda_utils as cuda_mod
+            if cuda_mod is not None:
+                cuda_ln_scope = cuda_mod.active_cuda_layernorm_scope(env=environ)
+                cuda_ln_mode_val = cuda_mod.active_cuda_layernorm_mode(
+                    env=environ, is_cuda=None, role="val"
+                )
+                cuda_ln_mode_design = cuda_mod.active_cuda_layernorm_mode(
+                    env=environ, is_cuda=None, role="design"
+                )
+        except Exception:
+            cuda_ln_mode_val = "stock"
+            cuda_ln_mode_design = "stock"
+            cuda_ln_scope = "off"
     _false_env = frozenset({"0", "false", "f", "no", "n", "off"})
     skip_dead_dropout_eff = (
         str(environ.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _false_env
@@ -2214,7 +2216,11 @@ def design_compile_key(model, length, settings, cdu, *, padded_capacity: int | N
     backend = cdu.jax.default_backend()
 
     def cap(validation):
-        if backend == "metal" or not hasattr(cdu, "_cuda_subbatch_threshold"):
+        if str(backend).lower() == "metal":
+            from . import af2_padding
+
+            return int(af2_padding.resolve_metal_pad_limits()[0])
+        if not hasattr(cdu, "_cuda_subbatch_threshold"):
             return 384
         return int(cdu._cuda_subbatch_threshold(validation_only=validation))
 
@@ -2694,11 +2700,11 @@ def precompile_val_complex_background(
 ) -> bool:
     """Precompile complex validation ``fn`` for ``length`` without mutating global RNG.
 
-    - When ``validation_runtime`` is provided (``--trajectory-cache``), prepares and compiles
+    - When ``validation_runtime`` is provided (standard resident runtime path), prepares and compiles
       directly on the shared runtime (even when a disk marker exists, overlapping model prep
       + Python tracing + XLA disk deserialization off the foreground critical path).
       Refuses to retry without RNG isolation if a custom runtime lacks ``isolate_rng``.
-    - When ``validation_runtime is None`` (``--no-trajectory-cache``), compiles via a transient
+    - When ``validation_runtime is None`` (transient/fallback path), compiles via a transient
       ``ValidationModelRuntime(max_cached_lengths=1)`` ONLY when persistent XLA caching is
       enabled and ``shape_key`` is not already verified on disk, then immediately releases it.
     """
@@ -2761,7 +2767,7 @@ def precompile_val_complex_background(
             cdu_mod=cdu,
         )
 
-    # Uncached (--no-trajectory-cache) path: only precompile if persistent XLA caching is active.
+    # Transient (validation_runtime=None) path: only precompile if persistent XLA caching is active.
     from . import af2_kernels_pallas as _pallas_mod
 
     _pallas_mod.raise_if_strict_after_runtime_disable(validation_only=True)
@@ -3157,6 +3163,7 @@ def warmup_campaign_shapes(
     chains = target_settings["chains"]
     hotspot = target_settings.get("target_hotspot_residues") or None
     helicity = float(advanced_settings.get("weights_helicity", 0.0) or 0.0)
+    needs_design_grad = str(advanced_settings.get("design_algorithm", "4stage")) != "greedy"
     enable_mpnn = bool(advanced_settings.get("enable_mpnn", True))
     detected_target_len: int | None = None
     raw_lengths = target_settings.get("lengths")
@@ -3205,20 +3212,23 @@ def warmup_campaign_shapes(
                         af_model, length, advanced_settings, cdu, padded_capacity=design_pad_cap
                     )
                     if shape_base in warmed_design_shapes:
-                        summary["design_grad"].append(int(length))
+                        if needs_design_grad:
+                            summary["design_grad"].append(int(length))
                         summary["design_fn"].append(int(length))
                     else:
-                        ok_grad = precompile_af_model_fn(
-                            af_model,
-                            role="grad_fn",
-                            shape_key=shape_base,
-                            cache_dir=resolved_cache,
-                            blocking=True,
-                            require_persisted=True,
-                            cdu_mod=cdu,
-                        )
-                        if ok_grad:
-                            summary["design_grad"].append(int(length))
+                        ok_grad = True
+                        if needs_design_grad:
+                            ok_grad = precompile_af_model_fn(
+                                af_model,
+                                role="grad_fn",
+                                shape_key=shape_base,
+                                cache_dir=resolved_cache,
+                                blocking=True,
+                                require_persisted=True,
+                                cdu_mod=cdu,
+                            )
+                            if ok_grad:
+                                summary["design_grad"].append(int(length))
                         ok_fn = precompile_af_model_fn(
                             af_model,
                             role="fn",
@@ -3366,7 +3376,7 @@ def warmup_campaign_shapes(
     incomplete: list[str] = []
     expected_n = len(warmup_lengths)
     if include_design:
-        if len(summary["design_grad"]) != expected_n:
+        if needs_design_grad and len(summary["design_grad"]) != expected_n:
             incomplete.append(f"design_grad({len(summary['design_grad'])}/{expected_n})")
         if len(summary["design_fn"]) != expected_n:
             incomplete.append(f"design_fn({len(summary['design_fn'])}/{expected_n})")

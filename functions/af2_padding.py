@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import warnings
 from typing import Any, Mapping
 
@@ -54,8 +55,14 @@ DEFAULT_PAD_ALIGNMENT = 8
 DEFAULT_DESIGN_PAD_ALIGNMENT = 16
 DEFAULT_FALLBACK_BUCKET_STEP = 32
 
-_SUPPORTED_PAD_DESIGN_ALGORITHMS = frozenset({"4stage", "2stage", "3stage", "greedy"})
-_AUTO_PAD_DESIGN_ALGORITHMS = frozenset({"4stage"})
+_SUPPORTED_PAD_DESIGN_ALGORITHMS = frozenset({"4stage", "3stage", "2stage", "greedy"})
+_AUTO_PAD_DESIGN_ALGORITHMS = _SUPPORTED_PAD_DESIGN_ALGORITHMS
+_AUTO_PAD_DESIGN_BACKENDS = frozenset({"gpu", "cuda", "metal"})
+
+METAL_CHUNKED_THRESHOLD = 384
+METAL_UNCHUNKED_STANDARD_LIMIT = 406
+METAL_UNCHUNKED_NAX_LIMIT = 1024
+_METAL_NAX_LARGE_N_MIN_BYTES = 128 * (1024 ** 3)
 
 _TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -180,6 +187,74 @@ def _is_tight_vram_card(effective_vram_gib: float | None) -> bool:
     return math.isfinite(vram) and 0.0 < vram < 40.0
 
 
+def resolve_metal_pad_limits(
+    *,
+    environ: Mapping[str, str] | None = None,
+    total_bytes: int | None = None,
+    nax_qualified: bool | None = None,
+    co_tenants: int | None = None,
+) -> tuple[int, int | None, bool]:
+    """Return ``(limit, upper_limit, disallow_above_limit)`` for Apple Silicon Metal padding.
+
+    Matches ``metal_execution_policy.py`` and ColabDesign's Metal preparation preflight:
+      - ``FREEBINDCRAFT_METAL_CHUNKING=1``: subbatching activates above ``384``, so
+        ``(384, None, False)`` keeps ``<= 384`` unchunked and allows padding above ``384``.
+      - Unchunked Metal default (``FREEBINDCRAFT_METAL_CHUNKING != 1``):
+        - Solo (``co_tenants == 1``), ``>= 128 GiB`` unified memory, M5 NAX-qualified:
+          ``(406, 1024, False)`` keeps ``<= 406`` from unnecessarily crossing into the
+          strict ``> 406`` admission gate and caps large-N buckets at ``1024``.
+        - All other Macs (``<= 96 GiB``, M1–M4 non-NAX, or packed ``co_tenants > 1``):
+          ``(406, None, True)`` clamps ``<= 406`` capacities at ``406`` so padding never
+          triggers a ``> 406`` ``MemoryError`` and never inflates lengths above ``406``.
+    """
+    env = os.environ if environ is None else environ
+    if str(env.get("FREEBINDCRAFT_METAL_CHUNKING", "")).strip() == "1":
+        return METAL_CHUNKED_THRESHOLD, None, False
+
+    if co_tenants is None:
+        raw_co = env.get("BINDCRAFT_GPU_CO_TENANTS")
+        try:
+            eff_co = max(1, int(str(raw_co).strip())) if (raw_co is not None and str(raw_co).strip()) else 1
+        except ValueError:
+            eff_co = 1
+    else:
+        eff_co = max(1, int(co_tenants))
+
+    eff_total_bytes = total_bytes
+    if eff_total_bytes is None and sys.platform == "darwin":
+        try:
+            page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            if page_sz > 0 and phys_pages > 0:
+                eff_total_bytes = page_sz * phys_pages
+        except (AttributeError, OSError, ValueError):
+            eff_total_bytes = None
+
+    eff_nax = nax_qualified
+    if eff_nax is None:
+        try:
+            from . import metal_utils
+
+            info = metal_utils.metal_effective_flash_info(environ=env)
+            eff_nax = bool(
+                info.get("nax_qualified", False)
+                and info.get("verified") is not False
+                and info.get("active", False)
+            )
+        except Exception:
+            eff_nax = False
+
+    if (
+        eff_co == 1
+        and bool(eff_nax)
+        and eff_total_bytes is not None
+        and int(eff_total_bytes) >= _METAL_NAX_LARGE_N_MIN_BYTES
+    ):
+        return METAL_UNCHUNKED_STANDARD_LIMIT, METAL_UNCHUNKED_NAX_LIMIT, False
+
+    return METAL_UNCHUNKED_STANDARD_LIMIT, None, True
+
+
 def _plan_partitioned_capacity(
     real_i: int,
     *,
@@ -189,30 +264,49 @@ def _plan_partitioned_capacity(
     step: int,
     limit: int | None,
     tight_vram: bool = False,
+    upper_limit: int | None = None,
+    disallow_above_limit: bool = False,
+    clamp_to_max: bool = False,
 ) -> tuple[int, bool]:
-    """Plan bucket capacity, partitioning around ``limit`` when ``lo <= limit < hi``.
+    """Plan bucket capacity, partitioning around ``limit`` (and optional ``upper_limit``).
 
-    Never pads a length already above ``limit`` when ``slots_i == 1`` or ``tight_vram`` is True
-    (closing the 641->656 tight-VRAM edge case while keeping 617..640 cleanly padded to 640).
+    Never pads a length already above ``limit`` when ``slots_i == 1``, ``tight_vram``, or
+    ``disallow_above_limit`` is True, and never pads a length above ``upper_limit``.
+    When ``clamp_to_max`` is True (used for automatic Metal padding), the final bucket
+    never exceeds ``hi`` so worker admission budgets remain exact upper bounds.
     """
+    up_lim = int(upper_limit) if (upper_limit is not None and int(upper_limit) > 0) else None
+    if up_lim is not None and real_i > up_lim:
+        return real_i, False
+
+    no_pad_above = bool(tight_vram or disallow_above_limit)
+
+    def _cap_out(cap_val: int, ceiling: int | None) -> int:
+        c = _clamp_capacity_to_cuda_limit(real_i, cap_val, ceiling)
+        if clamp_to_max and c > hi >= real_i:
+            c = hi
+        return int(c)
+
     if limit is not None and limit > 0:
-        if real_i > limit and (tight_vram or (lo <= limit < hi and slots_i == 1)):
+        if real_i > limit and (no_pad_above or (lo <= limit < hi and slots_i == 1)):
             return real_i, False
         if lo <= limit < hi:
             if real_i <= limit:
-                lower_slots = 1 if (slots_i == 1 or tight_vram) else max(
+                lower_slots = 1 if (slots_i == 1 or no_pad_above) else max(
                     1,
                     min(
                         slots_i - 1,
                         round(slots_i * (limit - lo + 1) / float(hi - lo + 1)),
                     ),
                 )
+                if (limit - lo + 1) <= lower_slots:
+                    return real_i, False
                 caps = plan_capacities(lo, limit, lower_slots, alignment=step)
                 if not caps:
                     return real_i, False
                 cap = choose_capacity(real_i, caps)
-                return _clamp_capacity_to_cuda_limit(real_i, cap, limit), True
-            # real_i > limit and slots_i >= 2 and not tight_vram: partition upper range [limit+1, hi]
+                return _cap_out(cap, limit), True
+            # real_i > limit and slots_i >= 2 and not no_pad_above: partition upper range [limit+1, effective_hi]
             lower_slots = max(
                 1,
                 min(
@@ -222,17 +316,33 @@ def _plan_partitioned_capacity(
             )
             upper_slots = max(1, slots_i - lower_slots)
             upper_lo = limit + 1
-            if (hi - upper_lo + 1) <= upper_slots:
+            eff_hi = min(hi, up_lim) if up_lim is not None else hi
+            if eff_hi < upper_lo or (eff_hi - upper_lo + 1) <= upper_slots:
                 return real_i, False
-            caps = plan_capacities(upper_lo, hi, upper_slots, alignment=step)
+            caps = plan_capacities(upper_lo, eff_hi, upper_slots, alignment=step)
             if not caps:
                 return real_i, False
-            return choose_capacity(real_i, caps), True
+            cap = choose_capacity(real_i, caps)
+            return _cap_out(cap, up_lim), True
+        if lo > limit and up_lim is not None:
+            return _plan_partitioned_capacity(
+                real_i,
+                lo=lo,
+                hi=hi,
+                slots_i=slots_i,
+                step=step,
+                limit=up_lim,
+                tight_vram=tight_vram,
+                upper_limit=None,
+                disallow_above_limit=True,
+                clamp_to_max=clamp_to_max,
+            )
     caps = plan_capacities(lo, hi, slots_i, alignment=step)
     if not caps:
         return real_i, False
     cap = choose_capacity(real_i, caps)
-    return _clamp_capacity_to_cuda_limit(real_i, cap, limit), True
+    cap = _cap_out(cap, limit)
+    return _cap_out(cap, up_lim), True
 
 
 def resolve_validation_capacity(
@@ -244,7 +354,10 @@ def resolve_validation_capacity(
     cuda_limit: int | None = None,
     alignment: int = DEFAULT_PAD_ALIGNMENT,
     mode: str | None = None,
+    backend: str | None = None,
     effective_vram_gib: float | None = None,
+    upper_limit: int | None = None,
+    disallow_above_limit: bool | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[int, bool]:
     """Resolve ``(capacity, padded_active)`` for AF2 validation.
@@ -271,7 +384,19 @@ def resolve_validation_capacity(
     slots_i = max(1, int(slots))
     step = max(1, int(alignment))
     lim = int(cuda_limit) if (cuda_limit is not None and int(cuda_limit) > 0) else None
+    up_lim = int(upper_limit) if (upper_limit is not None and int(upper_limit) > 0) else None
+    disallow_above = bool(disallow_above_limit) if disallow_above_limit is not None else False
+    if backend is not None and str(backend).strip().lower() == "metal" and lim is None:
+        lim, metal_up, metal_disallow = resolve_metal_pad_limits(environ=environ)
+        if up_lim is None:
+            up_lim = metal_up
+        if disallow_above_limit is None:
+            disallow_above = metal_disallow
     tight_vram = _is_tight_vram_card(effective_vram_gib)
+    no_pad_above = bool(tight_vram or disallow_above)
+
+    if up_lim is not None and real_i > up_lim:
+        return real_i, False
 
     if min_total is not None and max_total is not None:
         lo = int(min_total)
@@ -287,10 +412,11 @@ def resolve_validation_capacity(
         if width <= slots_i:
             if eff_mode == "auto":
                 return real_i, False
-            if tight_vram and lim is not None and real_i > lim:
+            if no_pad_above and lim is not None and real_i > lim:
                 return real_i, False
             cap = -(-real_i // step) * step
             cap = _clamp_capacity_to_cuda_limit(real_i, cap, lim)
+            cap = _clamp_capacity_to_cuda_limit(real_i, cap, up_lim)
             return cap, True
 
         return _plan_partitioned_capacity(
@@ -301,16 +427,20 @@ def resolve_validation_capacity(
             step=step,
             limit=lim,
             tight_vram=tight_vram,
+            upper_limit=up_lim,
+            disallow_above_limit=disallow_above,
+            clamp_to_max=(eff_mode == "auto" and backend is not None and str(backend).strip().lower() == "metal"),
         )
 
     if eff_mode == "auto":
         return real_i, False
 
-    if tight_vram and lim is not None and real_i > lim:
+    if no_pad_above and lim is not None and real_i > lim:
         return real_i, False
     fallback_step = max(step, DEFAULT_FALLBACK_BUCKET_STEP)
     cap = -(-real_i // fallback_step) * fallback_step
     cap = _clamp_capacity_to_cuda_limit(real_i, cap, lim)
+    cap = _clamp_capacity_to_cuda_limit(real_i, cap, up_lim)
     return cap, True
 
 
@@ -341,15 +471,17 @@ def resolve_design_capacity(
     mode: str | None = None,
     backend: str | None = None,
     effective_vram_gib: float | None = None,
+    upper_limit: int | None = None,
+    disallow_above_limit: bool | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[int, bool]:
     """Resolve ``(capacity, padded_active)`` for AF2 binder design.
 
     Defaults to ``alignment=16`` (Tensor-Core / cuBLASLt & W2-A2 aligned buckets),
-    partitions around the active CUDA unchunked ceiling when a range straddles it,
-    never pads lengths already above the unchunked limit on tight-VRAM (<40 GiB) or
-    1-slot straddling ranges, and restricts ``auto`` mode to CUDA backends when
-    ``backend`` is specified.
+    partitions around the active CUDA/Metal unchunked ceiling when a range straddles it,
+    never pads lengths already above the unchunked limit on tight-VRAM (<40 GiB),
+    non-NAX / <=96 GiB Metal, or 1-slot straddling ranges, and restricts ``auto`` mode
+    to qualified GPU backends (CUDA and Apple Silicon Metal) when ``backend`` is specified.
     """
     real_i = int(real_total)
     if real_i < 1:
@@ -361,23 +493,38 @@ def resolve_design_capacity(
     )
     if eff_mode == "off":
         return real_i, False
-    if eff_mode == "auto" and backend is not None and str(backend).strip().lower() not in ("gpu", "cuda"):
+    backend_norm = str(backend).strip().lower() if backend is not None else None
+    if eff_mode == "auto" and backend_norm is not None and backend_norm not in _AUTO_PAD_DESIGN_BACKENDS:
         return real_i, False
 
     slots_i = max(1, int(slots))
     step = max(1, int(alignment))
+    up_lim = int(upper_limit) if (upper_limit is not None and int(upper_limit) > 0) else None
+    disallow_above = bool(disallow_above_limit) if disallow_above_limit is not None else False
+    if backend_norm == "metal" and cuda_limit is None and cuda_val_limit is None:
+        m_lim, m_up, m_disallow = resolve_metal_pad_limits(environ=environ)
+        cuda_limit = m_lim
+        cuda_val_limit = m_lim
+        if up_lim is None:
+            up_lim = m_up
+        if disallow_above_limit is None:
+            disallow_above = m_disallow
     active_limits = [
         int(lim) for lim in (cuda_limit, cuda_val_limit) if lim is not None and int(lim) > 0
     ]
     min_lim = min(active_limits) if active_limits else None
     tight_vram = _is_tight_vram_card(effective_vram_gib)
+    no_pad_above = bool(tight_vram or disallow_above)
 
-    def _clamp_both(cap_val: int) -> int:
+    def _clamp_all(cap_val: int) -> int:
         c = _clamp_capacity_to_cuda_limit(real_i, cap_val, cuda_limit)
         c = _clamp_capacity_to_cuda_limit(real_i, c, cuda_val_limit)
+        c = _clamp_capacity_to_cuda_limit(real_i, c, up_lim)
         return int(c)
 
-    if tight_vram and min_lim is not None and real_i > min_lim:
+    if up_lim is not None and real_i > up_lim:
+        return real_i, False
+    if no_pad_above and min_lim is not None and real_i > min_lim:
         return real_i, False
 
     if min_total is not None and max_total is not None:
@@ -395,7 +542,7 @@ def resolve_design_capacity(
             if eff_mode == "auto":
                 return real_i, False
             cap = -(-real_i // step) * step
-            return _clamp_both(cap), True
+            return _clamp_all(cap), True
 
         cap, active = _plan_partitioned_capacity(
             real_i,
@@ -405,17 +552,20 @@ def resolve_design_capacity(
             step=step,
             limit=min_lim,
             tight_vram=tight_vram,
+            upper_limit=up_lim,
+            disallow_above_limit=disallow_above,
+            clamp_to_max=(eff_mode == "auto" and backend_norm == "metal"),
         )
         if not active:
             return real_i, False
-        return _clamp_both(cap), True
+        return _clamp_all(cap), True
 
     if eff_mode == "auto":
         return real_i, False
 
     fallback_step = max(step, DEFAULT_FALLBACK_BUCKET_STEP)
     cap = -(-real_i // fallback_step) * fallback_step
-    return _clamp_both(cap), True
+    return _clamp_all(cap), True
 
 
 def _has_nonempty_fix_pos(fix_pos: Any) -> bool:
@@ -473,7 +623,7 @@ def can_pad_design_settings(
         return False, "unsupported_debug"
     eff_mode = str(mode).strip().lower() if mode is not None else None
     if eff_mode == "auto":
-        if backend is not None and str(backend).strip().lower() not in ("gpu", "cuda"):
+        if backend is not None and str(backend).strip().lower() not in _AUTO_PAD_DESIGN_BACKENDS:
             return False, f"unsupported_auto_backend:{backend}"
         if not isinstance(settings, Mapping):
             return False, "missing_auto_settings"

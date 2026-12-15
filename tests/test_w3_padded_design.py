@@ -726,6 +726,68 @@ class TestSingleJitFourStageAndReuse(unittest.TestCase):
             self.assertFalse(rt_off.last_prepare_padded)
             self.assertEqual(lifecycle.design_compile_key(m_off, 65, self.settings, cdu)[7], 65)
 
+    def test_peptide_3stage_2stage_greedy_single_jit_bucket_reuse(self):
+        ubq = str(ROOT / "example/ubiquitin_1ubq.pdb")
+        pep_settings = json.loads((ROOT / "settings_advanced/peptide_3stage_multimer.json").read_text())
+        pep_settings["num_recycles_design"] = 1
+
+        # 3stage peptide sweep across [8..25]: 8, 12, 16 all share bucket 96 with 2 models in Stage 3!
+        with patch.dict(os.environ, {"FREEBINDCRAFT_PAD_DESIGN": "on"}):
+            rt_3s = cdu.TrajectoryDesignRuntime(max_cached_lengths=3, length_range=(8, 25))
+            traces: list[int] = []
+            for idx, b_len in enumerate((8, 12, 16)):
+                m = rt_3s.prepare(ubq, "A", None, b_len, 40 + idx, 0.95, pep_settings)
+                self.assertTrue(af2_padding.is_padded_design_model(m))
+                self.assertEqual(m._fbc_padded_capacity, 96)
+                self.assertEqual(rt_3s.last_prepare_fresh, idx == 0)
+                if idx == 0:
+                    _attach_synthetic_runner(m, traces)
+                    m._model_params = [{}, {}]
+                    m._model_names = ["model_1_multimer_v3", "model_2_multimer_v3"]
+                m.design_3stage(
+                    soft_iters=2,
+                    temp_iters=2,
+                    hard_iters=1,
+                    num_models=1,
+                    models=[0, 1],
+                    sample_models=False,
+                    save_best=True,
+                    verbose=False,
+                )
+                self.assertEqual(len(m.get_seq(get_best=True)[0]), b_len)
+                self.assertEqual(m._lengths, [76, b_len])
+                self.assertEqual(
+                    float(np.max(np.abs(np.asarray(m._params["seq"])[:, b_len:, :]))), 0.0
+                )
+            raw_grad = getattr(m._model["grad_fn"], "_fbc_compile_lock_orig", m._model["grad_fn"])
+            self.assertEqual(raw_grad._cache_size(), 1, "3stage grad_fn recompiled across peptide lengths/stages!")
+
+        # 2stage & greedy single-JIT reuse across two lengths in one bucket
+        for alg in ("2stage", "greedy"):
+            s_alg = dict(pep_settings, design_algorithm=alg)
+            with patch.dict(os.environ, {"FREEBINDCRAFT_PAD_DESIGN": "on"}):
+                rt_a = cdu.TrajectoryDesignRuntime(max_cached_lengths=3, length_range=(8, 25))
+                for idx, b_len in enumerate((10, 18)):
+                    m = rt_a.prepare(ubq, "A", None, b_len, 80 + idx, 0.95, s_alg)
+                    self.assertTrue(af2_padding.is_padded_design_model(m))
+                    self.assertEqual(m._fbc_padded_capacity, 96)
+                    self.assertEqual(rt_a.last_prepare_fresh, idx == 0)
+                    if idx == 0:
+                        _attach_synthetic_runner(m, [])
+                    if alg == "2stage":
+                        m.design_pssm_semigreedy(
+                            soft_iters=2, hard_iters=1, tries=2, models=[0], num_models=1,
+                            sample_models=False, ramp_models=False, save_best=True, verbose=False,
+                        )
+                    else:
+                        m.design_semigreedy(
+                            iters=2, tries=2, models=[0], num_models=1,
+                            sample_models=False, save_best=True, verbose=False,
+                        )
+                    self.assertEqual(len(m.get_seq(get_best=True)[0]), b_len)
+                raw_fn = getattr(m._model["fn"], "_fbc_compile_lock_orig", m._model["fn"])
+                self.assertEqual(raw_fn._cache_size(), 1, f"{alg} fn recompiled across lengths!")
+
 
 if __name__ == "__main__":
     unittest.main()

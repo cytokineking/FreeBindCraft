@@ -5,6 +5,44 @@ For detailed hardware benchmarks, methodology, caveats, and raw provenance, see
 [benchmark methods and campaign data](performance_data/README.md) and the
 [benchmark record](performance_data/internal/benchmark-record.md).
 
+## v2.5.0 (2026-12-15)
+
+Unlocks adaptive single-JIT length padding on Apple Silicon Metal and peptide / multi-stage
+protocols (`3stage`, `2stage`, `greedy`), and removes the obsolete exact-length block
+scheduler in favor of simpler always-on resident runtimes with uniform length sampling.
+
+- **Adaptive length padding on Apple Silicon Metal and peptide / multi-stage protocols:**
+  - Widens `FREEBINDCRAFT_PAD_DESIGN=auto` to cover Apple Silicon Metal (`metal`) and
+    `4stage`, `3stage` (peptide), `2stage`, and `greedy` protocols (`mcmc` remains exact).
+  - Adds Metal-aware padding ceilings (`resolve_metal_pad_limits()` in
+    `functions/af2_padding.py`): `384` aa when `FREEBINDCRAFT_METAL_CHUNKING=1`,
+    `406` / `1,024` aa on verified active-Flash solo `≥ 128 GiB` M5 NAX hosts, and
+    `406` aa (no padding above `406`) on `≤ 96 GiB`, non-NAX, packed, or dense-fallback
+    Macs. Automatic Metal buckets clamp to the target's configured max total length so
+    worker admission budgets stay exact upper bounds while saved PDBs keep exact residue
+    counts.
+  - Fixes a Metal LayerNorm policy signature drift (`functions/val_scan.py`,
+    `functions/runtime_lifecycle.py`) where lazily importing `functions.cuda_utils` during
+    validation invalidated cached design/validation runtimes on trajectory 2.
+  - Removes `padded_active` from `TrajectoryDesignRuntime.signature`
+    (`functions/colabdesign_utils.py`) so multi-slot LRU caches retain both padded and
+    exact entries cleanly when random length sampling crosses an unpadded boundary.
+- **Removed obsolete length-block scheduler & simplified runtime residency:**
+  - Deletes `functions/trajectory_scheduler.py`, `.trajectory-schedule*.json` checkpoints,
+    worker bin partitioning (`compute_scheduler_bin_count`), Belady `eviction_candidate`,
+    and `predict_scheduler_next_length_if_invariant`.
+  - Makes bounded-LRU `TrajectoryDesignRuntime` and `ValidationModelRuntime` always-on,
+    restores uniform per-trajectory binder length sampling across `[min_len, max_len]`,
+    and enables cross-trajectory async `tmol` overlap unconditionally across variable
+    binder lengths (subject to existing campaign budget and hardware headroom guards).
+  - Keeps legacy `--trajectory-cache`, `--no-trajectory-cache`, `--attempts-per-length`,
+    `--accepted-per-length`, and `advanced.trajectory_cache` as hidden deprecated no-ops
+    (emitting a brief coordinator-only note if passed).
+  - Simplifies worker VRAM planning (`functions/design_workers.py` keys multi-slot VRAM
+    directly on `cache_slots > 1`), fixes scoring-backend vs. JAX-backend hint resolution
+    in `bindcraft.py`, keys `TrajectoryTelemetry.record_design_residency` on padded bucket
+    capacity, and skips `grad_fn` warmup when `design_algorithm == "greedy"`.
+
 ## v2.4.0 (2026-12-14)
 
 Adds optional orthogonal post-AF2 structure validation and pose-gated ranking powered by

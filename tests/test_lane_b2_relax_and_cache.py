@@ -780,11 +780,7 @@ sys.exit(1)
         start = src.index("parser = argparse.ArgumentParser")
         end = src.index("args = parser.parse_args()")
         parser_src = src[start:end]
-        env = {
-            "argparse": argparse,
-            "DEFAULT_TRAJECTORY_REPEATS": 5,
-            "DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS": 1,
-        }
+        env = {"argparse": argparse}
         exec(compile(parser_src, "bindcraft_parser", "exec"), env)
         parser = env["parser"]
 
@@ -817,15 +813,12 @@ sys.exit(1)
         build_cmd = fn_env["_build_worker_command"]
 
         cli_args = types.SimpleNamespace(
-            attempts_per_length=5,
-            accepted_per_length=1,
             rank_by="i_pTM",
             no_pyrosetta=False,
             backend="tmol",
             relax_backend="omm-cuda",
             trajectory_relax_backend="backend",
             max_attempts=None,
-            trajectory_cache=None,
             seed=42,
             verbose=False,
             debug_pdbs=False,
@@ -843,13 +836,10 @@ sys.exit(1)
 
         # Minimal namespace omitting optional relax_backend attributes must not raise AttributeError
         minimal_args = types.SimpleNamespace(
-            attempts_per_length=5,
-            accepted_per_length=1,
             rank_by="i_pTM",
             no_pyrosetta=True,
             backend=None,
             max_attempts=None,
-            trajectory_cache=None,
             seed=None,
             verbose=False,
             debug_pdbs=False,
@@ -1477,8 +1467,8 @@ sys.exit(2)
                 time=time, os=os, gc=gc, warnings=warnings,
                 np=types.SimpleNamespace(random=FakeRandom(), arange=lambda a, b: list(range(a, b))),
                 shutil=FakeShutil(), copy_dict=copy.deepcopy,
-                args=types.SimpleNamespace(rank_by="i_pTM", max_attempts=1, attempts_per_length=1, accepted_per_length=1),
-                cache_enabled=False, TrajectoryDesignRuntime=lambda: None,
+                args=types.SimpleNamespace(rank_by="i_pTM", max_attempts=1),
+                TrajectoryDesignRuntime=lambda *a, **k: None,
                 target_settings=target, advanced_settings=advanced, filters={}, design_paths=paths,
                 mpnn_csv=str(sub_dir / "mpnn.csv"), trajectory_csv=str(sub_dir / "trajectories.csv"),
                 final_csv=str(sub_dir / "final.csv"), failure_csv=str(sub_dir / "failures.csv"),
@@ -2818,11 +2808,7 @@ for line in sys.stdin:
         tree = ast.parse(src, filename="bindcraft.py")
         start = src.index("parser = argparse.ArgumentParser")
         end = src.index("args = parser.parse_args()")
-        parser_env = {
-            "argparse": argparse,
-            "DEFAULT_TRAJECTORY_REPEATS": 5,
-            "DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS": 1,
-        }
+        parser_env = {"argparse": argparse}
         exec(compile(src[start:end], "bindcraft_parser", "exec"), parser_env)
         parser = parser_env["parser"]
 

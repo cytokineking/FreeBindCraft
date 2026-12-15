@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -257,35 +258,35 @@ class TestP1PaddedDesignEligibilityAndInputs(unittest.TestCase):
         self.assertTrue(np.isfinite(float(out_pad["helix"])))
         self.assertAlmostEqual(float(out_pad["helix"]), float(out_ex["helix"]), places=4)
 
-    def test_pad_design_auto_restricted_to_cuda_and_qualified_algorithms(self):
+    def test_pad_design_auto_enabled_for_cuda_metal_and_qualified_algorithms(self):
         rt = cdu.TrajectoryDesignRuntime(max_cached_lengths=3, length_range=(65, 150))
         with patch.dict(os.environ, {"FREEBINDCRAFT_PAD_DESIGN": "auto"}):
-            # Non-CUDA (cpu / metal) MUST stay exact in auto mode
+            # CPU stays exact in auto mode
             _, _, active_cpu = rt.resolve_design_capacity(
                 self.pdl1, "A", 65, settings=self.settings, backend="cpu", cuda_limit=1024, cuda_val_limit=1024
             )
-            _, _, active_metal = rt.resolve_design_capacity(
-                self.pdl1, "A", 65, settings=self.settings, backend="metal", cuda_limit=384, cuda_val_limit=384
-            )
             self.assertFalse(active_cpu)
-            self.assertFalse(active_metal)
 
-            # CUDA + 4stage activates in auto mode
-            _, cap_gpu, active_gpu = rt.resolve_design_capacity(
-                self.pdl1, "A", 65, settings=self.settings, backend="gpu",
-                cuda_limit=1024, cuda_val_limit=1024, effective_vram_gib=80.0,
-            )
-            self.assertTrue(active_gpu)
-            self.assertEqual(cap_gpu, 208)
+            # CUDA and Apple Silicon Metal activate in auto mode for all qualified algorithms
+            for backend_name, extra_kw in (
+                ("gpu", {"cuda_limit": 1024, "cuda_val_limit": 1024, "effective_vram_gib": 80.0}),
+                ("metal", {"cuda_limit": 406, "cuda_val_limit": 406}),
+            ):
+                for alg in ("4stage", "3stage", "2stage", "greedy"):
+                    s_alg = dict(self.settings, design_algorithm=alg)
+                    _, cap_ok, active_ok = rt.resolve_design_capacity(
+                        self.pdl1, "A", 65, settings=s_alg, backend=backend_name, **extra_kw
+                    )
+                    self.assertTrue(active_ok, f"auto mode should enable for {backend_name}/{alg}")
+                    self.assertEqual(cap_ok, 208)
 
-            # CUDA + non-4stage algorithms fail closed in auto mode
-            for alg in ("2stage", "3stage", "greedy", "mcmc"):
-                s_alt = dict(self.settings, design_algorithm=alg)
-                _, _, act_alg = rt.resolve_design_capacity(
-                    self.pdl1, "A", 65, settings=s_alt, backend="gpu",
-                    cuda_limit=1024, cuda_val_limit=1024, effective_vram_gib=80.0,
-                )
-                self.assertFalse(act_alg, f"auto mode must not auto-enable for algorithm={alg}")
+                # Experimental/unsupported algorithms (e.g. mcmc) still fail closed in auto mode
+                for bad_alg in ("mcmc", "unknown"):
+                    s_bad = dict(self.settings, design_algorithm=bad_alg)
+                    _, _, act_bad = rt.resolve_design_capacity(
+                        self.pdl1, "A", 65, settings=s_bad, backend=backend_name, **extra_kw
+                    )
+                    self.assertFalse(act_bad, f"auto mode must fail closed for {backend_name}/{bad_alg}")
 
         # Explicit FREEBINDCRAFT_PAD_DESIGN=on works on CPU (for tests) and supported algorithms
         with patch.dict(os.environ, {"FREEBINDCRAFT_PAD_DESIGN": "on"}):
@@ -294,6 +295,279 @@ class TestP1PaddedDesignEligibilityAndInputs(unittest.TestCase):
             )
             self.assertTrue(active_on)
             self.assertEqual(cap_on, 208)
+
+    def test_metal_pad_limits_clamping_and_signature_stability(self):
+        from functions import val_scan
+
+        # 1. Metal limit policy across chunked, standard unchunked (<=96 GiB / non-NAX / packed), and 128 GiB solo M5 NAX
+        self.assertEqual(
+            af2_padding.resolve_metal_pad_limits(environ={"FREEBINDCRAFT_METAL_CHUNKING": "1"}),
+            (384, None, False),
+        )
+        self.assertEqual(
+            af2_padding.resolve_metal_pad_limits(
+                environ={}, total_bytes=64 * (1024 ** 3), nax_qualified=True, co_tenants=1
+            ),
+            (406, None, True),
+        )
+        self.assertEqual(
+            af2_padding.resolve_metal_pad_limits(
+                environ={}, total_bytes=128 * (1024 ** 3), nax_qualified=False, co_tenants=1
+            ),
+            (406, None, True),
+        )
+        self.assertEqual(
+            af2_padding.resolve_metal_pad_limits(
+                environ={}, total_bytes=128 * (1024 ** 3), nax_qualified=True, co_tenants=2
+            ),
+            (406, None, True),
+        )
+        self.assertEqual(
+            af2_padding.resolve_metal_pad_limits(
+                environ={}, total_bytes=128 * (1024 ** 3), nax_qualified=True, co_tenants=1
+            ),
+            (406, 1024, False),
+        )
+
+        # 1b. Failed or unpatched Flash self-test downgrades 128 GiB M5 NAX to dense-safe (406, None, True)
+        from functions import metal_utils
+        with patch.object(
+            metal_utils,
+            "metal_effective_flash_info",
+            return_value={"nax_qualified": True, "verified": False, "active": False},
+        ):
+            self.assertEqual(
+                af2_padding.resolve_metal_pad_limits(environ={}, total_bytes=128 * (1024 ** 3), co_tenants=1),
+                (406, None, True),
+            )
+        with patch.object(
+            metal_utils,
+            "metal_effective_flash_info",
+            return_value={"nax_qualified": True, "verified": True, "active": False},
+        ):
+            self.assertEqual(
+                af2_padding.resolve_metal_pad_limits(environ={}, total_bytes=128 * (1024 ** 3), co_tenants=1),
+                (406, None, True),
+            )
+        with patch.object(
+            metal_utils,
+            "metal_effective_flash_info",
+            return_value={"nax_qualified": True, "verified": True, "active": True},
+        ):
+            self.assertEqual(
+                af2_padding.resolve_metal_pad_limits(environ={}, total_bytes=128 * (1024 ** 3), co_tenants=1),
+                (406, 1024, False),
+            )
+
+        # 2. Automatic Metal padding never inflates top bucket above max_total (matching _plan_metal_workers)
+        #    and never crosses the 406 unchunked cliff on straddling ranges!
+        self.assertEqual(
+            af2_padding.resolve_design_capacity(
+                146, min_total=140, max_total=146, slots=2,
+                cuda_limit=406, cuda_val_limit=406,
+                upper_limit=1024, disallow_above_limit=False,
+                mode="auto", backend="metal",
+            ),
+            (146, True),
+        )
+        for nax_hi in (None, 1024):
+            disallow = nax_hi is None
+            self.assertEqual(
+                af2_padding.resolve_design_capacity(
+                    404, min_total=350, max_total=404, slots=2,
+                    cuda_limit=406, cuda_val_limit=406,
+                    upper_limit=nax_hi, disallow_above_limit=disallow,
+                    mode="auto", backend="metal",
+                ),
+                (404, True),
+            )
+            self.assertEqual(
+                af2_padding.resolve_design_capacity(
+                    404, min_total=350, max_total=420, slots=3,
+                    cuda_limit=406, cuda_val_limit=406,
+                    upper_limit=nax_hi, disallow_above_limit=disallow,
+                    mode="auto", backend="metal",
+                ),
+                (406, True),
+            )
+            self.assertEqual(
+                af2_padding.resolve_validation_capacity(
+                    404, min_total=350, max_total=420, slots=3,
+                    cuda_limit=406, upper_limit=nax_hi, disallow_above_limit=disallow,
+                    mode="auto", backend="metal",
+                ),
+                (406, True),
+            )
+        # Symmetric singleton lower partition stays exact unpadded (lo == limit)
+        self.assertEqual(
+            af2_padding.resolve_design_capacity(
+                406, min_total=406, max_total=450, slots=3,
+                cuda_limit=406, cuda_val_limit=406,
+                upper_limit=1024, disallow_above_limit=False,
+                mode="auto", backend="metal",
+            ),
+            (406, False),
+        )
+
+        # 3. Standard unchunked Metal never inflates > 406; solo 128 GiB M5 NAX pads 407..1024 and never inflates > 1024
+        self.assertEqual(
+            af2_padding.resolve_design_capacity(
+                410, min_total=380, max_total=430, slots=3,
+                cuda_limit=406, cuda_val_limit=406,
+                upper_limit=None, disallow_above_limit=True,
+                mode="auto", backend="metal",
+            ),
+            (410, False),
+        )
+        cap_nax_mid, act_nax_mid = af2_padding.resolve_design_capacity(
+            450, min_total=380, max_total=500, slots=3,
+            cuda_limit=406, cuda_val_limit=406,
+            upper_limit=1024, disallow_above_limit=False,
+            mode="auto", backend="metal",
+        )
+        self.assertTrue(act_nax_mid)
+        self.assertGreater(cap_nax_mid, 406)
+        self.assertLessEqual(cap_nax_mid, 1024)
+        self.assertEqual(
+            af2_padding.resolve_design_capacity(
+                1020, min_total=950, max_total=1040, slots=3,
+                cuda_limit=406, cuda_val_limit=406,
+                upper_limit=1024, disallow_above_limit=False,
+                mode="auto", backend="metal",
+            ),
+            (1024, True),
+        )
+        self.assertEqual(
+            af2_padding.resolve_design_capacity(
+                1025, min_total=950, max_total=1040, slots=3,
+                cuda_limit=406, cuda_val_limit=406,
+                upper_limit=1024, disallow_above_limit=False,
+                mode="auto", backend="metal",
+            ),
+            (1025, False),
+        )
+
+        # 4. Chunked Metal partitions cleanly around 384 (<=384 unchunked, >384 chunked)
+        self.assertEqual(
+            af2_padding.resolve_design_capacity(
+                380, min_total=350, max_total=404, slots=2,
+                cuda_limit=384, cuda_val_limit=384,
+                upper_limit=None, disallow_above_limit=False,
+                mode="auto", backend="metal",
+            ),
+            (384, True),
+        )
+        self.assertEqual(
+            af2_padding.resolve_design_capacity(
+                404, min_total=350, max_total=420, slots=2,
+                cuda_limit=384, cuda_val_limit=384,
+                upper_limit=None, disallow_above_limit=False,
+                mode="auto", backend="metal",
+            ),
+            (420, True),
+        )
+
+        # 4b. Multi-slot TrajectoryDesignRuntime retains both padded and exact entries across 406 boundary
+        #     without invalidating the LRU cache when padded_active flips!
+        built_models = []
+
+        class _StubDesignModel:
+            def __init__(self):
+                self._args = {"recycle_mode": "last"}
+                self._model = {"params": {}}
+                self._model_params = {}
+                self.opt = {"weights": {}, "con": {}, "i_con": {}, "soft": 0.0, "hard": 0.0, "temp": 1.0}
+                self._opt = {"weights": {}, "con": {}, "i_con": {}, "soft": 0.0, "hard": 0.0, "temp": 1.0}
+                self._inputs = {}
+                self._tmp = {}
+                self.aux = {}
+                self._callbacks = {"model": {"loss": []}, "design": {"pre": [], "post": []}}
+                self._target_len = 300
+                self._lengths = [300, 75]
+                built_models.append(self)
+
+            def prep_inputs(self, **kw):
+                self._prep_kw = kw
+                self._lengths = [300, int(kw.get("binder_len", 75))]
+
+            def restart(self, **kw):
+                pass
+
+            def set_opt(self, *a, **kw):
+                pass
+
+            def set_weights(self, **kw):
+                pass
+
+        settings_stub = {
+            "af_params_dir": "params",
+            "use_multimer_design": True,
+            "num_recycles_design": 1,
+            "use_rg_loss": False,
+            "use_i_ptm_loss": False,
+            "use_termini_distance_loss": False,
+            "omit_AAs": "",
+            "rm_template_seq_design": False,
+            "rm_template_sc_design": False,
+            "design_algorithm": "4stage",
+            "weights_con_intra": 1.0,
+            "weights_con_inter": 1.0,
+            "intra_contact_distance": 14.0,
+            "inter_contact_distance": 20.0,
+            "intra_contact_number": 2,
+            "inter_contact_number": 2,
+            "weights_pae_intra": 0.4,
+            "weights_pae_inter": 0.1,
+            "weights_plddt": 0.1,
+            "weights_helicity": 0.0,
+            "weights_rg": 0.0,
+            "weights_iptm": 0.0,
+            "weights_termini_distance": 0.0,
+            "weights_nres_helix": 0.0,
+        }
+        rt_mix = cdu.TrajectoryDesignRuntime(max_cached_lengths=3, length_range=(75, 107))
+        with patch.object(cdu.jax, "default_backend", return_value="metal"), \
+             patch.object(cdu, "_install_colabdesign_runtime_optimizations", return_value=None), \
+             patch.object(cdu, "_target_pdb_key", return_value="stub_target_300"), \
+             patch.object(af2_padding, "count_target_residues", return_value=300), \
+             patch.object(af2_padding, "resolve_metal_pad_limits", return_value=(406, None, True)), \
+             patch.object(af2_padding, "install_padded_design_model", return_value=None), \
+             patch.object(af2_padding, "validate_padded_design_callbacks", return_value=(True, "ok")), \
+             patch.object(af2_padding, "configure_padded_design_length", return_value=None), \
+             patch.object(runtime_lifecycle, "release_transient_buffers", return_value=None), \
+             patch.object(cdu, "mk_afdesign_model", side_effect=lambda **kw: _StubDesignModel()):
+            rt_mix.prepare("t.pdb", "A", None, 75, 1, 0.0, settings_stub)   # total=375 -> padded
+            self.assertTrue(rt_mix.last_prepare_padded)
+            self.assertTrue(rt_mix.last_prepare_fresh)
+            rt_mix.prepare("t.pdb", "A", None, 107, 2, 0.0, settings_stub)  # total=407 -> exact (>406)
+            self.assertFalse(rt_mix.last_prepare_padded)
+            self.assertTrue(rt_mix.last_prepare_fresh)
+            self.assertEqual(len(rt_mix._length_cache), 2)
+            # Returning to total=375 MUST hit the cached padded model (no LRU wipe!)
+            rt_mix.prepare("t.pdb", "A", None, 75, 3, 0.0, settings_stub)
+            self.assertTrue(rt_mix.last_prepare_padded)
+            self.assertFalse(rt_mix.last_prepare_fresh)
+            self.assertEqual(len(built_models), 2)
+
+        # 5. runtime_lifecycle Metal limit resolver stays aligned with resolve_metal_pad_limits()
+        with patch.dict(os.environ, {"FREEBINDCRAFT_METAL_CHUNKING": "0"}):
+            self.assertEqual(runtime_lifecycle._resolve_val_cuda_limit(backend="metal"), 406)
+        with patch.dict(os.environ, {"FREEBINDCRAFT_METAL_CHUNKING": "1"}):
+            self.assertEqual(runtime_lifecycle._resolve_val_cuda_limit(backend="metal"), 384)
+
+        # 6. Regression: Metal validation & design policy signatures MUST NOT drift after cuda_utils is loaded!
+        import functions.cuda_utils as _loaded_cuda_utils
+
+        with patch.dict(sys.modules, {"functions.cuda_utils": None}):
+            sig_val_before = val_scan.resolve_validation_policy_signature(self.settings, backend="metal")
+            sig_des_before = val_scan.resolve_design_graph_policy_signature(backend="metal")
+        with patch.dict(sys.modules, {"functions.cuda_utils": _loaded_cuda_utils}):
+            sig_val_after = val_scan.resolve_validation_policy_signature(self.settings, backend="metal")
+            sig_des_after = val_scan.resolve_design_graph_policy_signature(backend="metal")
+        self.assertEqual(sig_val_before, sig_val_after)
+        self.assertEqual(sig_des_before, sig_des_after)
+        self.assertEqual(sig_val_after[-2:], ("stock", "off"))
+        self.assertEqual(sig_des_after[-2:], ("stock", "off"))
 
 
 class TestP1UnifiedSlotAndCapacityResolver(unittest.TestCase):
@@ -381,7 +655,6 @@ class TestP1UnifiedSlotAndCapacityResolver(unittest.TestCase):
             total_gb=12.0,
             card_meta={"cc_major": 8, "sm_count": 48, "has_cueq_pkg": True, "compute_mode": 0},
             fast_kernels_enabled=True,
-            trajectory_cache=True,
             cache_slots=2,
             has_telemetry=True,
             environ={"BINDCRAFT_CUDA_MPS_ACTIVE": "0"},

@@ -14,9 +14,6 @@
 | `--trajectory-relax-backend ENGINE` | Same as `--relax-backend` | Optional trajectory-stage-only relaxation override (`omm-cuda` accelerates trajectory clash-relaxation 25–58× while preserving `tmol` `beta_nov16` MPNN scoring). |
 | `--no-pyrosetta` | Off | Exclude PyRosetta. Conflicts with explicit pyrosetta. |
 | `--max-attempts N` | Unbounded per invocation | Positive number of new trajectories, subject to campaign limits. |
-| `--trajectory-cache`, `--no-trajectory-cache` | Advanced `trajectory_cache`, default true | Reuse exact-length compiled runtimes across length blocks; `--no-trajectory-cache` selects random-length sampling while shared AF2 parameter, optimizer, and MPNN caches remain active. |
-| `--attempts-per-length N` | 5 | Attempt limit per cached length visit. |
-| `--accepted-per-length N` | 1 | Accepted-design target per visit. |
 | `--seed N` | Unset | Seed trajectory sampling. |
 | `--verbose` | Off | Detailed timing and progress. |
 | `--debug-pdbs` | Off | Save OpenMM intermediate structures. |
@@ -35,6 +32,8 @@
 | `--finalize-only` | Off | Rank existing accepted designs strictly on CPU and network-free; with `--rank-by mol1`, re-gates and ranks existing `Mol1/mol1_scores.csv` rows without calling `cf-af3` or the MSA server (use `extras/rescore_accepted_with_mol1.py` to generate or replace predictions). |
 | `--warmup-only` | Off | Single-process persistent XLA cache warmup for configured design, validation, and base target-fixed MPNN shapes; requires persistent caching enabled and exits non-zero if any requested role fails to persist (when `mpnn_fix_interface=true` without static-mask MPNN, trajectories with distinct interface-residue counts still compile lazily). |
 | `--no-fast-kernels` | Off | Select stock CUDA/Metal operations. |
+
+Deprecated flags `--trajectory-cache`, `--no-trajectory-cache`, `--attempts-per-length`, `--accepted-per-length`, and `advanced.trajectory_cache` are ignored (resident runtimes are always on and lengths are sampled uniformly per trajectory).
 
 ## Worker options
 
@@ -88,7 +87,7 @@
 | `FREEBINDCRAFT_ASYNC_TMOL_MPS_OFFLOAD` | `auto` | Control `tmol` MPS offload during Apple Silicon async overlap (`auto`, `1`, or `0` for CPU-only). |
 | `FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE` | 8 on >= 80 GiB CUDA; 4 on Apple Silicon or 40–<80 GiB CUDA; 2 on < 40 GiB CUDA | Bounded PoseStack chunk size for batched `tmol` relaxation. |
 | `FREEBINDCRAFT_SCORE_ALT_THREADS` | Auto | Parallel FreeSASA/DSSP/SC thread count during batched interface scoring. |
-| `FREEBINDCRAFT_PAD_DESIGN` | `auto` (CUDA-only, `4stage` protocol, when `distinct_lengths > slots`; off for fixed lengths and incompatible modes such as `fix_pos`, `redesign`, `use_mlm`, `num_seq != 1`, `debug`, or `backprop`/`add_prev`) | Adaptive length padding during AF2 design to reuse compiled shapes across nearby binder lengths (`auto`, `on`, or `off`). |
+| `FREEBINDCRAFT_PAD_DESIGN` | `auto` (CUDA and Apple Silicon Metal, `4stage`/`3stage`/`2stage`/`greedy` protocols, when `distinct_lengths > slots`; off for fixed lengths and incompatible modes such as `mcmc`, `fix_pos`, `redesign`, `use_mlm`, `num_seq != 1`, `debug`, or `backprop`/`add_prev`) | Adaptive length padding during AF2 design to reuse compiled shapes across nearby binder lengths (`auto`, `on`, or `off`). |
 | `FREEBINDCRAFT_PAD_VALIDATION` | `auto` (independently planned when `distinct_lengths > slots`; off for fixed lengths) | Adaptive length padding during AF2 complex/binder validation (`auto`, `on`, or `off`). |
 | `FREEBINDCRAFT_PAD_MPNN` | `off` (opt-in) | Optional length padding for ProteinMPNN sequence generation (`off`, `auto`, or `on`). |
 | `FREEBINDCRAFT_AF2_GRAPH_PATCHES` | 1 (off under `--no-fast-kernels`) | Master toggle for shared pure-JAX AF2 graph patches (`extra_msa_skip`, `fast_opm`, and `skip_dead_dropout`). |
@@ -190,7 +189,6 @@
 | `Mol1/msas/` | Cached target-only `.a3m` alignments (one batched API ticket across unique target chains `>= 15 aa`; chains `< 15 aa` stored single-sequence) |
 | `.campaign_state.json`, `.mpnn_sequences.json` | Campaign ledger and in-flight sequence claims |
 | `.campaign_state.lock`, `.campaign_owner.lock`, `.finalize.lock`, `.mpnn_sequences.lock` | State, owner, ranking and sequence synchronization |
-| `.trajectory-schedule.json`, `.trajectory-schedule.worker<ID>.json` | Cached-length schedule checkpoints |
 | `telemetry/<invocation_id>/*.jsonl` | Per-process coordinator, worker and device telemetry. Under `trajectory` events, `sub_stages.mpnn_tmol_async_wait_s` records foreground critical-path wait on async `tmol` joins (disjoint from `mpnn_relax_s` / `mpnn_score_s`), while `async_work.tmol_relax_bg_s` and `async_work.tmol_score_bg_s` report overlapped background durations separately so foreground wall time is never double-counted. |
 
 ## Utilities

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
 # Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
 
-"""Unit tests for adaptive single-JIT padded validation, Belady eviction, MPNN RNG fix, and bucketing."""
+"""Unit tests for adaptive single-JIT padded validation, role slots, MPNN RNG fix, and bucketing."""
 from __future__ import annotations
 
 import gc
@@ -29,7 +29,6 @@ from functions import (
     telemetry_utils,
     val_scan,
 )
-from functions.trajectory_scheduler import TrajectoryLengthScheduler as Scheduler
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -83,38 +82,7 @@ class TestAdaptivePaddingPolicy(unittest.TestCase):
         self.assertEqual(af2_padding.compute_chain_sentinel(np.array([0, 300])), 301)
 
 
-class TestBeladyEvictionAndRoleSlots(unittest.TestCase):
-    def test_preview_matches_restored_worker_and_never_mutates_state(self):
-        for upper, workers, worker in [(73, 1, None), (89, 2, 1), (149, 4, 3)]:
-            options = dict(worker_count=workers, worker_id=worker)
-            scheduler = Scheduler(70, upper, 100, **options)
-            resident = []
-            for _ in range(40):
-                length = scheduler.next_length(100)
-                scheduler.record(0)
-                state = scheduler.to_state()
-                restored = Scheduler.from_state(state, 70, upper, **options)
-                if length in resident:
-                    resident.remove(length)
-                elif len(resident) == 3:
-                    next_visits = scheduler.preview_lengths(8)
-                    victim = max(resident, key=lambda n: next_visits.index(n) if n in next_visits else 8)
-                    self.assertEqual(restored.eviction_candidate(resident), victim)
-                    self.assertEqual(restored.to_state(), state)
-                    resident.remove(victim)
-                resident.append(length)
-                scheduler.record(1)
-
-    def test_no_preview_work_for_unreachable_oldest_entry(self):
-        scheduler = Scheduler(65, 150, 100)
-        recent = []
-        for _ in range(3):
-            recent.append(scheduler.next_length(100))
-            scheduler.record(1)
-        scheduler.next_length(100)
-        with patch.object(scheduler, "preview_lengths", side_effect=AssertionError):
-            self.assertEqual(scheduler.eviction_candidate(recent), recent[0])
-
+class TestRoleSlotsAndGcRetirement(unittest.TestCase):
     def test_role_override_precedence_and_gc_retirement(self):
         self.assertEqual(lifecycle.runtime_role_slots(2, env={}), (2, 2, 2))
         with patch.dict(os.environ, {
@@ -630,6 +598,22 @@ class TestConcurrencyAndCacheProvenanceFixes(unittest.TestCase):
         t3.design_cache_hit = False
         t3.record_design_residency(seen, adopted=False, cache_enabled=True)
         self.assertEqual(t3.design_residency, "reentry")
+
+        # Padded bucket re-entry tracks bucket capacity rather than exact binder length
+        pad_seen = set()
+        p1 = telemetry_utils.TrajectoryTelemetry(attempt_index=1)
+        p1.L_binder = 60
+        p1.design_padded_capacity = 208
+        p1.design_cache_hit = False
+        p1.record_design_residency(pad_seen)
+        self.assertEqual(p1.design_residency, "first_use")
+
+        p2 = telemetry_utils.TrajectoryTelemetry(attempt_index=2)
+        p2.L_binder = 58
+        p2.design_padded_capacity = 208
+        p2.design_cache_hit = False
+        p2.record_design_residency(pad_seen)
+        self.assertEqual(p2.design_residency, "reentry")
 
 
 if __name__ == "__main__":

@@ -31,8 +31,8 @@ license ([license summary](#citations-and-license) · [full license](LICENSE)).
 ## Benchmarks
 
 Fixed-workload throughput (`v1.0.7 → v2.3.0`) on RTX PRO 6000 and live complex-size
-limits across 16–96 GB NVIDIA GPUs (the core BindCraft design algorithm is unchanged in
-`v2.4.0`):
+limits across 16–96 GB NVIDIA GPUs (the core BindCraft design algorithm and fixed-length
+benchmarks are unchanged in `v2.4.0`–`v2.5.0`):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="performance_data/figures/freebindcraft_hero_dark.svg" />
@@ -49,7 +49,32 @@ respectively. Benchmarks disable acceptance filters (`no_filters.json`) to measu
 work per trajectory; full paired tables, multi-GPU ladders, hardware caveats, and Apple
 Silicon data are in [benchmark methods and campaign data](performance_data/README.md).
 
-## What's new in v2.4.0
+## What's new in v2.5.0
+
+Adaptive length padding across Apple Silicon Metal and peptide/multi-stage protocols, plus
+simpler always-on resident runtimes with uniform length sampling:
+
+- **Adaptive single-JIT length padding on Apple Silicon Metal and peptide / multi-stage protocols (`FREEBINDCRAFT_PAD_DESIGN=auto`).**
+  Extends automatic padded design beyond CUDA `4stage` to Apple Silicon Metal and
+  `3stage` (peptide), `2stage`, and `greedy` protocols. Automatically respects Metal's
+  unchunked (`406` aa, or `1,024` aa on verified solo `≥ 128 GB` M5 NAX) and chunked
+  (`384` aa) boundaries without inflating buckets past the target's configured max length,
+  while writing saved structures with exact requested residue counts.
+- **Always-on resident runtimes, uniform length sampling, and unconditional cross-trajectory `tmol` overlap.**
+  Removes the obsolete length-block scheduler (`.trajectory-schedule*.json`, worker bin
+  partitioning, and predictive eviction) in favor of always-on bounded-LRU design and
+  validation runtimes with uniform per-trajectory binder length sampling and unconditional
+  cross-trajectory `tmol` overlap across variable-length sweeps (legacy `--trajectory-cache`,
+  `--attempts-per-length`, and `--accepted-per-length` flags are ignored with a
+  brief note for script compatibility).
+- **Metal & multi-slot cache hardening.** Fixes a Metal LayerNorm policy signature drift
+  that caused validation/design cache misses after trajectory 1, keeps padded and exact
+  entries resident together in multi-slot LRU caches when ranges straddle unpadded limits,
+  and fixes a backend-hint mismatch in CUDA expanded-tier slot resolution.
+
+<a id="whats-new-in-v240"></a>
+<details>
+<summary>Previous release: What's new in v2.4.0</summary>
 
 Optional orthogonal structure validation and pose-gated ranking with
 [Mol-1](https://github.com/molence/Mol-1) (core BindCraft behavior and benchmarks are
@@ -79,6 +104,8 @@ bash extras/install_colabfold_af3.sh                # one-time build of cf-af3 +
 python bindcraft.py -s settings_target/my_target.json --mol1
 python3 extras/rescore_accepted_with_mol1.py runs/my_run --settings settings_target/my_target.json --top 20
 ```
+
+</details>
 
 <a id="whats-new-in-v230"></a>
 <details>

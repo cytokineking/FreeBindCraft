@@ -23,9 +23,7 @@ jobs:
             tests/test_multi_gpu_campaign.py \
             tests/test_repo_contracts.py \
             tests/test_trajectory_cli.py \
-            tests/test_trajectory_driver_state.py \
-            tests/test_trajectory_schedule_checkpoint.py \
-            tests/test_trajectory_scheduler.py
+            tests/test_trajectory_driver_state.py
 
   extras-and-bio-unit-tests:
     runs-on: ubuntu-latest

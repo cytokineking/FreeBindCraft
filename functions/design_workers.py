@@ -1090,7 +1090,6 @@ def estimate_design_bfc_memory_gb(
     residue_count: int,
     *,
     kernel_mode: str | None = None,
-    trajectory_cache: bool = False,
     cache_slots: int = 1,
 ) -> float:
     """Estimate per-worker JAX BFC VRAM working-set requirement in GiB.
@@ -1108,7 +1107,7 @@ def estimate_design_bfc_memory_gb(
             DESIGN_MODEL_RESIDENT_GB
             + DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR * (n ** 2) / 1e9
         )
-    if trajectory_cache and int(cache_slots) > 1:
+    if int(cache_slots) > 1:
         extra_slots = int(cache_slots) - 1
         bfc += 0.25 * extra_slots * max(1.0, (n / 406.0) ** 2)
     return float(bfc)
@@ -1119,7 +1118,6 @@ def estimate_design_memory_gb(
     backend: str | None = None,
     *,
     kernel_mode: str | None = None,
-    trajectory_cache: bool = False,
     cache_slots: int = 1,
     relax_backend: str | None = None,
     trajectory_relax_backend: str | None = None,
@@ -1128,7 +1126,6 @@ def estimate_design_memory_gb(
     bfc = estimate_design_bfc_memory_gb(
         residue_count,
         kernel_mode=kernel_mode,
-        trajectory_cache=trajectory_cache,
         cache_slots=cache_slots,
     )
     return bfc + estimate_non_jax_gpu_reserve_gb(
@@ -1726,7 +1723,6 @@ def choose_cuda_workers_for_card(
     host_ceiling: int | None = None,
     cpu_ceiling: int | None = None,
     fast_kernels_enabled: bool = True,
-    trajectory_cache: bool = False,
     cache_slots: int = 1,
     mps_active: bool = False,
     has_telemetry: bool | None = None,
@@ -1874,7 +1870,6 @@ def choose_cuda_workers_for_card(
             host_ceiling=host_ceiling,
             cpu_ceiling=cpu_ceiling,
             fast_kernels_enabled=fast_kernels_enabled,
-            trajectory_cache=trajectory_cache,
             cache_slots=cache_slots,
             mps_active=True,
             has_telemetry=has_telemetry,
@@ -1925,7 +1920,6 @@ def choose_cuda_workers_for_card(
         estimate_design_bfc_memory_gb(
             residue_count,
             kernel_mode=kernel_mode,
-            trajectory_cache=trajectory_cache,
             cache_slots=cache_slots,
         )
         if residue_count
@@ -1962,7 +1956,6 @@ def choose_cuda_workers_for_card(
             estimate_design_bfc_memory_gb(
                 residue_count,
                 kernel_mode=kernel_mode,
-                trajectory_cache=trajectory_cache,
                 cache_slots=eff_slots_k,
             )
             if residue_count
@@ -2104,7 +2097,6 @@ def design_workers_per_gpu(
     binder_length_max: int | None = None,
     card_meta: dict | None = None,
     fast_kernels_enabled: bool = True,
-    trajectory_cache: bool = False,
     cache_slots: int = 1,
 ) -> int:
     """Backward-compatible entry returning the planned worker count for a single CUDA GPU."""
@@ -2120,7 +2112,6 @@ def design_workers_per_gpu(
         binder_length_max=binder_length_max,
         card_meta=card_meta,
         fast_kernels_enabled=fast_kernels_enabled,
-        trajectory_cache=trajectory_cache,
         cache_slots=cache_slots,
     )
     return workers
@@ -2395,7 +2386,6 @@ def plan_design_workers(
     trajectory_budget: int | None = None,
     backend: str | None = None,
     fast_kernels_enabled: bool = True,
-    trajectory_cache: bool = False,
     cache_slots: int = 1,
     return_unbounded_count: bool = False,
     relax_backend: str | None = None,
@@ -2462,7 +2452,6 @@ def plan_design_workers(
             host_ceiling=host_ceiling if packing else None,
             cpu_ceiling=cpu_ceiling if packing else None,
             fast_kernels_enabled=fast_kernels_enabled,
-            trajectory_cache=trajectory_cache,
             cache_slots=cache_slots,
             mps_active=(gpu in mps_covered_gpus),
             has_telemetry=has_tel,
@@ -2528,7 +2517,6 @@ def plan_design_workers(
                 host_ceiling=host_ceiling if packing else None,
                 cpu_ceiling=cpu_ceiling if packing else None,
                 fast_kernels_enabled=fast_kernels_enabled,
-                trajectory_cache=trajectory_cache,
                 cache_slots=cache_slots,
                 mps_active=True,
                 has_telemetry=has_tel_h,
@@ -2852,11 +2840,6 @@ def apply_single_worker_memory_env(
     set_xla_mem_fraction_env(env, frac)
     _apply_planned_cuda_caps(env, planned_worker)
     return {"applied": True, "platform": "cuda", "cap": cap, "memory_fraction": frac}
-
-
-def compute_scheduler_bin_count(min_length: int, max_length: int, target_designs: int, worker_count: int) -> int:
-    span = max(1, int(max_length) - int(min_length) + 1)
-    return min(4, span, max(1, int(target_designs), int(worker_count)))
 
 
 def worker_stop_reason(exit_code: int) -> str:

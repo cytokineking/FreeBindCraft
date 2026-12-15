@@ -98,11 +98,7 @@ def _ca_rmsd(ref_pdb: Path, test_pdb: Path) -> float:
 
 class TmolBackendCliAndRoutingTests(unittest.TestCase):
     def parse_cli(self, *arguments):
-        env = {
-            "argparse": argparse,
-            "DEFAULT_TRAJECTORY_REPEATS": 5,
-            "DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS": 1,
-        }
+        env = {"argparse": argparse}
         with patch.object(sys, "argv", ["bindcraft.py", *arguments]):
             exec(_CLI_PARSER, env)
         return env["args"]

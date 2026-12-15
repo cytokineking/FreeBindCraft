@@ -425,21 +425,24 @@ class TrajectoryTelemetry:
         }
         self.memory: dict[str, Any] = {}
 
-    def record_design_residency(self, seen_lengths, *, adopted, cache_enabled):
-        """Distinguish a return after retirement from a worker's first use.
+    def record_design_residency(self, seen_lengths, *, adopted: bool = False, cache_enabled: bool = True):
+        """Distinguish a return after eviction from a worker's first compilation of a shape/bucket.
 
-        These labels describe the live model only. They make no assumptions
-        about executable, autotune or disk-cache hits.
+        These labels describe the live resident model only (not executable/disk-cache hits).
         """
+        del adopted, cache_enabled
         if self.L_binder is None or self.design_cache_hit is None:
             return
-        if not cache_enabled:
-            self.design_residency = "uncached"
-        elif self.design_cache_hit:
-            self.design_residency = "adopted" if adopted else "resident"
+        shape_key = (
+            ("pad", int(self.design_padded_capacity))
+            if self.design_padded_capacity is not None
+            else int(self.L_binder)
+        )
+        if self.design_cache_hit:
+            self.design_residency = "resident"
         else:
-            self.design_residency = "reentry" if self.L_binder in seen_lengths else "first_use"
-        seen_lengths.add(self.L_binder)
+            self.design_residency = "reentry" if shape_key in seen_lengths else "first_use"
+        seen_lengths.add(shape_key)
 
     def set_active_stage(self, stage_key: str) -> None:
         self._active_stage = str(stage_key)

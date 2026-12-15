@@ -54,8 +54,7 @@ class AppleLauncherTests(unittest.TestCase):
 
     def test_defaults_opt_out_precedence_and_forwarding(self):
         forwarded = ['--settings', 'path with spaces/target.json', '--seed', '42',
-                     '--trajectory-cache', '--attempts-per-length', '12',
-                     '--accepted-per-length', '3']
+                     '--max-attempts', '12', '--rank-by', 'ipSAE']
         cases = [
             # Arguments, inherited setting, PyRosetta availability, expected setting.
             ([], None, True, None),

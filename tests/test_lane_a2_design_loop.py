@@ -1244,7 +1244,7 @@ class TestVectorizedIpsaeAndDefaultOffMediaContracts(unittest.TestCase):
         )
 
         def _parse(*cli_args):
-            env = {"argparse": argparse, "DEFAULT_TRAJECTORY_REPEATS": 5, "DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS": 1}
+            env = {"argparse": argparse}
             with patch.object(sys, "argv", ["bindcraft.py", *cli_args]), contextlib.redirect_stderr(io.StringIO()):
                 exec(parser_code, env)
             return env["args"]

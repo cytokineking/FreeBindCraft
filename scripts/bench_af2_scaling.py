@@ -375,7 +375,6 @@ def _base_advanced_settings(schedule: tuple[int, int, int, int]) -> dict[str, An
         "save_trajectory_pickle": False,
         "zip_animations": False,
         "zip_plots": False,
-        "trajectory_cache": True,
         "af_params_dir": str(ROOT / "params"),
     })
     return adv
@@ -989,7 +988,6 @@ def _plan_worker_envs(
             trajectory_budget=None,
             backend=backend,
             fast_kernels_enabled=True,
-            trajectory_cache=True,
             cache_slots=1,
             return_unbounded_count=True,
         )

@@ -523,8 +523,50 @@ def _default_runtime_role_slots():
     return runtime_lifecycle.runtime_role_slots(_default_runtime_cache_len_slots())
 
 
+def _resolve_backend_pad_limits(
+    backend=None,
+    *,
+    validation_only: bool = False,
+    cuda_limit=None,
+    cuda_val_limit=None,
+    upper_limit=None,
+    disallow_above_limit=None,
+):
+    """Resolve ``(backend, grad_or_val_limit, val_limit, upper_limit, disallow_above)`` once."""
+    from . import af2_padding
+
+    if backend is None:
+        try:
+            eff_backend = str(jax.default_backend()).lower()
+        except Exception:
+            eff_backend = "cpu"
+    else:
+        eff_backend = str(backend).lower()
+
+    eff_upper = upper_limit
+    eff_disallow = disallow_above_limit
+    if eff_backend == "metal":
+        m_lim, m_up, m_disallow = af2_padding.resolve_metal_pad_limits()
+        lim = m_lim if cuda_limit is None else cuda_limit
+        vlim = lim if validation_only else (m_lim if cuda_val_limit is None else cuda_val_limit)
+        if int(lim) == m_lim and int(vlim) == m_lim:
+            if eff_upper is None:
+                eff_upper = m_up
+            if eff_disallow is None:
+                eff_disallow = m_disallow
+        return eff_backend, lim, vlim, eff_upper, eff_disallow
+
+    if validation_only:
+        lim = _cuda_subbatch_threshold(validation_only=True) if cuda_limit is None else cuda_limit
+        return eff_backend, lim, lim, eff_upper, eff_disallow
+
+    lim = _cuda_subbatch_threshold(validation_only=False) if cuda_limit is None else cuda_limit
+    vlim = _cuda_subbatch_threshold(validation_only=True) if cuda_val_limit is None else cuda_val_limit
+    return eff_backend, lim, vlim, eff_upper, eff_disallow
+
+
 class TrajectoryDesignRuntime:
-    """Exact-length and adaptive padded design runtimes with bounded, optionally schedule-aware eviction."""
+    """Exact-length and adaptive padded design runtimes with bounded LRU eviction."""
 
     def __init__(self, max_cached_lengths=None, *, length_range=None):
         from . import af2_padding
@@ -548,7 +590,6 @@ class TrajectoryDesignRuntime:
         )
         self._target_len_cache = {}
         self._length_cache = OrderedDict()
-        self.eviction_candidate = None
 
     def configure_length_range(self, min_length, max_length=None):
         """Set inclusive campaign binder length range ``(min_len, max_len)`` for adaptive design padding."""
@@ -581,16 +622,8 @@ class TrajectoryDesignRuntime:
         return None
 
     def _default_cuda_limits(self):
-        try:
-            backend = jax.default_backend()
-        except Exception:
-            backend = "cpu"
-        if backend == "metal":
-            return 384, 384
-        return (
-            _cuda_subbatch_threshold(validation_only=False),
-            _cuda_subbatch_threshold(validation_only=True),
-        )
+        _, lim, vlim, _, _ = _resolve_backend_pad_limits(validation_only=False)
+        return lim, vlim
 
     def resolve_design_capacity(
         self,
@@ -604,6 +637,8 @@ class TrajectoryDesignRuntime:
         target_key=None,
         backend=None,
         effective_vram_gib=None,
+        upper_limit=None,
+        disallow_above_limit=None,
     ):
         """Return ``(target_len, capacity_or_length, padded_active)`` for AF2 binder design."""
         from . import af2_padding
@@ -619,7 +654,7 @@ class TrajectoryDesignRuntime:
                 eff_backend = "cpu"
         else:
             eff_backend = str(backend).lower()
-        if mode == "auto" and eff_backend not in ("gpu", "cuda"):
+        if mode == "auto" and eff_backend not in af2_padding._AUTO_PAD_DESIGN_BACKENDS:
             return None, length_i, False
         ok_cfg, _ = af2_padding.can_pad_design_settings(
             settings, mode=mode, backend=eff_backend
@@ -632,12 +667,14 @@ class TrajectoryDesignRuntime:
         t_len = self._get_target_len(starting_pdb, chain, target_key=target_key)
         if t_len is None:
             return None, length_i, False
-        if cuda_limit is None or cuda_val_limit is None:
-            def_grad, def_val = self._default_cuda_limits()
-            if cuda_limit is None:
-                cuda_limit = def_grad
-            if cuda_val_limit is None:
-                cuda_val_limit = def_val
+        eff_backend, cuda_limit, cuda_val_limit, eff_upper, eff_disallow_above = _resolve_backend_pad_limits(
+            eff_backend,
+            validation_only=False,
+            cuda_limit=cuda_limit,
+            cuda_val_limit=cuda_val_limit,
+            upper_limit=upper_limit,
+            disallow_above_limit=disallow_above_limit,
+        )
         min_tot = (t_len + lrange[0]) if lrange is not None else None
         max_tot = (t_len + lrange[1]) if lrange is not None else None
         eff_vram = effective_vram_gib
@@ -670,6 +707,8 @@ class TrajectoryDesignRuntime:
             mode=mode,
             backend=eff_backend,
             effective_vram_gib=eff_vram,
+            upper_limit=eff_upper,
+            disallow_above_limit=eff_disallow_above,
         )
         return t_len, cap, active
 
@@ -690,20 +729,13 @@ class TrajectoryDesignRuntime:
         return pad_key in self._length_cache or pad_key in self.lengths
 
     def _make_room(self, *, target_slots=None, keep_length=None):
-        """Evict the schedule-furthest (or LRU) cached design length/bucket when full."""
+        """Evict the least-recently-used cached design length/bucket when full."""
         limit = self.max_cached_lengths if target_slots is None else max(1, int(target_slots))
         while len(self._length_cache) >= limit:
             candidates = [k for k in self._length_cache if k != keep_length]
             if not candidates:
                 break
             victim = candidates[0]
-            if self.eviction_candidate is not None and all(isinstance(k, int) for k in candidates):
-                try:
-                    selected = self.eviction_candidate(tuple(candidates))
-                    if selected in candidates:
-                        victim = selected
-                except Exception as exc:
-                    warnings.warn(f"Length preview failed, falling back to LRU: {exc}", RuntimeWarning)
             model = self._length_cache.pop(victim)[0]
             self.lengths.discard(victim)
             if self.model is model:
@@ -853,8 +885,9 @@ class TrajectoryDesignRuntime:
         _install_colabdesign_runtime_optimizations()
         cdu_mod = sys.modules.get(__name__)
         backend = jax.default_backend()
-        cuda_limit = _cuda_subbatch_threshold(validation_only=False) if backend != "metal" else 384
-        cuda_val_limit = _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
+        _, cuda_limit, cuda_val_limit, metal_upper, metal_disallow = _resolve_backend_pad_limits(
+            backend, validation_only=False
+        )
         target = _target_pdb_key(starting_pdb)
         length_i = int(length)
         t_len_pad, cap_total, padded_active = self.resolve_design_capacity(
@@ -866,6 +899,8 @@ class TrajectoryDesignRuntime:
             cuda_val_limit=cuda_val_limit,
             target_key=target,
             backend=backend,
+            upper_limit=metal_upper,
+            disallow_above_limit=metal_disallow,
         )
         design_graph_policy = val_scan.resolve_design_graph_policy_signature(backend=backend)
         cache_key = ("pad", int(cap_total)) if padded_active else length_i
@@ -874,7 +909,7 @@ class TrajectoryDesignRuntime:
             settings["af_params_dir"], settings["use_multimer_design"],
             settings["num_recycles_design"], settings["use_rg_loss"],
             settings["use_i_ptm_loss"], settings["use_termini_distance_loss"],
-            bool(padded_active), design_graph_policy,
+            design_graph_policy,
         )
         warm_key = (
             signature, cache_key, settings["omit_AAs"],
@@ -1161,14 +1196,21 @@ class ValidationModelRuntime:
         return None
 
     def _default_cuda_limit(self):
-        """Return canonical CUDA validation unchunked cap shared across capacity queries."""
-        try:
-            backend = jax.default_backend()
-        except Exception:
-            backend = "cpu"
-        return _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
+        """Return canonical CUDA/Metal validation cap shared across capacity queries."""
+        return _resolve_backend_pad_limits(validation_only=True)[1]
 
-    def resolve_complex_capacity(self, starting_pdb, chain, length, *, cuda_limit=None, target_key=None):
+    def resolve_complex_capacity(
+        self,
+        starting_pdb,
+        chain,
+        length,
+        *,
+        cuda_limit=None,
+        target_key=None,
+        backend=None,
+        upper_limit=None,
+        disallow_above_limit=None,
+    ):
         """Return ``(target_len, capacity_or_total, padded_active)`` for complex validation."""
         from . import af2_padding
 
@@ -1184,7 +1226,13 @@ class ValidationModelRuntime:
         t_len = self._get_target_len(starting_pdb, chain, target_key=target_key)
         if t_len is None:
             return None, length_i, False
-        resolved_cuda_limit = self._default_cuda_limit() if cuda_limit is None else cuda_limit
+        eff_backend, resolved_cuda_limit, _, eff_upper, eff_disallow_above = _resolve_backend_pad_limits(
+            backend,
+            validation_only=True,
+            cuda_limit=cuda_limit,
+            upper_limit=upper_limit,
+            disallow_above_limit=disallow_above_limit,
+        )
         min_tot = (t_len + lrange[0]) if lrange is not None else None
         max_tot = (t_len + lrange[1]) if lrange is not None else None
         cap, active = af2_padding.resolve_validation_capacity(
@@ -1194,10 +1242,21 @@ class ValidationModelRuntime:
             slots=self.max_complex_lengths,
             cuda_limit=resolved_cuda_limit,
             mode=mode,
+            backend=eff_backend,
+            upper_limit=eff_upper,
+            disallow_above_limit=eff_disallow_above,
         )
         return t_len, cap, active
 
-    def resolve_binder_capacity(self, length, *, cuda_limit=None):
+    def resolve_binder_capacity(
+        self,
+        length,
+        *,
+        cuda_limit=None,
+        backend=None,
+        upper_limit=None,
+        disallow_above_limit=None,
+    ):
         """Return ``(capacity_or_length, padded_active)`` for monomer validation."""
         from . import af2_padding
 
@@ -1208,7 +1267,13 @@ class ValidationModelRuntime:
         lrange = self._effective_length_range()
         min_b = lrange[0] if lrange is not None else None
         max_b = lrange[1] if lrange is not None else None
-        resolved_cuda_limit = self._default_cuda_limit() if cuda_limit is None else cuda_limit
+        eff_backend, resolved_cuda_limit, _, eff_upper, eff_disallow_above = _resolve_backend_pad_limits(
+            backend,
+            validation_only=True,
+            cuda_limit=cuda_limit,
+            upper_limit=upper_limit,
+            disallow_above_limit=disallow_above_limit,
+        )
         return af2_padding.resolve_validation_capacity(
             length_i,
             min_total=min_b,
@@ -1216,6 +1281,9 @@ class ValidationModelRuntime:
             slots=self.max_binder_lengths,
             cuda_limit=resolved_cuda_limit,
             mode=mode,
+            backend=eff_backend,
+            upper_limit=eff_upper,
+            disallow_above_limit=eff_disallow_above,
         )
 
     def has_warm_complex(self, starting_pdb, chain, length, *, cuda_limit=None):
@@ -1325,16 +1393,31 @@ class ValidationModelRuntime:
             _install_colabdesign_runtime_optimizations()
             cdu_mod = sys.modules.get(__name__)
             backend = jax.default_backend()
-            cuda_limit = _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
+            _, cuda_limit, _, metal_upper, metal_disallow = _resolve_backend_pad_limits(
+                backend, validation_only=True
+            )
             use_trajectory_template = bool(settings["predict_initial_guess"] or settings["predict_bigbang"])
             target_key = _target_pdb_key(starting_pdb)
             length_i = int(length)
             t_len, cap_total, padded_active = self.resolve_complex_capacity(
-                starting_pdb, chain, length_i, cuda_limit=cuda_limit, target_key=target_key
+                starting_pdb,
+                chain,
+                length_i,
+                cuda_limit=cuda_limit,
+                target_key=target_key,
+                backend=backend,
+                upper_limit=metal_upper,
+                disallow_above_limit=metal_disallow,
             )
             cache_key = ("pad", int(cap_total)) if padded_active else length_i
             cap_binder = int(cap_total) - int(t_len) if padded_active else length_i
-            cap_mono_for_len, mono_padded_for_len = self.resolve_binder_capacity(length_i, cuda_limit=cuda_limit)
+            cap_mono_for_len, mono_padded_for_len = self.resolve_binder_capacity(
+                length_i,
+                cuda_limit=cuda_limit,
+                backend=backend,
+                upper_limit=metal_upper,
+                disallow_above_limit=metal_disallow,
+            )
             binder_key_for_len = ("pad", int(cap_mono_for_len)) if mono_padded_for_len else length_i
             val_policy_sig = val_scan.resolve_validation_policy_signature(settings, backend=backend)
             signature = (
@@ -1571,9 +1654,17 @@ class ValidationModelRuntime:
             _install_colabdesign_runtime_optimizations()
             cdu_mod = sys.modules.get(__name__)
             backend = jax.default_backend()
-            cuda_limit = _cuda_subbatch_threshold(validation_only=True) if backend != "metal" else 384
+            _, cuda_limit, _, metal_upper, metal_disallow = _resolve_backend_pad_limits(
+                backend, validation_only=True
+            )
             length_i = int(length)
-            cap_mono, padded_active = self.resolve_binder_capacity(length_i, cuda_limit=cuda_limit)
+            cap_mono, padded_active = self.resolve_binder_capacity(
+                length_i,
+                cuda_limit=cuda_limit,
+                backend=backend,
+                upper_limit=metal_upper,
+                disallow_above_limit=metal_disallow,
+            )
             cache_key = ("pad", int(cap_mono)) if padded_active else length_i
             val_policy_sig = val_scan.resolve_validation_policy_signature(settings, backend=backend)
             signature = (

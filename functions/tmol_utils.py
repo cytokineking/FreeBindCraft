@@ -23,7 +23,6 @@ of PyTorch initialization.
 import atexit
 import collections
 import concurrent.futures
-import copy
 import importlib.util
 import inspect
 import json
@@ -2614,48 +2613,6 @@ def async_tmol_cross_traj_enabled(
     return math.isfinite(free_val) and free_val >= min_free
 
 
-def predict_scheduler_next_length_if_invariant(
-    length_scheduler,
-    remaining_designs,
-    remaining_attempts,
-    *,
-    traj_accepted_so_far=0,
-):
-    """Return ``(is_invariant, next_length)`` for a pending trajectory whose last candidate is undecided.
-
-    Simulates both outcomes (pending candidate rejected vs accepted) on deep copies of
-    ``length_scheduler`` without mutating the live scheduler. Returns ``(True, length)``
-    only when both outcomes yield the exact same next length and still need another trajectory.
-    """
-    if length_scheduler is None:
-        return True, None
-    try:
-        rem_d = int(remaining_designs)
-        if rem_d < 2:
-            return False, None
-        rem_a = None if remaining_attempts is None else int(remaining_attempts)
-        if rem_a is not None and rem_a < 1:
-            return False, None
-        cur = getattr(length_scheduler, "current", None)
-        if cur is None or cur.get("done"):
-            return False, None
-
-        base_acc = int(traj_accepted_so_far)
-        sim_rej = copy.deepcopy(length_scheduler)
-        sim_rej.record(base_acc)
-        len_rej = int(sim_rej.next_length(rem_d, rem_a))
-
-        sim_acc = copy.deepcopy(length_scheduler)
-        sim_acc.record(base_acc + 1)
-        len_acc = int(sim_acc.next_length(rem_d - 1, rem_a))
-
-        if len_rej == len_acc:
-            return True, len_rej
-        return False, None
-    except Exception:
-        return False, None
-
-
 class AsyncTmolDrainSlot:
     """Bounded depth=1 deferred finalization slot for async ``tmol`` relax+score jobs.
 
@@ -2682,12 +2639,7 @@ class AsyncTmolDrainSlot:
         job = self._entry.get("job")
         return job is None or bool(job.done)
 
-    def get_meta(self, key, default=None):
-        if self._entry is None:
-            return default
-        return self._entry["meta"].get(key, default)
-
-    def defer(self, job, scope, finalize_fn, *, abort_fn=None, meta=None):
+    def defer(self, job, scope, finalize_fn, *, abort_fn=None):
         """Stash one in-flight candidate finalizer (strictly bounded to depth=1; rejects double-adoption)."""
         if self._entry is not None:
             raise RuntimeError(
@@ -2701,7 +2653,6 @@ class AsyncTmolDrainSlot:
             "deferred_rejects": [],
             "traj_finalize_fn": None,
             "traj_abort_fn": None,
-            "meta": dict(meta or {}),
         }
 
     def append_deferred_reject(self, callback, *, abort_callback=None):
@@ -2719,14 +2670,12 @@ class AsyncTmolDrainSlot:
             return
         self._entry["deferred_rejects"].append((callback, abort_callback))
 
-    def attach_trajectory_finalizer(self, traj_finalize_fn, *, traj_abort_fn=None, meta_updates=None):
+    def attach_trajectory_finalizer(self, traj_finalize_fn, *, traj_abort_fn=None):
         """Promote the pending intra-trajectory candidate into a cross-trajectory slot."""
         if self._entry is None:
             raise RuntimeError("Cannot attach trajectory finalizer when AsyncTmolDrainSlot is empty")
         self._entry["traj_finalize_fn"] = traj_finalize_fn
         self._entry["traj_abort_fn"] = traj_abort_fn
-        if meta_updates:
-            self._entry["meta"].update(meta_updates)
 
     def drain(self, *, run_traj_finalizer=True):
         """Wait for the pending candidate, flush logs/CSV in exact order, and return its result."""

@@ -60,11 +60,10 @@ python -u bindcraft.py --settings settings_target/my_target.json \
 
 Use `--max-attempts N` to bound **new** trajectories in this invocation, including rejections.
 The advanced preset's `max_trajectories` applies across the campaign.
-Trajectory length-block caching (`--trajectory-cache`) is enabled by default so campaigns reuse compiled AlphaFold2 models across trajectories of similar length.
-When you explore a range of binder lengths (for example, `65–150` residues), FreeBindCraft can also group nearby lengths into shared padded shapes to reduce startup compilation delays while writing saved structures with the exact requested residue counts; the amount of reuse depends on your hardware, design protocol, and length range.
+Binder lengths are sampled uniformly from the configured target range on every trajectory, while resident AlphaFold2 design/validation runtimes and shared parameter, optimizer, and ProteinMPNN caches stay active automatically.
+When exploring a range of binder lengths (for example, `65–150` residues), adaptive length padding (`FREEBINDCRAFT_PAD_DESIGN=auto`, `FREEBINDCRAFT_PAD_VALIDATION=auto`) groups nearby lengths into a small set of shared padded shapes on CUDA and Apple Silicon Metal (`4stage`, `3stage`, `2stage`, and `greedy` protocols) to avoid repeated recompilation while writing saved structures with the exact requested residue counts.
 On eligible Apple Silicon hosts and single-worker NVIDIA GPUs with `≥ 40 GiB` total VRAM (and `≥ 3 GiB` free headroom, without an active NVIDIA MPS daemon), `tmol` relaxation and interface scoring run in the background alongside validation and the start of the next trajectory.
-Set `--attempts-per-length` and `--accepted-per-length` to control when to visit another length (the accepted count is checked after each trajectory).
-Pass `--no-trajectory-cache` to sample binder lengths randomly on every trajectory while shared model caches remain active, or run `--warmup-only` once with persistent disk caching enabled to pre-compile configured design, validation, and base target-fixed ProteinMPNN shapes before launching workers (when `mpnn_fix_interface=true` without static-mask MPNN, trajectories with distinct interface-residue counts still compile lazily).
+Run `--warmup-only` once with persistent disk caching enabled to pre-compile configured design, validation, and base target-fixed ProteinMPNN shapes before launching workers (when `mpnn_fix_interface=true` without static-mask MPNN, trajectories with distinct interface-residue counts still compile lazily).
 
 ## Interpret the filters and rank
 

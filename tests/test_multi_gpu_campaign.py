@@ -34,7 +34,6 @@ def _load(name: str, rel: str):
 
 campaign_state = _load("test_campaign_state_mod", "functions/campaign_state.py")
 design_workers = _load("test_design_workers_mod", "functions/design_workers.py")
-scheduler_mod = _load("test_traj_sched_multi_mod", "functions/trajectory_scheduler.py")
 
 _source = ast.parse((ROOT / "bindcraft.py").read_text())
 _start = next(
@@ -57,11 +56,7 @@ _CLI_PARSER = compile(
 
 
 def _parse_cli(*arguments):
-    env = {
-        "argparse": argparse,
-        "DEFAULT_TRAJECTORY_REPEATS": 5,
-        "DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS": 1,
-    }
+    env = {"argparse": argparse}
     with patch.object(sys, "argv", ["bindcraft.py", *arguments]):
         exec(_CLI_PARSER, env)
     return env["args"]
@@ -106,13 +101,10 @@ def load(name, rel):
     return mod
 
 cs = load("_w_cs", "functions/campaign_state.py")
-ts = load("_w_ts", "functions/trajectory_scheduler.py")
 
 worker_id = int(os.environ["BINDCRAFT_WORKER_ID"])
 worker_count = int(os.environ["BINDCRAFT_WORKER_COUNT"])
 inv_id = os.environ.get("BINDCRAFT_INVOCATION_ID")
-bin_count_raw = os.environ.get("BINDCRAFT_SCHEDULER_BIN_COUNT")
-bin_count = int(bin_count_raw) if (bin_count_raw and bin_count_raw.isdigit()) else None
 
 if mode == "silent_exit":
     sys.exit(0)
@@ -148,21 +140,9 @@ failure_csv = out_dir / "failure_csv.csv"
 state = cs.CampaignState(out_dir)
 
 rng = random.Random(1000 + worker_id)
-sched_path = out_dir / f".trajectory-schedule.worker{worker_id}.json"
-sched_id = ts.scheduling_identity(
-    {"starting_pdb": str(out_dir / "target.pdb"), "lengths": [65, 200], "number_of_final_designs": 4},
-    {"weights": 1},
-    {"f": 1},
-    worker_id=worker_id,
-    worker_count=worker_count,
-    bin_count=bin_count,
-)
-checkpoint = None
 enable_rej = (mode == "low_acceptance")
 
 while True:
-    if checkpoint is not None and checkpoint.inflight is not None:
-        assert checkpoint.finish_attempt(cs.accepted_pdb_names(paths))
     claim_id, reason, _ = state.claim_trajectory(
         worker_id,
         design_paths=paths,
@@ -176,14 +156,7 @@ while True:
             state.record_worker_stop_reason(worker_id, reason, expected_invocation_id=inv_id)
         break
 
-    accepted_now = cs.accepted_pdb_names(paths)
-    if checkpoint is None:
-        checkpoint = ts.TrajectoryScheduleCheckpoint(
-            sched_path, sched_id, 65, 200, 10, None, accepted_now,
-            shared_output=True, worker_id=worker_id, worker_count=worker_count,
-            bin_count=bin_count,
-        )
-    length = checkpoint.scheduler.next_length(10)
+    length = rng.randint(65, 200)
     design_name = None
     for _ in range(32):
         candidate = f"BINDER_l{length}_s{rng.randint(1, 999999)}"
@@ -191,7 +164,6 @@ while True:
             design_name = candidate
             break
     assert design_name is not None
-    assert checkpoint.begin_attempt(design_name, cs.accepted_pdb_names(paths))
 
     time.sleep(rng.uniform(0.005, 0.02))
     # Decide deterministically (synchronized across concurrent workers) whether to accept
@@ -230,9 +202,6 @@ while True:
         cs.locked_update_failure_csv(failure_csv, {"Trajectory_Clashes": 1, "1_pLDDT": 1})
 
     state.finish_trajectory(claim_id, worker_id, completed=True, design_paths=paths, expected_invocation_id=inv_id)
-
-if checkpoint is not None and checkpoint.inflight is not None:
-    assert checkpoint.finish_attempt(cs.accepted_pdb_names(paths))
 """
 
 
@@ -999,72 +968,6 @@ class MultiGpuCliAndConfigTests(unittest.TestCase):
                 self.assertFalse((td_c / "rung1_ran").exists())
 
 
-class MultiWorkerSchedulerTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-
-    def test_identity_is_path_independent_and_worker_scoped(self):
-        dir_a = Path(self.tmp.name) / "host_a"
-        dir_b = Path(self.tmp.name) / "host_b"
-        dir_a.mkdir()
-        dir_b.mkdir()
-        pdb_a = dir_a / "PDL1.pdb"
-        pdb_b = dir_b / "PDL1.pdb"
-        pdb_a.write_text("ATOM      1  CA  ALA A   1       0.000   0.000   0.000\n")
-        pdb_b.write_text("ATOM      1  CA  ALA A   1       0.000   0.000   0.000\n")
-
-        t_a = {"starting_pdb": str(pdb_a), "lengths": [65, 200], "number_of_final_designs": 20, "design_path": "/a"}
-        t_b = {"starting_pdb": str(pdb_b), "lengths": [65, 200], "number_of_final_designs": 20, "design_path": "/b"}
-        id_a = scheduler_mod.scheduling_identity(t_a, {"weights": 1, "gpu_ids": "0"}, {"f": 1})
-        id_b = scheduler_mod.scheduling_identity(t_b, {"weights": 1, "gpu_ids": "0,1"}, {"f": 1})
-        self.assertEqual(id_a, id_b)
-
-        # Multi-worker identities differ across worker_id and worker_count
-        id_w0_2 = scheduler_mod.scheduling_identity(t_a, {"weights": 1}, {"f": 1}, worker_id=0, worker_count=2)
-        id_w1_2 = scheduler_mod.scheduling_identity(t_a, {"weights": 1}, {"f": 1}, worker_id=1, worker_count=2)
-        id_w0_4 = scheduler_mod.scheduling_identity(t_a, {"weights": 1}, {"f": 1}, worker_id=0, worker_count=4)
-        self.assertEqual(len({id_a, id_w0_2, id_w1_2, id_w0_4}), 4)
-
-    def test_four_workers_partition_bins_even_for_goal_one_and_ignore_sibling_pdbs(self):
-        # Even with remaining_designs=1, 4 workers get 4 distinct initial lengths
-        initial_lengths = []
-        for wid in range(4):
-            sched = scheduler_mod.TrajectoryLengthScheduler(
-                65, 200, remaining_designs=1, worker_id=wid, worker_count=4
-            )
-            initial_lengths.append(sched.next_length(1))
-        self.assertEqual(initial_lengths, [82, 116, 150, 184])
-
-        # Shared output checkpoint absorbs sibling PDBs without resetting history
-        cp_path = Path(self.tmp.name) / ".trajectory-schedule.worker0.json"
-        accepted = set()
-        cp = scheduler_mod.TrajectoryScheduleCheckpoint(
-            cp_path, "id-w0", 65, 200, 10, None, accepted,
-            shared_output=True, worker_id=0, worker_count=2,
-        )
-        length0 = cp.scheduler.next_length(10)
-        self.assertEqual(length0, 82)
-        # Sibling adds a PDB before begin_attempt
-        accepted.add("UBQ_l116_s999_mpnn1_model1.pdb")
-        self.assertTrue(cp.begin_attempt("UBQ_l82_s1", accepted))
-        # Another sibling adds a PDB while worker 0's attempt is in flight, AND worker 0 accepts 1
-        accepted.add("UBQ_l116_s888_mpnn1_model1.pdb")
-        accepted.add("UBQ_l82_s1_mpnn1_model1.pdb")
-        self.assertTrue(cp.finish_attempt(accepted))
-        self.assertEqual(cp.scheduler.bins[0].accepted, 1)
-        # Worker 0 advances to bin 2 (150), NOT bin 1 (116) owned by worker 1
-        self.assertEqual(cp.scheduler.next_length(8), 150)
-
-        # Resume after sibling adds another PDB still succeeds cleanly
-        accepted.add("UBQ_l184_s777_mpnn1_model1.pdb")
-        resumed = scheduler_mod.TrajectoryScheduleCheckpoint(
-            cp_path, "id-w0", 65, 200, 7, None, accepted,
-            shared_output=True, worker_id=0, worker_count=2,
-        )
-        self.assertEqual(resumed.scheduler.next_length(7), 150)
-
-
 class MultiProcessCoordinationAndExhaustionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1096,7 +999,6 @@ class MultiProcessCoordinationAndExhaustionTests(unittest.TestCase):
 
         cstate = campaign_state.CampaignState(out_dir)
         inv_id = "inv-test-" + name
-        bin_count = design_workers.compute_scheduler_bin_count(65, 200, target_designs, worker_count)
         # Build worker pool & launch using unified finalize_campaign
         cstate.start_invocation(
             invocation_id=inv_id,
@@ -1798,7 +1700,7 @@ class CodexHardeningAndCsvLockingTests(unittest.TestCase):
             "fn_pkg.load_helicity = lambda a: 0.0\n"
             "fn_pkg.copy_dict = lambda d: dict(d)\n"
             "fn_pkg.update_failures = cs_mod.locked_update_failure_csv\n"
-            "fn_pkg.TrajectoryDesignRuntime = lambda: None\n"
+            "fn_pkg.TrajectoryDesignRuntime = lambda *a, **k: None\n"
             "def fake_hallucination(dname, *a, **k):\n"
             "    paths = a[8]\n"
             "    (Path(paths['Trajectory/Clashing']) / f'{dname}.pdb').write_text('CLASH\\n')\n"
@@ -1830,37 +1732,6 @@ class CodexHardeningAndCsvLockingTests(unittest.TestCase):
         self.assertEqual(state["completed_trajectories"], 2)
         self.assertTrue(state["exhausted"])
         self.assertTrue(state["finalized"])
-
-    def test_coordinator_pinned_bins_disjoint_and_legacy_checkpoint_migrates(self):
-        # Two workers with pinned bin_count=4 cannot overlap even when remaining_designs differs
-        s0 = scheduler_mod.TrajectoryLengthScheduler(65, 200, 4, worker_id=0, worker_count=2, bin_count=4)
-        s1 = scheduler_mod.TrajectoryLengthScheduler(65, 200, 3, worker_id=1, worker_count=2, bin_count=4)
-        ranges0 = {(s0.bins[i].low, s0.bins[i].high) for i in s0._allowed_bins}
-        ranges1 = {(s1.bins[i].low, s1.bins[i].high) for i in s1._allowed_bins}
-        self.assertFalse(ranges0 & ranges1)
-
-        # Pre-upgrade single-process checkpoint migrates seamlessly via legacy_identities
-        pdb = Path(self.tmp.name) / "target.pdb"
-        pdb.write_text("ATOM\n")
-        target = {"design_path": str(self.tmp.name), "starting_pdb": str(pdb), "lengths": [65, 200]}
-        adv = {"af_params_dir": "/old/host/params", "dssp_path": "/old/dssp", "weights": 1}
-        flt = {"pLDDT": 0.8}
-        old_id = scheduler_mod.legacy_scheduling_identity(target, adv, flt)
-        new_id = scheduler_mod.scheduling_identity(target, adv, flt)
-        # Host tool paths do not change portable identity
-        adv_moved = {"af_params_dir": "/new/host/params", "dssp_path": "/new/dssp", "weights": 1}
-        self.assertEqual(new_id, scheduler_mod.scheduling_identity(target, adv_moved, flt))
-
-        ckpt_path = Path(self.tmp.name) / ".trajectory-schedule.json"
-        c_old = scheduler_mod.TrajectoryScheduleCheckpoint(ckpt_path, old_id, 65, 200, 10, None, set())
-        l1 = c_old.scheduler.next_length(10)
-        c_old.begin_attempt(f"T_l{l1}_s1", set())
-        c_old.finish_attempt(set())
-        c_migrated = scheduler_mod.TrajectoryScheduleCheckpoint(
-            ckpt_path, new_id, 65, 200, 10, None, set(), legacy_identities=[old_id]
-        )
-        self.assertEqual(c_migrated.scheduler.bins[0].attempted, 1)
-        self.assertEqual(json.loads(ckpt_path.read_text())["identity"], new_id)
 
     def test_multiprocess_csv_file_locking_stress_zero_collisions(self):
         """Stress-test POSIX flock across 4 concurrent processes writing all 5 shared CSVs."""

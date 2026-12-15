@@ -20,6 +20,7 @@ import time
 import types
 import unittest
 from unittest.mock import patch
+import warnings
 import zipfile
 
 import numpy as np
@@ -60,12 +61,17 @@ def _extract_cache_enabled_resolution_code():
         i
         for i, node in enumerate(source.body)
         if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "cache_enabled" for t in node.targets)
+        and any(isinstance(t, ast.Name) and t.id == "_legacy_tc_json" for t in node.targets)
     )
-    # cache_enabled = ..., if cache_enabled is None: ..., if type(cache_enabled) is not bool: ...
-    stmts = source.body[start : start + 3]
+    end = next(
+        i
+        for i, node in enumerate(source.body[start:], start)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.BoolOp)
+        and any(isinstance(v, ast.Name) and v.id == "_deprecated_length_flags" for v in node.test.values)
+    ) + 1
     return compile(
-        ast.fix_missing_locations(ast.Module(body=stmts, type_ignores=[])),
+        ast.fix_missing_locations(ast.Module(body=source.body[start:end], type_ignores=[])),
         str(ROOT / "bindcraft.py"),
         "exec",
     )
@@ -663,41 +669,43 @@ class TestCompileShapeLockAndWarmupCli(unittest.TestCase):
         cache_code = _extract_cache_enabled_resolution_code()
 
         def _parse(*argv):
-            env = {
-                "argparse": argparse,
-                "DEFAULT_TRAJECTORY_REPEATS": 5,
-                "DEFAULT_TRAJECTORY_ACCEPTED_DESIGNS": 1,
-            }
+            env = {"argparse": argparse}
             with patch.object(sys, "argv", ["bindcraft.py", *argv]):
                 exec(parser_code, env)
             return env["args"], env["parser"]
 
-        # 1. Default omitted -> args.trajectory_cache is None, resolves to True
+        def _resolve(parsed_args, parser_obj, adv, *, is_worker=False):
+            res_env = {
+                "args": parsed_args,
+                "advanced_settings": dict(adv),
+                "parser": parser_obj,
+                "_design_workers_mod": types.SimpleNamespace(running_as_design_worker=lambda: is_worker),
+                "sys": sys,
+            }
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                exec(cache_code, res_env)
+            return stderr.getvalue()
+
+        # 1. Default omitted -> args.trajectory_cache is None, silent
         args_default, parser = _parse()
         self.assertIsNone(args_default.trajectory_cache)
         self.assertFalse(args_default.warmup_only)
-        res_env = {"args": args_default, "advanced_settings": {}, "parser": parser}
-        exec(cache_code, res_env)
-        self.assertIs(res_env["cache_enabled"], True)
+        self.assertEqual(_resolve(args_default, parser, {}), "")
 
-        # JSON trajectory_cache=False still honored when CLI flag omitted
-        res_json_off = {"args": args_default, "advanced_settings": {"trajectory_cache": False}, "parser": parser}
-        exec(cache_code, res_json_off)
-        self.assertIs(res_json_off["cache_enabled"], False)
+        # 2. Legacy JSON trajectory_cache=False prints brief coordinator-only note
+        err_j = _resolve(args_default, parser, {"trajectory_cache": False})
+        self.assertIn("advanced.trajectory_cache", err_j)
+        self.assertEqual(_resolve(args_default, parser, {"trajectory_cache": False}, is_worker=True), "")
 
-        # 2. Explicit --no-trajectory-cache -> False (even if JSON says True)
+        # 3. Explicit --no-trajectory-cache and --trajectory-cache parse and print brief note
         args_off, parser = _parse("--no-trajectory-cache")
         self.assertIs(args_off.trajectory_cache, False)
-        res_off = {"args": args_off, "advanced_settings": {"trajectory_cache": True}, "parser": parser}
-        exec(cache_code, res_off)
-        self.assertIs(res_off["cache_enabled"], False)
+        self.assertIn("--no-trajectory-cache", _resolve(args_off, parser, {}))
 
-        # 3. Explicit --trajectory-cache -> True (even if JSON says False)
         args_on, parser = _parse("--trajectory-cache")
         self.assertIs(args_on.trajectory_cache, True)
-        res_on = {"args": args_on, "advanced_settings": {"trajectory_cache": False}, "parser": parser}
-        exec(cache_code, res_on)
-        self.assertIs(res_on["cache_enabled"], True)
+        self.assertIn("--trajectory-cache", _resolve(args_on, parser, {}))
 
         # 4. --warmup-only parses cleanly and rejects --finalize-only combination
         args_warm, _ = _parse("--warmup-only")
@@ -787,6 +795,36 @@ class TestCompileShapeLockAndWarmupCli(unittest.TestCase):
             self.assertTrue(res["mpnn"])
             self.assertEqual(len(cdu._MPNN_MODEL_CACHE), 1)
             self.assertEqual(len(compiled_roles), 4)
+
+            # Greedy protocol skips grad_fn and still completes cleanly with ok=True
+            greedy_roles: list[str] = []
+            with (
+                patch.object(cdu.jax, "default_backend", return_value="gpu"),
+                patch.object(
+                    cdu,
+                    "mk_afdesign_model",
+                    side_effect=lambda **kw: mk_afdesign_model(model_names=[], **kw),
+                ),
+                patch.object(
+                    runtime_lifecycle,
+                    "precompile_af_model_fn",
+                    side_effect=lambda model, *, role="fn", **kw: greedy_roles.append(role) or True,
+                ),
+                tempfile.TemporaryDirectory() as tmp_cache,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                greedy_adv = dict(settings, design_algorithm="greedy", enable_mpnn=False)
+                res_greedy = runtime_lifecycle.warmup_campaign_shapes(
+                    target_settings=target,
+                    advanced_settings=greedy_adv,
+                    cache_dir=tmp_cache,
+                    cdu_mod=cdu,
+                )
+            self.assertTrue(res_greedy["ok"])
+            self.assertEqual(res_greedy["incomplete_roles"], [])
+            self.assertEqual(res_greedy["design_grad"], [])
+            self.assertEqual(res_greedy["design_fn"], [65])
+            self.assertEqual(greedy_roles, ["fn"])
         finally:
             cdu._MPNN_MODEL_CACHE.clear()
 

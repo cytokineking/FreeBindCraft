@@ -7,8 +7,8 @@ Covers:
    coordinate rounding (0.00 REU parity), in-worker Kabsch CA alignment, fast B-factor
    restore preserving coordinates byte-for-byte, and fallback safety.
 4. Bounded depth=1 ``AsyncTmolDrainSlot``, ``async_tmol_cross_traj_enabled`` VRAM/co-tenant
-   gating, ``predict_scheduler_next_length_if_invariant``, and AST-sliced ``bindcraft.py``
-   multi-trajectory + multi-MPNN overlap with exact CSV/rejection/stop/error parity.
+   gating, and AST-sliced ``bindcraft.py`` multi-trajectory + multi-MPNN overlap
+   (including across variable binder lengths) with exact CSV/rejection/stop/error parity.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from functions import campaign_state, generic_utils, telemetry_utils, tmol_utils, trajectory_scheduler
+from functions import campaign_state, generic_utils, telemetry_utils, tmol_utils
 
 PDL1_PYROSETTA_ZIP = ROOT / "performance_data/pdl1_miniprotein/PDL1-pyrosetta.zip"
 PDL1_SAMPLE_MEMBER = "3_PDL1_l66_s627125_mpnn8_model1.pdb"
@@ -594,52 +594,6 @@ class CrossTrajectoryPolicyAndDrainSlotTests(unittest.TestCase):
         self.assertEqual(log, ["c_abort", "t_abort"])
         self.assertFalse(slot.has_pending)
 
-    def test_predict_scheduler_next_length_invariance_cases(self):
-        # 1) Fixed length [70, 70] -> always invariant when remaining_designs >= 2
-        sched_fixed = trajectory_scheduler.TrajectoryLengthScheduler(
-            70, 70, remaining_designs=5, max_attempts=5, attempts_per_visit=5, accepted_per_visit=1
-        )
-        self.assertEqual(sched_fixed.next_length(5, 5), 70)
-        self.assertEqual(
-            tmol_utils.predict_scheduler_next_length_if_invariant(sched_fixed, 5, 4, traj_accepted_so_far=0),
-            (True, 70),
-        )
-        # If remaining_designs == 1, accepting pending would end campaign -> MUST NOT overlap!
-        self.assertEqual(
-            tmol_utils.predict_scheduler_next_length_if_invariant(sched_fixed, 1, 4, traj_accepted_so_far=0),
-            (False, None),
-        )
-
-        # 2) Multi-length [65, 150], accepted_per_visit=1, attempts_per_visit=3:
-        sched_multi = trajectory_scheduler.TrajectoryLengthScheduler(
-            65, 150, remaining_designs=10, max_attempts=10, attempts_per_visit=3, accepted_per_visit=1
-        )
-        first_len = sched_multi.next_length(10, 10)
-        # Attempt 1/3, accepted_so_far=0: if rejected stays on first_len, if accepted switches bin -> AMBIGUOUS!
-        self.assertEqual(
-            tmol_utils.predict_scheduler_next_length_if_invariant(sched_multi, 10, 9, traj_accepted_so_far=0),
-            (False, None),
-        )
-        # Record 2 rejected attempts -> now on attempt 3/3: BOTH reject and accept finish visit -> INVARIANT!
-        sched_multi.record(0)
-        sched_multi.record(0)
-        ok_last, next_len_last = tmol_utils.predict_scheduler_next_length_if_invariant(
-            sched_multi, 10, 7, traj_accepted_so_far=0
-        )
-        self.assertTrue(ok_last)
-        self.assertNotEqual(next_len_last, first_len)
-
-        # 3) Multi-length with accepted_per_visit=2, attempts_per_visit=5, attempt 1/5, accepted_so_far=0:
-        #    Even if pending is accepted (0+1=1 < 2), visit continues at same length -> INVARIANT!
-        sched_acc2 = trajectory_scheduler.TrajectoryLengthScheduler(
-            65, 150, remaining_designs=10, max_attempts=10, attempts_per_visit=5, accepted_per_visit=2
-        )
-        l0 = sched_acc2.next_length(10, 10)
-        self.assertEqual(
-            tmol_utils.predict_scheduler_next_length_if_invariant(sched_acc2, 10, 9, traj_accepted_so_far=0),
-            (True, l0),
-        )
-
 
 class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
     _DRIVER_CODE = None
@@ -697,7 +651,8 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
         fail_af2_indices: set[int] | None = None,
         reject_filter_indices: set[int] | None = None,
         relax_raises_on_call: int | None = None,
-        cache_enabled: bool = False,
+        lengths: list[int] | None = None,
+        choice_lengths: list[int] | None = None,
     ):
         paths = campaign_state.generate_directories(sub_dir)
         traj_labels, design_labels, final_labels = campaign_state.generate_dataframe_labels()
@@ -720,10 +675,13 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
                 rec["events"].append(name)
 
         class FakeTraj:
-            aux = {"log": {"terminate": "", "ipSAE": 0.72}}
-            _tmp = {"best": {"aux": {"log": {"plddt": 0.88, "ptm": 0.75, "i_ptm": 0.68, "pae": 0.12, "i_pae": 0.22, "ipSAE": 0.72}}}}
+            def __init__(self, traj_len: int):
+                self._len = traj_len
+                self.aux = {"log": {"terminate": "", "ipSAE": 0.72}}
+                self._tmp = {"best": {"aux": {"log": {"plddt": 0.88, "ptm": 0.75, "i_ptm": 0.68, "pae": 0.12, "i_pae": 0.22, "ipSAE": 0.72}}}}
+
             def get_seq(self, get_best=True):
-                return ["A" * 70]
+                return ["A" * self._len]
 
         class FakeShutil:
             def copy(self, src, dst):
@@ -734,25 +692,32 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
                     (Path(dst) / name).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
 
         seed_seq = iter([101, 202, 303, 404, 505])
+        planned_lens = iter(choice_lengths) if choice_lengths is not None else None
+        current_len = {"n": 70}
 
         class FakeRandom:
             def randint(self, *a, **k):
                 return [next(seed_seq)]
             def choice(self, values):
+                if planned_lens is not None:
+                    chosen = next(planned_lens)
+                    assert chosen in values
+                    return chosen
                 return values[0]
 
         class FakeModel:
             def prep_inputs(self, **k):
                 pass
 
-        def fake_hallucination(dname, *a, **k):
+        def fake_hallucination(dname, _pdb, _chains, _hs, length, *a, **k):
             traj_counter["n"] += 1
+            current_len["n"] = int(length)
             log_ev(f"design_start:{dname}")
             if design_sleep > 0:
                 time.sleep(design_sleep)
             (Path(paths["Trajectory"]) / f"{dname}.pdb").write_text("TRAJ\n", encoding="utf-8")
             log_ev(f"design_end:{dname}")
-            return FakeTraj()
+            return FakeTraj(int(length))
 
         def fake_tmol_relax_batch(pairs, **kwargs):
             relax_call_num["n"] += 1
@@ -842,7 +807,7 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
         )
         target = dict(
             design_path=str(sub_dir), binder_name="UBQ", starting_pdb=str(EXAMPLE_UBQ),
-            chains="A", target_hotspot_residues="A44", lengths=[70, 70],
+            chains="A", target_hotspot_residues="A44", lengths=list(lengths or [70, 70]),
             number_of_final_designs=number_of_final_designs,
         )
         env = dict(
@@ -854,11 +819,8 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
             warnings=warnings,
             np=SimpleNamespace(random=FakeRandom(), arange=lambda a, b: list(range(a, b))),
             shutil=FakeShutil(), copy_dict=copy.deepcopy,
-            args=SimpleNamespace(rank_by="i_pTM", max_attempts=max_attempts, attempts_per_length=5, accepted_per_length=1),
-            cache_enabled=cache_enabled,
-            TrajectoryScheduleCheckpoint=trajectory_scheduler.TrajectoryScheduleCheckpoint,
-            scheduling_identity=trajectory_scheduler.scheduling_identity,
-            TrajectoryDesignRuntime=lambda: None,
+            args=SimpleNamespace(rank_by="i_pTM", max_attempts=max_attempts),
+            TrajectoryDesignRuntime=lambda *a, **k: None,
             target_settings=target, advanced_settings=advanced, filters={}, design_paths=paths,
             mpnn_csv=str(sub_dir / "mpnn.csv"), trajectory_csv=str(sub_dir / "trajectories.csv"),
             final_csv=str(sub_dir / "final.csv"), failure_csv=str(sub_dir / "failures.csv"),
@@ -870,10 +832,9 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
             use_pyrosetta=False, scoring_backend="tmol",
             pyrosetta_utils=SimpleNamespace(score_interface=canonical_score),
             async_tmol_relax_scope=tmol_utils.async_tmol_relax_scope,
-            async_tmol_enabled=tmol_utils.async_tmol_enabled,
-            async_tmol_cross_traj_enabled=tmol_utils.async_tmol_cross_traj_enabled,
+            async_tmol_enabled=lambda *a, **k: True,
+            async_tmol_cross_traj_enabled=lambda *a, **k: bool(cross_traj),
             AsyncTmolDrainSlot=tmol_utils.AsyncTmolDrainSlot,
-            predict_scheduler_next_length_if_invariant=tmol_utils.predict_scheduler_next_length_if_invariant,
             tmol_score_interface_batch_subprocess=fake_tmol_score_batch,
             check_accepted_designs=lambda *a, **k: len(rec["accepted"]) >= number_of_final_designs,
             check_n_trajectories=lambda *a, **k: False,
@@ -885,7 +846,7 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
             unaligned_rmsd=lambda *a, **k: 0.4, insert_data=_insert_data,
             update_failures=lambda *a, **k: None,
             mpnn_gen_sequence=lambda *a, **k: {
-                "seq": [seqs[i] for i in range(num_seqs)],
+                "seq": [f"{chr(65 + (i % 20))}" * current_len["n"] for i in range(num_seqs)],
                 "score": [1.0 + 0.1 * i for i in range(num_seqs)],
                 "seqid": [0.5 for _ in range(num_seqs)],
             },
@@ -929,7 +890,6 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
                 number_of_final_designs=10,
                 fail_af2_indices={2},       # mpnn2 of traj1 fails AF2 while mpnn1 is in-flight
                 reject_filter_indices={1},  # mpnn1 fails interface filter -> tests rejected_log FIFO order!
-                cache_enabled=True,
             )
             rec_on = self._run_multi_traj_driver(
                 root / "on",
@@ -940,7 +900,6 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
                 number_of_final_designs=10,
                 fail_af2_indices={2},
                 reject_filter_indices={1},
-                cache_enabled=True,
             )
 
             # 1) Exact CSV row-by-row parity (ignoring elapsed time text)
@@ -965,6 +924,39 @@ class BindcraftDriverCrossTrajectoryOverlapTests(unittest.TestCase):
             )
             # 4) Verify measurable wall-time reduction
             self.assertLess(rec_on["elapsed_s"], rec_off["elapsed_s"] - 0.15)
+
+    def test_cross_traj_overlap_unconditional_across_variable_lengths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rec_off = self._run_multi_traj_driver(
+                root / "var_off",
+                cross_traj=False,
+                max_attempts=2,
+                num_seqs=2,
+                max_mpnn_sequences=2,
+                number_of_final_designs=10,
+                lengths=[65, 150],
+                choice_lengths=[65, 130],
+            )
+            rec_on = self._run_multi_traj_driver(
+                root / "var_on",
+                cross_traj=True,
+                max_attempts=2,
+                num_seqs=2,
+                max_mpnn_sequences=2,
+                number_of_final_designs=10,
+                lengths=[65, 150],
+                choice_lengths=[65, 130],
+            )
+            rows_off = [{k: v for k, v in r.items() if k != "MPNN_Time"} for r in rec_off["mpnn"]]
+            rows_on = [{k: v for k, v in r.items() if k != "MPNN_Time"} for r in rec_on["mpnn"]]
+            self.assertEqual(rows_on, rows_off)
+            self.assertEqual(rec_on["accepted"], rec_off["accepted"])
+            self.assertLess(
+                rec_on["events"].index("design_start:UBQ_l130_s202"),
+                rec_on["events"].index("relax_end:UBQ_l65_s101_mpnn2"),
+                f"Expected variable-length traj2 design_start before traj1 relax_end, got {rec_on['events']}",
+            )
 
     def test_cross_traj_respects_acceptance_stop_limit_and_propagates_errors(self):
         with tempfile.TemporaryDirectory() as tmp:

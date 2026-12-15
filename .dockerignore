@@ -37,6 +37,7 @@ results/
 .ssh/
 .codex/
 .agents/
+.ariax/
 
 .uv-cache/
 .python/

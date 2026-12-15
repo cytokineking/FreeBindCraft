@@ -319,15 +319,18 @@ def _resolve_cuda_ln_policy(
     role: str = "val",
 ) -> tuple[str, str]:
     """Return ``(cuda_ln_mode, cuda_ln_scope)`` safely for cache and policy signatures."""
+    eff_cuda = _is_cuda_backend() if is_cuda is None else bool(is_cuda)
+    if not eff_cuda:
+        return "stock", "off"
     env = os.environ if environ is None else environ
     try:
         cuda_mod = sys.modules.get("functions.cuda_utils")
-        if cuda_mod is None and (is_cuda is True or (is_cuda is None and _is_cuda_backend())):
+        if cuda_mod is None:
             from . import cuda_utils as cuda_mod
         if cuda_mod is not None:
             scope = cuda_mod.active_cuda_layernorm_scope(env=env)
             mode = cuda_mod.active_cuda_layernorm_mode(
-                env=env, is_cuda=is_cuda, role=role
+                env=env, is_cuda=True, role=role
             )
             return mode, scope
     except Exception:
@@ -341,7 +344,7 @@ def _cuda_ln_val_ctx(active: bool):
 
     cuda_mod = sys.modules.get("functions.cuda_utils")
     if cuda_mod is None:
-        if not active:
+        if not active or not _is_cuda_backend():
             return nullcontext()
         try:
             from . import cuda_utils as cuda_mod
