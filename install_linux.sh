@@ -165,6 +165,7 @@ check_args=()
 python extras/check_linux_installation.py "${check_args[@]}"
 printf '\nInstalled in %s in %s seconds.\n' "$CONDA_PREFIX" "$SECONDS"
 printf 'Activate with: conda activate %s\n' "$env_name"
+printf 'Optional Mol-1 co-folding validation: bash extras/install_colabfold_af3.sh\n'
 if [[ "$skip_gpu_check" == true ]]; then
   printf 'GPU execution has not been checked; run extras/check_linux_installation.py on the GPU host.\n'
 fi

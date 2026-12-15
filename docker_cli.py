@@ -264,11 +264,13 @@ def main() -> None:
         print("\nRanking method for final designs:")
         print("1. i_pTM (interface predicted TM-score)")
         print("2. ipSAE (interface predicted Structural Alignment Error)")
-        rank_choice = input_with_default("Choose ranking method (press Enter for i_pTM):", "")
-        if rank_choice.strip() == '2':
-            rank_by_metric = 'ipSAE'
-        else:
-            rank_by_metric = 'i_pTM'
+        print("3. mol1 (Mol-1 co-folding interface ipTM + pose-RMSD gate; requires cf-af3 in container)")
+        rank_choice = input_with_default("Choose ranking method (press Enter for i_pTM):", "").strip().lower()
+        rank_by_metric = {
+            '1': 'i_pTM', 'i_ptm': 'i_pTM',
+            '2': 'ipSAE', 'ipsae': 'ipSAE',
+            '3': 'mol1', 'mol1': 'mol1',
+        }.get(rank_choice, 'i_pTM')
 
         # Summary
         print("\nConfiguration Summary:")

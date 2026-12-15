@@ -236,3 +236,4 @@ fi
 .local/bin/uv pip check --python .venv-metaljax/bin/python
 printf '\nInstalled. Run: ./run_apple_silicon.sh --settings <target.json> --max-attempts 1\n'
 printf 'At runtime, --no-pyrosetta prefers tmol, then OpenMM/FASPR. Select an engine with --backend <tmol|openmm|pyrosetta>.\n'
+printf 'Optional Mol-1 co-folding validation: bash extras/install_colabfold_af3.sh\n'

@@ -22,8 +22,17 @@
 | `--debug-pdbs` | Off | Save OpenMM intermediate structures. |
 | `--plots`, `--no-plots` | Off (preset default false) | Enable or disable `save_design_trajectory_plots`. |
 | `--animations`, `--no-animations` | Off (preset default false) | Enable or disable `save_design_animations`. |
-| `--rank-by METRIC` | `i_pTM` | Alternative `ipSAE`. Uses the corresponding average column. |
-| `--finalize-only` | Off | Rank existing accepted designs on CPU. |
+| `--rank-by METRIC` | `i_pTM` (or `mol1` when `--mol1` is passed) | Alternatives: `ipSAE` (`Average_ipSAE`) or `mol1` (`Mol1_Interface_ipTM`; implies `--mol1` and applies 3-tier Mol-1 ranking). |
+| `--mol1` | Off | Enable optional Mol-1 co-folding validation of accepted designs via native C++/CUDA/Metal `cf-af3 --model=mol1` (zero added PyTorch dependency); defaults `--rank-by` to `mol1` unless explicitly specified. |
+| `--mol1-recycles N` | `19` (`20` trunk passes) | Trunk recycles forwarded to `cf-af3 --recycles=N` (`N >= 0`; `N+1` trunk passes). |
+| `--mol1-samples N` | `5` | Diffusion samples per design (`cf-af3 --samples=N`, `N >= 1`). `Mol1_Interface_ipTM` is mean-averaged across all `N` samples (`max_{t<K} 0.5*(chain_pair_iptm[K][t] + chain_pair_iptm[t][K])`), `Mol1_Best_Interface_ipTM` is the max across samples, and `Mol1_Binder_RMSD` / `Mol1_has_clash` are evaluated on the top-ranked `<design>.cif`. |
+| `--mol1-max-rmsd A` | `2.5` | Target-aligned binder Cα RMSD disqualification cutoff in Å on the top-ranked `<design>.cif` (`<= 0` disables pose gating). |
+| `--mol1-no-msa`, `--no-msa` | Off | Disable the single cached target-only MSA search so zero target sequences are sent to any MSA server (de novo binder sequences are never sent in either mode); truly air-gapped nodes also require pre-fetched weights via `extras/install_colabfold_af3.sh` (`LOCALFOLD_WEIGHTS_DIR` or `~/.cache/localfold`). |
+| `--mol1-msa-server URL` | `cf-af3` standard (`https://api.colabfold.com`) | Custom MMseqs2 / ColabFold server URL forwarded to `cf-af3 --msa-server=URL`. |
+| `--mol1-bin PATH` | Auto-discovered (`CF_AF3_BIN` / `BINDCRAFT_MOL1_BIN`) | Explicit path to the native `cf-af3` binary (strict override; no silent fallback if non-executable). |
+| `--mol1-weights-dir DIR` | `LOCALFOLD_WEIGHTS_DIR` or `~/.cache/localfold` | Directory containing Mol-1 model weights forwarded to `cf-af3 --weights-dir=DIR`. |
+| `--mol1-force` | Off | Recompute cached Mol-1 predictions instead of reusing valid `Mol1/` outputs. |
+| `--finalize-only` | Off | Rank existing accepted designs strictly on CPU and network-free; with `--rank-by mol1`, re-gates and ranks existing `Mol1/mol1_scores.csv` rows without calling `cf-af3` or the MSA server (use `extras/rescore_accepted_with_mol1.py` to generate or replace predictions). |
 | `--warmup-only` | Off | Single-process persistent XLA cache warmup for configured design, validation, and base target-fixed MPNN shapes; requires persistent caching enabled and exits non-zero if any requested role fails to persist (when `mpnn_fix_interface=true` without static-mask MPNN, trajectories with distinct interface-residue counts still compile lazily). |
 | `--no-fast-kernels` | Off | Select stock CUDA/Metal operations. |
 
@@ -93,6 +102,11 @@
 | `OPENMM_PLATFORM_ORDER` | Activated Linux/Docker: CUDA. Apple launcher: OpenCL | Ordered platforms. Unconfigured GPU path tries Metal/OpenCL/CUDA on Darwin and OpenCL/CUDA elsewhere. |
 | `BINDCRAFT_RUNTIME_LRU_SLOTS` | `3` on `>= 44 GiB` effective GPU VRAM, `2` otherwise (AF2 design clamped to `1` slot on `< 42 GiB` effective VRAM when crossing into expanded `v2.3.0` unchunked tiers) | Bounded LRU slot count for cached AF2 design/validation runtimes (`FREEBINDCRAFT_RUNTIME_CACHE_LEN_SLOTS` accepted as legacy alias). |
 | `BINDCRAFT_DISABLE_BG_COMPILE` | Off | Set to `1` to disable post-Step-1 background validation precompilation. |
+| `BINDCRAFT_MOL1_BIN` | Auto-discovered (`CF_AF3_BIN`, `COLABFOLD_AF3_BIN` aliases) | Explicit path to the native `cf-af3` executable (strict override; no silent fallback if non-executable). |
+| `LOCALFOLD_WEIGHTS_DIR` | `cf-af3` default (`~/.cache/localfold`) | Optional cache directory forwarded to `cf-af3 --weights-dir=...` for Mol-1 model weights. |
+| `BINDCRAFT_MOL1_INLINE` | `auto` | Control opportunistic post-acceptance inline Mol-1 scoring (`auto`, `0`, or `1`; deferred under multi-worker packing, active NVIDIA MPS, or insufficient VRAM/unified memory). |
+| `BINDCRAFT_MOL1_NO_FP8` | Off | Set to `1` (or `true`) to forward `--no-fp8` to `cf-af3`. |
+| `BINDCRAFT_MOL1_MSA_SERVER` | `cf-af3` standard (`https://api.colabfold.com`; `COLABFOLD_MSA_SERVER` alias) | Fallback MMseqs2 / ColabFold server URL when `--mol1-msa-server` is unset. |
 
 ## CUDA environment
 
@@ -166,9 +180,14 @@
 | --- | --- |
 | `trajectory_stats.csv` | 45 columns, one row per scored trajectory |
 | `mpnn_design_stats.csv` | 237 columns, includes average and per-model ipSAE |
-| `final_design_stats.csv` | 238 columns, including `Rank` (provisional blank `Rank` rows written atomically as designs pass; rewritten sorted `1..N` on finalization) |
+| `final_design_stats.csv` | 238 canonical columns, including `Rank` (provisional blank `Rank` rows written atomically as designs pass; rewritten sorted `1..N` on finalization); 13 `Mol1_*` columns are left-joined when `Mol1/mol1_scores.csv` exists |
 | `rejected_mpnn_full_stats.csv` | Design, Sequence and failure-filter columns |
 | `failure_csv.csv` | Counts by failed criterion |
+| `Mol1/mol1_scores.csv` | Durable, file-locked (`.mol1_scores.csv.lock`) Mol-1 validation ledger (`Mol1_Rank`, `Design`, `Sequence`, AF2 scores, 13 `Mol1_*` metrics, prediction hash, RMSD cutoff, and structure paths) |
+| `Mol1/predictions/` | Mol-1 predicted complex `.cif` structures and top-ranked / per-sample `*_summary_confidences.json` files |
+| `Mol1/target_manifest.json` | Target provenance, normalized template specification, cached target-only MSA paths, and `prediction_hash` |
+| `Mol1/templates/` | Altloc-free, standard-AA normalized target structural template (`target_template.pdb`) |
+| `Mol1/msas/` | Cached target-only `.a3m` alignments (one batched API ticket across unique target chains `>= 15 aa`; chains `< 15 aa` stored single-sequence) |
 | `.campaign_state.json`, `.mpnn_sequences.json` | Campaign ledger and in-flight sequence claims |
 | `.campaign_state.lock`, `.campaign_owner.lock`, `.finalize.lock`, `.mpnn_sequences.lock` | State, owner, ranking and sequence synchronization |
 | `.trajectory-schedule.json`, `.trajectory-schedule.worker<ID>.json` | Cached-length schedule checkpoints |
@@ -180,6 +199,8 @@
 | --- | --- |
 | `python extras/analyze_bindcraft_rejections.py` | `--input-dir DIR --filter-mode MODE [--filters-path FILE] [--recursive] [--output-dir DIR]` |
 | `python extras/rescore_accepted_with_rosetta.py` | `--design-path DIR [--filter-mode MODE] [--filters-path FILE] [--fast-relax] [-w N] [--output CSV]` |
+| `python3 extras/rescore_accepted_with_mol1.py` | `--design-path DIR [--settings FILE] [--top N] [--recycles N] [--samples N] [--steps N] [--seed N] [--max-rmsd A] [--no-template] [--no-msa] [--msa-server URL] [--no-fp8] [--bin PATH] [--weights-dir DIR] [--gpus LIST] [--rank-by MODE] [--force]` (also accepts `--mol1-*` aliases for Mol-1 flags and `--gpu-ids` for `--gpus`) |
+| `bash extras/install_colabfold_af3.sh` | `[--prefix DIR] [--bin-dir DIR] [--weights-dir DIR] [--ref REF] [--archs "80 86 ..."] [--skip-weights] [--force]` |
 | `python extras/compare_interface_metrics_all.py` | `--pdb-dir DIR [--binder-chain B] [--recursive] [--no-pyrosetta] [-w N] [--output CSV]` |
 | `python extras/compare_pyrosetta_bypass_scores.py` | `--pdb-dir DIR [--binder-chain B] [--recursive] [--no-pyrosetta] [-w N] [--output CSV]` |
 | `python extras/check_linux_installation.py` | `[--no-pyrosetta] [--no-tmol] [--skip-gpu-check]` |

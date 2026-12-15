@@ -45,8 +45,10 @@ STDLIB_ONLY_MODULES = (
     "functions/design_workers.py",
     "functions/trajectory_scheduler.py",
     "functions/contracts.py",
+    "functions/mol1_utils.py",
     "functions/telemetry_utils.py",
     "functions/xla_flags.py",
+    "extras/rescore_accepted_with_mol1.py",
 )
 
 SEAM_LAZY_RUNTIME_MODULES = (
@@ -86,6 +88,7 @@ SHELL_SCRIPTS = (
     "installation/linux-activate.sh",
     "installation/linux-deactivate.sh",
     "extras/check_ulimit.sh",
+    "extras/install_colabfold_af3.sh",
 )
 
 BUNDLED_BINARIES = (
@@ -962,10 +965,24 @@ def check_bindcraft_parser_ast_slice(src_text: str | None = None) -> list[str]:
             errors.append(
                 f"bindcraft.py --rank-by choices {getattr(rank_action, 'choices', None)!r} != {contracts.VALID_RANK_METRICS!r}"
             )
-        if "--finalize-only" not in option_actions:
-            errors.append("bindcraft.py missing --finalize-only CLI flag")
-        if "--no-fast-kernels" not in option_actions:
-            errors.append("bindcraft.py missing --no-fast-kernels CLI flag")
+        for required_flag in (
+            "--finalize-only",
+            "--no-fast-kernels",
+            "--mol1",
+            "--mol1-recycles",
+            "--mol1-samples",
+            "--mol1-max-rmsd",
+            "--mol1-no-msa",
+            "--no-msa",
+            "--mol1-msa-server",
+        ):
+            if required_flag not in option_actions:
+                errors.append(f"bindcraft.py missing {required_flag} CLI flag")
+        if env.get("args") is None or env["args"].rank_by != "i_pTM" or env["args"].mol1 is not False:
+            errors.append(
+                f"bindcraft.py default rank_by/mol1 resolution unexpected: "
+                f"rank_by={getattr(env.get('args'), 'rank_by', None)!r}, mol1={getattr(env.get('args'), 'mol1', None)!r}"
+            )
         for ctrl in contracts.MULTI_GPU_CONTROLS:
             if ctrl.cli_flag not in option_actions:
                 errors.append(f"bindcraft.py parser missing CLI flag {ctrl.cli_flag} from MULTI_GPU_CONTROLS")

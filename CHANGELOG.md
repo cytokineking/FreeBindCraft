@@ -5,6 +5,51 @@ For detailed hardware benchmarks, methodology, caveats, and raw provenance, see
 [benchmark methods and campaign data](performance_data/README.md) and the
 [benchmark record](performance_data/internal/benchmark-record.md).
 
+## v2.4.0 (2026-12-14)
+
+Adds optional orthogonal post-AF2 structure validation and pose-gated ranking powered by
+[Mol-1](https://github.com/molence/Mol-1) (Molence Bio; [arXiv:2612.08103](https://arxiv.org/abs/2612.08103))
+via Sergey Ovchinnikov’s native C++/CUDA/Metal `cf-af3` runtime
+([`colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda) /
+[`colabfold-metal`](https://github.com/sokrypton/colabfold-metal)). The core BindCraft
+design algorithm, scoring backends, and runtime benchmarks are unchanged from `v2.3.0`
+when `--mol1` is disabled.
+
+- **Native Mol-1 co-folding validation (`--mol1`, `--rank-by mol1`):**
+  - Invokes external `cf-af3 --model=mol1` with zero added PyTorch dependency and
+    pure-stdlib coordinator isolation (`functions/mol1_utils.py`).
+  - Uses full-depth Mol-1 defaults (`--mol1-recycles 19` = 20 trunk passes,
+    `--mol1-samples 5`, `--mol1-steps 200`), conditioning target chains on an altloc-free
+    normalized structural template (`Mol1/templates/target_template.pdb`) plus one batched,
+    cached target-only ColabFold MMseqs2 MSA per campaign (`Mol1/msas/`). Short chains
+    (`< 15 aa`) and de novo binders remain single-sequence; `--mol1-no-msa` enables
+    offline template-only mode and `--mol1-msa-server URL` supports custom MMseqs2
+    servers (including UniRef-only servers).
+- **Pose-agreement RMSD gating and reversible 3-tier ranking:**
+  - Computes target-aligned binder Cα RMSD between each accepted AF2 complex and the
+    top-ranked Mol-1 `.cif` (preserving `HETATM MSE` / protonation aliases and bounded
+    lazy homomer chain permutations) with an adjustable cutoff (`--mol1-max-rmsd 2.5` Å
+    default; `<= 0` disables).
+  - Ranks designs into strict tiers (`ok` -> `pose_mismatch` -> `clash` ->
+    `failed`/unscored) by 5-sample mean symmetrized `Mol1_Interface_ipTM`, persisting
+    durable results to file-locked `Mol1/mol1_scores.csv` without mutating `Accepted/` or
+    `mpnn_design_stats.csv`.
+  - `--finalize-only --rank-by i_pTM|ipSAE|mol1` (optionally with a new
+    `--mol1-max-rmsd`) switches rankings and re-gates existing Mol-1 predictions strictly
+    on CPU and offline without re-folding or network calls.
+- **Inline scoring, post-worker catch-up, standalone rescorer, and installer:**
+  - Scores accepted designs immediately inline when VRAM or unified-RAM headroom permits
+    (fail-open and memory-capped via `--memory`), falling back to guaranteed post-worker
+    catch-up after design workers release GPU memory (routing single-worker `--mol1`
+    campaigns through the coordinator for 100% VRAM handoff, with single-flight weight
+    warmup and dynamic multi-GPU queue scheduling).
+  - Adds standalone pure-stdlib rescorer `extras/rescore_accepted_with_mol1.py`
+    (supporting `--top N`, `--gpus`, `--max-rmsd`, `--force`, and provenance-hashed cache
+    reuse) and optional installer `extras/install_colabfold_af3.sh` (also wired via
+    `--with-mol1` in `install_linux.sh` / `install_apple_silicon.sh`, supporting Linux
+    `x86_64`/`aarch64` CUDA toolkits with `libcublas.so` verification, `--rpath`,
+    `--archs`, and Apple Silicon Metal).
+
 ## v2.3.0 (2026-12-14)
 
 Focused on faster out-of-the-box NVIDIA single-worker campaigns, fewer compilation pauses

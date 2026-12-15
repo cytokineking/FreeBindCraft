@@ -44,6 +44,10 @@ _trajectory_scheduler_mod = _load_stdlib_module(
 _campaign_state_mod = _load_stdlib_module(
     "_bindcraft_campaign_state", os.path.join("functions", "campaign_state.py")
 )
+_contracts_mod = _load_stdlib_module(
+    "_bindcraft_contracts", os.path.join("functions", "contracts.py")
+)
+_mol1_mod = _bindcraft_stdlib.load_mol1_utils(repo_root=_BINDCRAFT_ROOT)
 _design_workers_mod = _load_stdlib_module(
     "_bindcraft_design_workers", os.path.join("functions", "design_workers.py")
 )
@@ -153,9 +157,27 @@ parser.add_argument('--no-animations', action='store_true',
                     help='Disable saving design animations (default; overrides advanced settings)')
 parser.add_argument('--interactive', action='store_true',
                     help='Force interactive mode to collect target settings and options')
-parser.add_argument('--rank-by', type=str, default='i_pTM',
-                    choices=['i_pTM', 'ipSAE'],
-                    help='Metric to rank final designs by (default: i_pTM)')
+parser.add_argument('--rank-by', type=str, default=None,
+                    choices=['i_pTM', 'ipSAE', 'mol1'],
+                    help='Metric to rank final designs by (default: i_pTM, or mol1 when --mol1 is enabled)')
+parser.add_argument('--mol1', action='store_true', default=False,
+                    help='Opt-in Mol-1 co-folding validation of accepted designs via native cf-af3 --model=mol1 (defaults --rank-by to mol1)')
+parser.add_argument('--mol1-recycles', type=int, default=19,
+                    help='Trunk recycles passed to cf-af3 --recycles (N+1 passes; default: 19 = 20 passes)')
+parser.add_argument('--mol1-samples', type=int, default=5,
+                    help='Diffusion samples per design for Mol-1 validation (default: 5)')
+parser.add_argument('--mol1-max-rmsd', type=float, default=2.5,
+                    help='Target-aligned binder CA RMSD cutoff in Angstroms for Mol-1 pose agreement (<= 0 disables; default: 2.5)')
+parser.add_argument('--mol1-no-msa', '--no-msa', dest='mol1_no_msa', action='store_true', default=False,
+                    help='Disable target-only ColabFold MSA search for Mol-1 (no target sequences sent; uses target template)')
+parser.add_argument('--mol1-msa-server', type=str, default=None,
+                    help='Custom MMseqs2 / ColabFold MSA server URL (env: BINDCRAFT_MOL1_MSA_SERVER, COLABFOLD_MSA_SERVER)')
+parser.add_argument('--mol1-bin', type=str, default=None,
+                    help='Explicit path to native cf-af3 binary (env: CF_AF3_BIN)')
+parser.add_argument('--mol1-weights-dir', type=str, default=None,
+                    help='Directory containing Mol-1 weights passed to cf-af3 --weights-dir (env: LOCALFOLD_WEIGHTS_DIR)')
+parser.add_argument('--mol1-force', action='store_true', default=False,
+                    help='Recompute cached Mol-1 predictions instead of reusing valid Mol1/ outputs')
 parser.add_argument('--auto-multi-gpu', action=argparse.BooleanOptionalAction, default=None,
                     help='Automatically fan out design workers across visible GPUs (default: on; --no-auto-multi-gpu keeps one process)')
 parser.add_argument('--gpu-ids', type=str, default=None,
@@ -223,6 +245,19 @@ if args.gpu_memory_cap is not None:
             or _gmc_val > 1.0
         ):
             parser.error("--gpu-memory-cap must be 'auto' or a finite number in (0, 1]")
+if args.mol1_recycles < 0:
+    parser.error('--mol1-recycles must be non-negative')
+if args.mol1_samples < 1:
+    parser.error('--mol1-samples must be positive')
+if (
+    args.mol1_max_rmsd != args.mol1_max_rmsd
+    or args.mol1_max_rmsd in (float('inf'), float('-inf'))
+):
+    parser.error('--mol1-max-rmsd must be a finite number')
+if args.rank_by is None:
+    args.rank_by = 'mol1' if args.mol1 else 'i_pTM'
+elif args.rank_by == 'mol1':
+    args.mol1 = True
 if args.seed is not None:
     _requested_seed = args.seed
 else:
@@ -487,11 +522,22 @@ def _prompt_interactive_and_prepare_args(args):
         print("\nRanking method for final designs:")
         print("1. i_pTM (interface predicted TM-score)")
         print("2. ipSAE (interface predicted Structural Alignment Error)")
-        rank_choice = _input_with_default("Choose ranking method (press Enter for i_pTM):", "")
-        if rank_choice.strip() == '2':
-            rank_by_metric = 'ipSAE'
-        else:
-            rank_by_metric = 'i_pTM'
+        print("3. mol1 (Mol-1 co-folding interface ipTM + pose-RMSD gate; fetches target-only ColabFold MSA unless --no-msa)")
+        _rank_default_name = args.rank_by if args.rank_by in ('i_pTM', 'ipSAE', 'mol1') else ('mol1' if args.mol1 else 'i_pTM')
+        _rank_default_num = {'i_pTM': '1', 'ipSAE': '2', 'mol1': '3'}[_rank_default_name]
+        rank_choice = _input_with_default(
+            f"Choose ranking method (press Enter for {_rank_default_name}):", _rank_default_num
+        ).strip().lower()
+        rank_by_metric = {
+            '1': 'i_pTM', 'i_ptm': 'i_pTM',
+            '2': 'ipSAE', 'ipsae': 'ipSAE',
+            '3': 'mol1', 'mol1': 'mol1',
+        }.get(rank_choice, _rank_default_name)
+        if rank_by_metric == 'mol1' and _mol1_mod.resolve_cf_af3_binary(getattr(args, "mol1_bin", None)) is None:
+            print(
+                "Warning: native `cf-af3` was not found on this machine. "
+                "Install it first with `bash extras/install_colabfold_af3.sh` (or set CF_AF3_BIN)."
+            )
 
         # Summary for confirmation
         print("\nConfiguration Summary:")
@@ -552,6 +598,8 @@ def _prompt_interactive_and_prepare_args(args):
     args.no_pyrosetta = (not run_with_pyrosetta)
     args.backend = selected_backend
     args.rank_by = rank_by_metric
+    if rank_by_metric == 'mol1':
+        args.mol1 = True
 
     return args
 
@@ -609,7 +657,11 @@ if getattr(args, "animations", False):
 elif getattr(args, "no_animations", False):
     advanced_settings["save_design_animations"] = False
 
-rank_by_column = f"Average_{args.rank_by}"
+rank_by_column = _contracts_mod.resolve_rank_by_column(args.rank_by)
+try:
+    _mol1_config = _mol1_mod.resolve_mol1_config(args)
+except ValueError as _mol1_cfg_err:
+    parser.error(str(_mol1_cfg_err))
 
 try:
     _target_designs = _campaign_state_mod.validate_target_designs(
@@ -652,7 +704,105 @@ def _prepare_owner_outputs():
     return paths
 
 
-# Standalone single-owner finalization (CPU-only; no JAX/GPU required)
+def _resolve_mol1_starting_pdb():
+    raw_pdb = target_settings.get("starting_pdb")
+    if raw_pdb:
+        expanded = os.path.expanduser(str(raw_pdb))
+        if os.path.isfile(expanded):
+            return expanded
+        manifest_path = os.path.join(_out_root, _mol1_mod.MOL1_DIRNAME, _mol1_mod.MOL1_MANIFEST_FILENAME)
+        template_path = os.path.join(_out_root, _mol1_mod.MOL1_DIRNAME, _mol1_mod.MOL1_TEMPLATE_RELPATH)
+        if os.path.isfile(manifest_path) and os.path.isfile(template_path):
+            return None
+        return expanded
+    return None
+
+
+def _resolve_mol1_gpu_ids(mgc=None, worker_plan=None):
+    if worker_plan:
+        return list(dict.fromkeys(
+            str(w["gpu"]) for w in worker_plan
+            if w.get("gpu") is not None and not _design_workers_mod._is_metal_gpu_id(str(w["gpu"]))
+        ))
+    raw_ids = (mgc or {}).get("gpu_ids") if isinstance(mgc, dict) else getattr(args, "gpu_ids", None)
+    try:
+        selected = _design_workers_mod.selected_design_gpus(raw_ids)
+    except ValueError:
+        if raw_ids is not None and str(raw_ids).strip().lower() not in ("", "all"):
+            raise
+        selected = []
+    return list(dict.fromkeys(
+        str(g) for g in selected if g and not _design_workers_mod._is_metal_gpu_id(str(g))
+    ))
+
+
+def _print_mol1_top_summary(limit=5):
+    if rank_by_column != "Mol1_Interface_ipTM" or not os.path.isfile(final_csv):
+        return
+    import csv as _csv
+    try:
+        with open(final_csv, "r", encoding="utf-8-sig", newline="") as _fh:
+            _rows = list(_csv.DictReader(_fh))
+        if _rows:
+            print(_mol1_mod.format_mol1_summary_table(_rows, rank_by="mol1", limit=limit), flush=True)
+    except OSError:
+        pass
+
+
+def _run_mol1_catchup_for_finalize(
+    *,
+    design_paths,
+    cf_af3_bin=None,
+    gpu_ids=None,
+    strict=False,
+    check_cancelled=None,
+):
+    try:
+        res = _mol1_mod.run_mol1_catchup(
+            _out_root,
+            config=_mol1_config,
+            starting_pdb=_resolve_mol1_starting_pdb(),
+            chains=target_settings.get("chains"),
+            mpnn_csv=mpnn_csv,
+            design_paths=design_paths,
+            cf_af3_bin=cf_af3_bin,
+            gpu_ids=gpu_ids or None,
+            check_cancelled=check_cancelled,
+        )
+        if res.get("total", 0) > 0:
+            print(
+                f"Mol-1 catch-up: total={res['total']} attempted={res['attempted']} "
+                f"scored={res['scored']} cached={res['cached']} re_gated={res['re_gated']} "
+                f"ok={res['ok']} pose_mismatch={res['pose_mismatch']} "
+                f"clash={res['clash']} failed={res['failed']}",
+                flush=True,
+            )
+        return res
+    except InterruptedError:
+        raise
+    except _mol1_mod.Mol1UnavailableError:
+        if strict:
+            raise
+        print(
+            "Warning: Mol-1 catch-up skipped because cf-af3 is unavailable; "
+            "finalizing with existing scores.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    except Exception as _mol1_err:
+        if strict:
+            raise
+        print(
+            f"Warning: Mol-1 post-worker catch-up failed ({_mol1_err}); "
+            f"continuing to finalize accepted designs ranked by {rank_by_column}.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+
+# Standalone single-owner finalization (strictly CPU-only and network-free; no JAX/GPU/cf-af3)
 if args.finalize_only:
     if not os.path.isdir(_out_root) or os.path.islink(_out_root):
         print(
@@ -665,6 +815,30 @@ if args.finalize_only:
             design_paths = _campaign_state_mod.generate_directories(_out_root)
             _campaign_state_mod.locked_migrate_csv_columns(trajectory_csv, trajectory_labels)
             _campaign_state_mod.locked_migrate_csv_columns(mpnn_csv, design_labels)
+            if _mol1_config.enabled:
+                _explicit_rmsd = any(
+                    tok == "--mol1-max-rmsd" or tok.startswith("--mol1-max-rmsd=")
+                    for tok in sys.argv[1:]
+                )
+                if _explicit_rmsd:
+                    _reg = _mol1_mod.regate_mol1_scores_offline(_out_root, max_rmsd=_mol1_config.max_rmsd)
+                    if _reg["total"] > 0:
+                        print(
+                            f"Mol-1 offline re-gate (max_rmsd={_mol1_config.max_rmsd}): "
+                            f"re_gated={_reg['re_gated']} ok={_reg['ok']} "
+                            f"pose_mismatch={_reg['pose_mismatch']} clash={_reg['clash']} failed={_reg['failed']}",
+                            flush=True,
+                        )
+                _accepted_map = _campaign_state_mod.valid_accepted_pdb_map(design_paths)
+                _scored_map = _campaign_state_mod.load_mol1_scores_by_design(_out_root)
+                _missing_mol1 = sum(1 for d in _accepted_map if d not in _scored_map)
+                if _missing_mol1 > 0:
+                    print(
+                        f"Note: {_missing_mol1}/{len(_accepted_map)} accepted design(s) have no Mol-1 scores yet "
+                        "(placed in Tier 2). Run `python3 extras/rescore_accepted_with_mol1.py --design-path "
+                        f"{_out_root} --settings {settings_path}` to score them.",
+                        flush=True,
+                    )
             _fin_ledger = _campaign_state_mod.CampaignState(_out_root)
             _rc, _ = _fin_ledger.finalize_campaign(
                 design_paths=design_paths,
@@ -681,7 +855,12 @@ if args.finalize_only:
                 target_designs=_target_designs,
                 max_trajectories=_max_traj_cap,
             )
+            if _rc == 0:
+                _print_mol1_top_summary()
         sys.exit(_rc)
+    except (_mol1_mod.Mol1UnavailableError, FileNotFoundError, ValueError, RuntimeError) as _mol1_fin_err:
+        print(f"Error: {_mol1_fin_err}", file=sys.stderr)
+        sys.exit(2)
     except _campaign_state_mod.CampaignOwnerLockError as _lock_err:
         print(f"Error: {_lock_err}", file=sys.stderr)
         sys.exit(1)
@@ -732,6 +911,17 @@ def _build_worker_command(cli_args, s_path, f_path, a_path):
         cmd.append("--no-animations")
     if getattr(cli_args, "no_fast_kernels", False):
         cmd.append("--no-fast-kernels")
+    if getattr(cli_args, "mol1", False):
+        cmd.append("--mol1")
+        cmd.extend(["--mol1-recycles", str(cli_args.mol1_recycles)])
+        cmd.extend(["--mol1-samples", str(cli_args.mol1_samples)])
+        cmd.extend(["--mol1-max-rmsd", str(cli_args.mol1_max_rmsd)])
+        if getattr(cli_args, "mol1_no_msa", False):
+            cmd.append("--mol1-no-msa")
+        if getattr(cli_args, "mol1_bin", None):
+            cmd.extend(["--mol1-bin", str(cli_args.mol1_bin)])
+        if getattr(cli_args, "mol1_weights_dir", None):
+            cmd.extend(["--mol1-weights-dir", str(cli_args.mol1_weights_dir)])
     return cmd
 
 
@@ -807,13 +997,29 @@ else:
         design_paths=design_paths,
     )
 
-    # Fast-path CPU finalization when already complete or exhausted (before GPU discovery / JAX import).
+    # Fast-path finalization when already complete or exhausted (checked before preflight so
+    # fully cached completed campaigns never fail if cf-af3 was later removed).
     _early_stop = _campaign_ledger.determine_stop_reason(
         design_paths=design_paths,
         allow_manual_fallback=False,
         **_stop_reason_kwargs,
     )
     if _early_stop in ("goal_reached", "max_trajectories_reached", "low_acceptance_rate"):
+        if _mol1_config.enabled:
+            try:
+                _fast_mol1_gpus = _resolve_mol1_gpu_ids(multi_gpu_config)
+            except ValueError as _gpu_err:
+                _campaign_ledger.mark_failed(
+                    stop_reason="error", workers_failed=0,
+                    design_paths=design_paths, expected_invocation_id=invocation_id,
+                )
+                print(f"Error: {_gpu_err}", file=sys.stderr)
+                sys.exit(2)
+            _run_mol1_catchup_for_finalize(
+                design_paths=design_paths,
+                gpu_ids=_fast_mol1_gpus,
+                strict=False,
+            )
         _rc, _ = _campaign_ledger.finalize_campaign(
             design_paths=design_paths,
             mpnn_csv=mpnn_csv,
@@ -826,7 +1032,25 @@ else:
             stop_reason_kwargs=_stop_reason_kwargs,
             expected_invocation_id=invocation_id,
         )
+        if _rc == 0:
+            _print_mol1_top_summary()
         sys.exit(_rc)
+
+    _mol1_cf_bin = None
+    if _mol1_config.enabled:
+        try:
+            _mol1_cf_bin = _mol1_mod.preflight_mol1(
+                _mol1_config,
+                starting_pdb=_resolve_mol1_starting_pdb(),
+                chains=target_settings.get("chains"),
+            )
+        except (_mol1_mod.Mol1UnavailableError, FileNotFoundError, ValueError) as _mol1_err:
+            _campaign_ledger.mark_failed(
+                stop_reason="error", workers_failed=0,
+                design_paths=design_paths, expected_invocation_id=invocation_id,
+            )
+            print(f"Error: {_mol1_err}", file=sys.stderr)
+            sys.exit(2)
 
     # Reconcile provisional final_design_stats.csv from Accepted/ + mpnn_design_stats.csv
     # before launching workers so live monitors see all previously accepted designs cleanly
@@ -897,11 +1121,18 @@ else:
     _trajectory_budget = _campaign_ledger.remaining_trajectory_budget()
     _single_worker_gpu = None
     _planned_single_worker = None
+    _worker_plan = []
+    _unbounded_count = 0
 
-    if multi_gpu_config["auto_multi_gpu"]:
+    if multi_gpu_config["auto_multi_gpu"] or _mol1_config.enabled:
+        _plan_cfg = multi_gpu_config
+        if not multi_gpu_config["auto_multi_gpu"]:
+            # Route even 1-worker --mol1 runs through launch_design_workers so JAX/tmol release
+            # 100% of VRAM before post-worker Mol-1 catch-up runs.
+            _plan_cfg = dict(multi_gpu_config, workers_per_gpu=1, design_workers=1)
         try:
             _worker_plan, _unbounded_count = _design_workers_mod.plan_design_workers(
-                multi_gpu_config,
+                _plan_cfg,
                 residue_count=_total_res,
                 min_residue_count=_min_total_res,
                 target_residue_count=_target_res or None,
@@ -926,76 +1157,139 @@ else:
 
         for _plan_line in _design_workers_mod.format_plan_summary(_worker_plan):
             print(_plan_line, flush=True)
-        for _hint_line in _design_workers_mod.format_mps_packing_hints(_worker_plan):
-            print(_hint_line, flush=True)
+        if multi_gpu_config["auto_multi_gpu"]:
+            for _hint_line in _design_workers_mod.format_mps_packing_hints(_worker_plan):
+                print(_hint_line, flush=True)
 
-        if len(_worker_plan) >= 2:
-            _coord_relax_mod = _load_stdlib_module(
-                "_bindcraft_relax_backends_coord", os.path.join("functions", "relax_backends.py")
+    if len(_worker_plan) >= 2 or (_mol1_config.enabled and len(_worker_plan) >= 1):
+        _coord_relax_mod = _load_stdlib_module(
+            "_bindcraft_relax_backends_coord", os.path.join("functions", "relax_backends.py")
+        )
+        try:
+            _coord_relax_backend = _coord_relax_mod.resolve_relax_backend(getattr(args, "relax_backend", None))
+            _coord_traj_relax_backend = _coord_relax_mod.resolve_trajectory_relax_backend(
+                getattr(args, "trajectory_relax_backend", None),
+                relax_backend=getattr(args, "relax_backend", None),
             )
+            if _coord_relax_backend == "omm-cuda" or _coord_traj_relax_backend == "omm-cuda":
+                _coord_relax_mod.require_omm_relax_binary()
+        except (ValueError, _coord_relax_mod.OmmRelaxUnavailableError) as _coord_relax_err:
+            _campaign_ledger.mark_failed(
+                stop_reason="error", workers_failed=0,
+                design_paths=design_paths, expected_invocation_id=invocation_id,
+            )
+            print(f"Error: {_coord_relax_err}", file=sys.stderr)
+            sys.exit(1)
+        _mol1_plan_cuda_gpus = []
+        if _mol1_config.enabled:
+            _mol1_plan_cuda_gpus = _resolve_mol1_gpu_ids(worker_plan=_worker_plan)
             try:
-                _coord_relax_backend = _coord_relax_mod.resolve_relax_backend(getattr(args, "relax_backend", None))
-                _coord_traj_relax_backend = _coord_relax_mod.resolve_trajectory_relax_backend(
-                    getattr(args, "trajectory_relax_backend", None),
-                    relax_backend=getattr(args, "relax_backend", None),
+                _mol1_mod.prepare_mol1_target(
+                    _out_root,
+                    _resolve_mol1_starting_pdb(),
+                    target_settings.get("chains"),
+                    _mol1_config,
+                    cf_af3_bin=_mol1_cf_bin,
+                    fetch_msa=False,
                 )
-                if _coord_relax_backend == "omm-cuda" or _coord_traj_relax_backend == "omm-cuda":
-                    _coord_relax_mod.require_omm_relax_binary()
-            except (ValueError, _coord_relax_mod.OmmRelaxUnavailableError) as _coord_relax_err:
+            except (FileNotFoundError, ValueError) as _mol1_prep_err:
                 _campaign_ledger.mark_failed(
                     stop_reason="error", workers_failed=0,
                     design_paths=design_paths, expected_invocation_id=invocation_id,
                 )
-                print(f"Error: {_coord_relax_err}", file=sys.stderr)
-                sys.exit(1)
-            _campaign_ledger.set_workers_planned(len(_worker_plan), expected_invocation_id=invocation_id)
-            if _trajectory_budget and len(_worker_plan) < _unbounded_count:
-                print(
-                    f"campaign fan-out held to {len(_worker_plan)} design worker(s) by a budget "
-                    f"of {_trajectory_budget} trajectories: a worker beyond the budget claims none",
-                    flush=True,
-                )
+                print(f"Error: Mol-1 target preparation failed: {_mol1_prep_err}", file=sys.stderr)
+                sys.exit(2)
+            if _mol1_config.use_msa:
+                try:
+                    _mol1_mod.prepare_mol1_target(
+                        _out_root,
+                        _resolve_mol1_starting_pdb(),
+                        target_settings.get("chains"),
+                        _mol1_config,
+                        cf_af3_bin=_mol1_cf_bin,
+                        fetch_msa=True,
+                    )
+                except Exception as _mol1_msa_err:
+                    print(
+                        f"Warning: Mol-1 target MSA fetch failed ({_mol1_msa_err}); "
+                        "continuing AF2 design workers and deferring Mol-1 MSA fetch to post-worker catch-up "
+                        "(or pass --no-msa for template-only mode).",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        _campaign_ledger.set_workers_planned(len(_worker_plan), expected_invocation_id=invocation_id)
+        if _trajectory_budget and len(_worker_plan) < _unbounded_count:
+            print(
+                f"campaign fan-out held to {len(_worker_plan)} design worker(s) by a budget "
+                f"of {_trajectory_budget} trajectories: a worker beyond the budget claims none",
+                flush=True,
+            )
+        if len(_worker_plan) >= 2:
             print(
                 f"campaign fan-out: {len(_worker_plan)} design workers on GPUs "
                 f"{','.join(str(w['card']) for w in _worker_plan)}",
                 flush=True,
             )
-            _worker_cmd = _build_worker_command(args, settings_path, filters_path, advanced_path)
-            _launch_stagger = _design_workers_mod.effective_launch_stagger_seconds(
-                args, advanced_settings, multi_gpu_config, _worker_plan
+        else:
+            print(
+                f"campaign coordinator (Mol-1 VRAM handoff): 1 design worker on GPU {_worker_plan[0]['card']}",
+                flush=True,
             )
-            _exit_code = _design_workers_mod.launch_design_workers(
-                _worker_plan,
-                worker_command=_worker_cmd,
-                log_directory=os.path.join(_out_root, "workers"),
-                launch_stagger_seconds=_launch_stagger,
-                campaign_state=_campaign_ledger,
-                design_paths=design_paths,
-                finalize_campaign_fn=lambda check_cancelled=None: _campaign_ledger.finalize_campaign(
+        _worker_cmd = _build_worker_command(args, settings_path, filters_path, advanced_path)
+        _launch_stagger = _design_workers_mod.effective_launch_stagger_seconds(
+            args, advanced_settings, multi_gpu_config, _worker_plan
+        )
+
+        def _coordinator_finalize(check_cancelled=None):
+            if _mol1_config.enabled:
+                if check_cancelled is not None and check_cancelled():
+                    raise InterruptedError("Finalization cancelled before Mol-1 catch-up")
+                _run_mol1_catchup_for_finalize(
                     design_paths=design_paths,
-                    mpnn_csv=mpnn_csv,
-                    final_labels=final_labels,
-                    final_csv=final_csv,
-                    advanced_settings=advanced_settings,
-                    target_settings=target_settings,
-                    design_labels=design_labels,
-                    rank_by=rank_by_column,
-                    stop_reason_kwargs=_stop_reason_kwargs,
-                    expected_invocation_id=invocation_id,
-                    require_worker_reasons=True,
+                    cf_af3_bin=_mol1_cf_bin,
+                    gpu_ids=_mol1_plan_cuda_gpus,
+                    strict=False,
                     check_cancelled=check_cancelled,
-                ),
-                invocation_id=invocation_id,
-                owner_lock_fd=_campaign_owner_lock.fileno(),
+                )
+                if check_cancelled is not None and check_cancelled():
+                    raise InterruptedError("Finalization cancelled after Mol-1 catch-up")
+            _rc_fin, _st_fin = _campaign_ledger.finalize_campaign(
+                design_paths=design_paths,
+                mpnn_csv=mpnn_csv,
+                final_labels=final_labels,
+                final_csv=final_csv,
+                advanced_settings=advanced_settings,
+                target_settings=target_settings,
+                design_labels=design_labels,
+                rank_by=rank_by_column,
+                stop_reason_kwargs=_stop_reason_kwargs,
+                expected_invocation_id=invocation_id,
+                require_worker_reasons=True,
+                check_cancelled=check_cancelled,
             )
-            sys.exit(_exit_code)
-        elif len(_worker_plan) == 1:
-            _planned_single_worker = _worker_plan[0]
-            _single_worker_gpu = str(_planned_single_worker["gpu"])
-            # Pin exact planned CUDA card before JAX import (parent never called cuInit).
-            if not _design_workers_mod._is_metal_gpu_id(_single_worker_gpu):
-                os.environ["CUDA_VISIBLE_DEVICES"] = _single_worker_gpu
-    elif multi_gpu_config.get("gpu_ids") is not None:
+            if _rc_fin == 0:
+                _print_mol1_top_summary()
+            return _rc_fin, _st_fin
+
+        _exit_code = _design_workers_mod.launch_design_workers(
+            _worker_plan,
+            worker_command=_worker_cmd,
+            log_directory=os.path.join(_out_root, "workers"),
+            launch_stagger_seconds=_launch_stagger,
+            campaign_state=_campaign_ledger,
+            design_paths=design_paths,
+            finalize_campaign_fn=_coordinator_finalize,
+            invocation_id=invocation_id,
+            owner_lock_fd=_campaign_owner_lock.fileno(),
+        )
+        sys.exit(_exit_code)
+    elif multi_gpu_config["auto_multi_gpu"] and len(_worker_plan) == 1:
+        _planned_single_worker = _worker_plan[0]
+        _single_worker_gpu = str(_planned_single_worker["gpu"])
+        # Pin exact planned CUDA card before JAX import (parent never called cuInit).
+        if not _design_workers_mod._is_metal_gpu_id(_single_worker_gpu):
+            os.environ["CUDA_VISIBLE_DEVICES"] = _single_worker_gpu
+    elif (not multi_gpu_config["auto_multi_gpu"]) and (not _mol1_config.enabled) and multi_gpu_config.get("gpu_ids") is not None:
         try:
             _selected = _design_workers_mod.selected_design_gpus(multi_gpu_config["gpu_ids"])
         except ValueError as _gpu_err:
@@ -1351,6 +1645,7 @@ _scheduler_bin_count = (
 )
 _driver_stop_reason = None
 _tmol_prewarm_triggered = False
+_mol1_inline_state = {"deferred": False, "manifest": None, "cf_bin": None}
 trajectory_n = 1
 accepted_designs = 0
 attempted_trajectories = 0
@@ -1714,7 +2009,12 @@ try:
             if not schedule_checkpoint.finish_attempt(accepted_output_names()):
                 schedule_checkpoint = length_scheduler = None
 
-        rank_by_column = f"Average_{args.rank_by}"
+        _c_mod_loop = globals().get("_contracts_mod")
+        rank_by_column = (
+            _c_mod_loop.resolve_rank_by_column(args.rank_by)
+            if _c_mod_loop is not None
+            else ("Mol1_Interface_ipTM" if getattr(args, "rank_by", "i_pTM") == "mol1" else f"Average_{args.rank_by}")
+        )
         active_claim_id = None
 
         if _ledger is not None:
@@ -2876,6 +3176,27 @@ try:
                                                     if _c_tel is not None:
                                                         _c_tel.counts["n_mpnn_accepted"] += 1
 
+                                                    _m1_mod_inline = globals().get("_mol1_mod")
+                                                    if _m1_mod_inline is not None:
+                                                        _m1_mod_inline.maybe_score_design_inline(
+                                                            design_path=target_settings["design_path"],
+                                                            design_name=_c_name,
+                                                            sequence=_c_seq,
+                                                            accepted_pdb=_accepted_pdb_path,
+                                                            config=globals().get("_mol1_config"),
+                                                            inline_state=globals().get("_mol1_inline_state"),
+                                                            starting_pdb=target_settings.get("starting_pdb"),
+                                                            chains=target_settings.get("chains"),
+                                                            design_labels=design_labels,
+                                                            mpnn_data=mpnn_data,
+                                                            final_csv=final_csv,
+                                                            design_paths=design_paths,
+                                                            mpnn_csv=mpnn_csv,
+                                                            final_labels=final_labels,
+                                                            rank_by=rank_by_column,
+                                                            single_worker_gpu=globals().get("_single_worker_gpu"),
+                                                        )
+
                                                     if advanced_settings["save_design_animations"]:
                                                         accepted_animation = os.path.join(design_paths["Accepted/Animation"], f"{_c_design_name}.html")
                                                         if not os.path.exists(accepted_animation):
@@ -3465,6 +3786,12 @@ if schedule_checkpoint is not None and schedule_checkpoint.inflight is not None:
     schedule_checkpoint.finish_attempt(accepted_output_names())
 
 if _ledger is not None and not _coordinator_worker:
+    _c_mod_fin = globals().get("_contracts_mod")
+    _final_rank_by = (
+        _c_mod_fin.resolve_rank_by_column(args.rank_by)
+        if _c_mod_fin is not None
+        else ("Mol1_Interface_ipTM" if getattr(args, "rank_by", "i_pTM") == "mol1" else f"Average_{args.rank_by}")
+    )
     _rc, _ = _ledger.finalize_campaign(
         design_paths=design_paths,
         mpnn_csv=mpnn_csv,
@@ -3473,7 +3800,7 @@ if _ledger is not None and not _coordinator_worker:
         advanced_settings=advanced_settings,
         target_settings=target_settings,
         design_labels=design_labels,
-        rank_by=f"Average_{args.rank_by}",
+        rank_by=_final_rank_by,
         stop_reason_kwargs=dict(
             enable_rejection_check=bool(advanced_settings.get("enable_rejection_check", False)),
             start_monitoring=int(advanced_settings.get("start_monitoring", 600)),

@@ -10,10 +10,12 @@ ranking without touching GPU memory or loading scientific runtimes.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 import filecmp
+import importlib.util
 import io
 import json
 import math
@@ -22,6 +24,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 import uuid
@@ -33,12 +36,41 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
+
+def _load_sibling_contracts():
+    contracts_path = Path(__file__).resolve().with_name("contracts.py")
+    existing = sys.modules.get("_bindcraft_contracts")
+    if existing is not None and getattr(existing, "__file__", None):
+        if Path(existing.__file__).resolve() == contracts_path:
+            return existing
+    spec = importlib.util.spec_from_file_location("_bindcraft_contracts", contracts_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load contracts module at {contracts_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_bindcraft_contracts"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_CONTRACTS = _load_sibling_contracts()
+
 CAMPAIGN_STATE_FILENAME = ".campaign_state.json"
 CAMPAIGN_LOCK_FILENAME = ".campaign_state.lock"
 CAMPAIGN_OWNER_LOCK_FILENAME = ".campaign_owner.lock"
 FINALIZE_LOCK_FILENAME = ".finalize.lock"
 MPNN_SEQS_STATE_FILENAME = ".mpnn_sequences.json"
 MPNN_SEQS_LOCK_FILENAME = ".mpnn_sequences.lock"
+MOL1_DIRNAME: str = _CONTRACTS.MOL1_DIRNAME
+MOL1_SCORES_FILENAME: str = _CONTRACTS.MOL1_SCORES_FILENAME
+MOL1_SCORE_COLUMNS: tuple[str, ...] = _CONTRACTS.MOL1_SCORE_COLUMNS
+_MOL1_SCORE_COLUMN_SET: frozenset[str] = frozenset(MOL1_SCORE_COLUMNS)
+is_mol1_rank_by = _CONTRACTS.is_mol1_rank_by
+mol1_rank_sort_key = _CONTRACTS.mol1_rank_sort_key
+_RANK_BY_ALIASES: dict[str, str] = {
+    "i_pTM": "Average_i_pTM",
+    "ipSAE": "Average_ipSAE",
+    "mol1": "Mol1_Interface_ipTM",
+}
 
 ACCEPTED_PDB_RE = re.compile(r"^(.+)_model(\d+)\.pdb$")
 RANKED_PDB_RE = re.compile(r"^(\d+)_(.+)_model(\d+)\.pdb$")
@@ -766,6 +798,35 @@ def _read_provisional_csv_unlocked(
     return existing_header, existing_rows
 
 
+def _expand_with_mol1_columns(columns: list[str]) -> list[str]:
+    """Return a copy of ``columns`` with any missing ``MOL1_SCORE_COLUMNS`` appended in order."""
+    out = list(columns)
+    seen = set(out)
+    for col in MOL1_SCORE_COLUMNS:
+        if col not in seen:
+            out.append(col)
+            seen.add(col)
+    return out
+
+
+def _merge_mol1_row(
+    row: Mapping[str, str],
+    mol1_by_design: Mapping[str, Mapping[str, str]],
+    design_name: str,
+) -> dict[str, str]:
+    """Return a copy of ``row`` enriched with ``MOL1_SCORE_COLUMNS`` when sequence provenance matches."""
+    merged = dict(row)
+    mol1_vals = mol1_by_design.get(design_name)
+    if mol1_vals is not None:
+        row_seq = (merged.get("Sequence") or "").strip().upper()
+        mol1_seq = (mol1_vals.get("Sequence") or "").strip().upper()
+        if row_seq and mol1_seq and row_seq != mol1_seq:
+            mol1_vals = None
+    for col in MOL1_SCORE_COLUMNS:
+        merged[col] = mol1_vals.get(col, "") if mol1_vals is not None else merged.get(col, "")
+    return merged
+
+
 def locked_append_provisional_final_row(
     final_csv: str | os.PathLike,
     row_values: list | dict[str, object],
@@ -795,9 +856,9 @@ def locked_append_provisional_final_row(
             target, columns, key_column, strict_provisional=True
         )
 
-        if isinstance(row_values, dict) or columns is not None:
-            row_map = row_values if isinstance(row_values, dict) else dict(zip(columns, row_values))
-            target_cols = existing_header or list(columns if columns is not None else row_map.keys())
+        if isinstance(row_values, Mapping) or columns is not None:
+            row_map = dict(row_values) if isinstance(row_values, Mapping) else dict(zip(columns, row_values))
+            target_cols = list(existing_header) if existing_header else list(columns if columns is not None else row_map.keys())
             formatted = [
                 fill_value if row_map.get(col) is None else str(row_map.get(col, fill_value))
                 for col in target_cols
@@ -805,7 +866,7 @@ def locked_append_provisional_final_row(
         else:
             if not existing_header:
                 raise ValueError("columns required when creating provisional final CSV from positional values")
-            target_cols = existing_header
+            target_cols = list(existing_header)
             formatted = [fill_value if v is None else str(v) for v in row_values]
             if len(formatted) < len(target_cols):
                 formatted.extend([fill_value] * (len(target_cols) - len(formatted)))
@@ -815,10 +876,10 @@ def locked_append_provisional_final_row(
             key_idx = target_cols.index(key_column)
             new_key = formatted[key_idx].strip() if key_idx < len(formatted) else ""
             if new_key:
-                for row in existing_rows:
-                    if key_idx < len(row) and row[key_idx].strip() == new_key:
-                        already_present = True
-                        break
+                already_present = any(
+                    key_idx < len(row) and row[key_idx].strip() == new_key
+                    for row in existing_rows
+                )
 
         resulting_count = len(existing_rows) + (0 if already_present else 1)
         if expected_min_rows is not None and resulting_count < expected_min_rows:
@@ -829,13 +890,11 @@ def locked_append_provisional_final_row(
         if already_present:
             return False
 
-        normalized_rows: list[list[str]] = [list(row) for row in existing_rows]
-
         with _atomic_write_file(target, newline="") as stream:
             writer = csv.writer(stream)
             if target_cols:
                 writer.writerow(target_cols)
-            writer.writerows(normalized_rows)
+            writer.writerows(existing_rows)
             writer.writerow(formatted)
         return True
 
@@ -889,6 +948,7 @@ def locked_reconcile_provisional_final_csv(
     read ``OSError`` propagates so healthy published rows are never overwritten).
     """
     accepted_dir = Path(design_paths["Accepted"])
+    design_root = accepted_dir.parent
     mpnn_path = Path(mpnn_csv)
     final_path = Path(final_csv)
     final_path.parent.mkdir(parents=True, exist_ok=True)
@@ -900,9 +960,19 @@ def locked_reconcile_provisional_final_csv(
         else []
     )
 
+    mol1_by_design = load_mol1_scores_by_design(design_root)
+    effective_rank_by = _normalize_rank_by(rank_by)
+    mol1_ranking = is_mol1_rank_by(effective_rank_by)
+    include_mol1 = (
+        bool(mol1_by_design)
+        or mol1_ranking
+        or any(col in _MOL1_SCORE_COLUMN_SET for col in final_labels)
+    )
+    reconcile_labels = _expand_with_mol1_columns(list(final_labels)) if include_mol1 else list(final_labels)
+
     # Preserve appearance order for unique designs; if duplicate Design rows exist,
     # select the highest-scoring row matching finalize_ranked_outputs() semantics.
-    best_by_design: dict[str, tuple[tuple[int, float], dict[str, str]]] = {}
+    best_by_design: dict[str, tuple[tuple, dict[str, str]]] = {}
     ordered_designs: list[str] = []
     for row in rows:
         design_name = (row.get("Design") or row.get("\ufeffDesign") or "").strip()
@@ -914,12 +984,18 @@ def locked_reconcile_provisional_final_csv(
         src_pdb = accepted_dir / binder
         if not is_valid_accepted_pdb_path(src_pdb):
             continue
-        score_key = _sort_metric_key(row.get(rank_by)) if rank_by else (0, 0.0)
+        merged_row = _merge_mol1_row(row, mol1_by_design, design_name) if include_mol1 else row
+        if mol1_ranking:
+            score_key: tuple = mol1_rank_sort_key(merged_row)
+        elif effective_rank_by:
+            score_key = _sort_metric_key(merged_row.get(effective_rank_by))
+        else:
+            score_key = (0, 0.0)
         if design_name not in best_by_design:
             ordered_designs.append(design_name)
-            best_by_design[design_name] = (score_key, row)
-        elif rank_by and score_key < best_by_design[design_name][0]:
-            best_by_design[design_name] = (score_key, row)
+            best_by_design[design_name] = (score_key, merged_row)
+        elif effective_rank_by and score_key < best_by_design[design_name][0]:
+            best_by_design[design_name] = (score_key, merged_row)
 
     provisional_rows: list[list[str]] = []
     for design_name in ordered_designs:
@@ -928,18 +1004,18 @@ def locked_reconcile_provisional_final_csv(
             "" if label == "Rank" else (
                 design_name if label == "Design" else row.get(label, "")
             )
-            for label in final_labels
+            for label in reconcile_labels
         ])
 
     with locked_file(_csv_lock_path(final_path)):
         if final_path.is_symlink():
             raise InventoryValidationError(f"{final_path.name} must not be a symlink")
-        out_header = list(final_labels)
+        out_header = list(reconcile_labels)
         out_rows = list(provisional_rows)
         if preserve_existing_valid and final_path.exists() and final_path.stat().st_size > 0:
             try:
                 cur_header, cur_rows = _read_provisional_csv_unlocked(
-                    final_path, final_labels, "Design", strict_provisional=True
+                    final_path, reconcile_labels, "Design", strict_provisional=True
                 )
             except InventoryValidationError:
                 # Only replace on genuine provisional corruption; let transient OSError propagate
@@ -948,16 +1024,33 @@ def locked_reconcile_provisional_final_csv(
             if cur_header and "Design" in cur_header:
                 # Sibling healer already produced a valid CSV; merge missing designs without
                 # dropping rows written concurrently after our mpnn_csv snapshot.
-                out_header = cur_header
-                cur_design_idx = cur_header.index("Design")
-                existing_keys = {
-                    r[cur_design_idx].strip()
-                    for r in cur_rows
-                    if cur_design_idx < len(r) and r[cur_design_idx].strip()
-                }
-                merged_rows: list[list[str]] = [list(r) for r in cur_rows]
+                out_header = (
+                    _expand_with_mol1_columns(cur_header)
+                    if include_mol1
+                    else list(cur_header)
+                )
+                pad_count = len(out_header) - len(cur_header)
+                cur_design_idx = out_header.index("Design")
+                mol1_col_indices = (
+                    {col: out_header.index(col) for col in MOL1_SCORE_COLUMNS if col in out_header}
+                    if include_mol1
+                    else {}
+                )
+                existing_keys: set[str] = set()
+                merged_rows: list[list[str]] = []
+                for r in cur_rows:
+                    row_out = list(r) + ([""] * pad_count if pad_count > 0 else [])
+                    dkey = row_out[cur_design_idx].strip() if cur_design_idx < len(row_out) else ""
+                    if dkey:
+                        existing_keys.add(dkey)
+                        if mol1_col_indices and dkey in mol1_by_design:
+                            mol1_vals = mol1_by_design[dkey]
+                            for col, col_idx in mol1_col_indices.items():
+                                if mol1_vals.get(col):
+                                    row_out[col_idx] = mol1_vals[col]
+                    merged_rows.append(row_out)
                 for prov_row in provisional_rows:
-                    row_map = dict(zip(final_labels, prov_row))
+                    row_map = dict(zip(reconcile_labels, prov_row))
                     dkey = (row_map.get("Design") or "").strip()
                     if dkey and dkey not in existing_keys:
                         existing_keys.add(dkey)
@@ -1230,6 +1323,72 @@ def locked_release_mpnn_sequence(
 
 # --- Verified archival & single-owner atomic ranking ---
 
+def _normalize_rank_by(rank_by: str | None) -> str | None:
+    if rank_by is None:
+        return None
+    key = str(rank_by).strip()
+    return _RANK_BY_ALIASES.get(key, key)
+
+
+def load_mol1_scores_by_design(
+    design_root: str | os.PathLike,
+    *,
+    strict_errors: bool = False,
+    full_rows: bool = False,
+) -> dict[str, dict[str, str]]:
+    """Read ``<design_root>/Mol1/mol1_scores.csv`` under lock if present as a regular file.
+
+    Preserves ``Sequence`` (and full ledger columns when ``full_rows=True``) so callers can
+    verify sequence provenance before joining scores into ``final_design_stats.csv``.
+    When ``strict_errors=True``, read/parse failures raise instead of returning ``{}`` so
+    write paths never silently wipe prior ledger rows.
+    """
+    mol1_dir = Path(design_root) / MOL1_DIRNAME
+    if mol1_dir.is_symlink() or not mol1_dir.is_dir():
+        return {}
+    scores_path = mol1_dir / MOL1_SCORES_FILENAME
+    if not scores_path.exists() and not scores_path.is_symlink():
+        return {}
+    if not _is_valid_regular_file(scores_path):
+        if strict_errors and scores_path.is_symlink():
+            raise InventoryValidationError(f"{scores_path.name} must not be a symlink")
+        return {}
+    scores_by_design: dict[str, dict[str, str]] = {}
+    with locked_file(_csv_lock_path(scores_path)):
+        if not _is_valid_regular_file(scores_path):
+            return {}
+        try:
+            with scores_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                reader = csv.DictReader(stream)
+                for row in reader:
+                    if not isinstance(row, dict):
+                        continue
+                    design_name = (row.get("Design") or row.get("\ufeffDesign") or "").strip()
+                    if not design_name:
+                        continue
+                    if full_rows:
+                        cleaned = {
+                            k.lstrip("\ufeff"): ("" if v is None else str(v).strip())
+                            for k, v in row.items()
+                            if k is not None
+                        }
+                        cleaned["Design"] = design_name
+                        scores_by_design[design_name] = cleaned
+                    else:
+                        entry = {
+                            col: ("" if row.get(col) is None else str(row.get(col)).strip())
+                            for col in MOL1_SCORE_COLUMNS
+                        }
+                        if row.get("Sequence") is not None:
+                            entry["Sequence"] = str(row.get("Sequence")).strip()
+                        scores_by_design[design_name] = entry
+        except (OSError, UnicodeDecodeError, csv.Error):
+            if strict_errors:
+                raise
+            return {}
+    return scores_by_design
+
+
 def _sort_metric_key(raw_value) -> tuple[int, float]:
     if raw_value is None or raw_value == "":
         return (1, 0.0)
@@ -1402,11 +1561,33 @@ def finalize_ranked_outputs(
 
     with locked_file(design_root / FINALIZE_LOCK_FILENAME):
         binder_by_design = valid_accepted_pdb_map(design_paths)
+        mol1_by_design = load_mol1_scores_by_design(design_root)
+        effective_rank_by = _normalize_rank_by(rank_by) or "Average_i_pTM"
+        mol1_ranking = is_mol1_rank_by(effective_rank_by)
+        include_mol1 = bool(mol1_by_design) or mol1_ranking
+
+        out_final_labels = _expand_with_mol1_columns(list(final_labels)) if include_mol1 else list(final_labels)
+        out_design_labels = _expand_with_mol1_columns(list(design_labels)) if include_mol1 else list(design_labels)
+
         rows: list[dict[str, str]] = []
         mpnn_path = Path(mpnn_csv)
         if binder_by_design:
-            rows = _load_authoritative_mpnn_rows(mpnn_path, require_when_accepted=True)
-            rows.sort(key=lambda row: _sort_metric_key(row.get(rank_by)))
+            raw_rows = _load_authoritative_mpnn_rows(mpnn_path, require_when_accepted=True)
+            if include_mol1:
+                rows = [
+                    _merge_mol1_row(
+                        raw_row,
+                        mol1_by_design,
+                        (raw_row.get("Design") or raw_row.get("\ufeffDesign") or "").strip(),
+                    )
+                    for raw_row in raw_rows
+                ]
+            else:
+                rows = raw_rows
+            if mol1_ranking:
+                rows.sort(key=mol1_rank_sort_key)
+            else:
+                rows.sort(key=lambda row: _sort_metric_key(row.get(effective_rank_by)))
 
         final_rows: list[list] = []
         ranked_copies: list[tuple[Path, str]] = []
@@ -1425,9 +1606,30 @@ def finalize_ranked_outputs(
                 continue
             matched_designs.add(design_name)
             ranked_name = f"{rank}_{design_name}_model{match.group(2)}.pdb"
-            final_rows.append([rank] + [row.get(label, "") for label in design_labels])
+            final_rows.append([rank] + [
+                design_name if label == "Design" else row.get(label, "")
+                for label in out_design_labels
+            ])
             ranked_copies.append((src_pdb, ranked_name))
             rank += 1
+
+        unmatched_accepted = sorted(set(binder_by_design) - matched_designs)
+        if unmatched_accepted:
+            warnings.warn(
+                f"Accepted PDB(s) missing from {mpnn_path.name} and omitted from ranked outputs: "
+                f"{', '.join(unmatched_accepted[:5])}"
+                + (f" (+{len(unmatched_accepted) - 5} more)" if len(unmatched_accepted) > 5 else ""),
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+        mol1_ok_count = 0
+        if include_mol1 and out_design_labels:
+            try:
+                st_idx = out_design_labels.index("Mol1_Status") + 1
+                mol1_ok_count = sum(1 for r in final_rows if str(r[st_idx]).strip() == "ok")
+            except ValueError:
+                mol1_ok_count = 0
 
         goal_reached = len(ranked_copies) >= target_count
         if not goal_reached and not finalize:
@@ -1436,6 +1638,7 @@ def finalize_ranked_outputs(
                 "finalized": False,
                 "accepted_designs": len(matched_designs),
                 "ranked_designs": len(_list_pdb_names(ranked_dir, require_nonempty=True)),
+                "mol1_ok_designs": mol1_ok_count,
             }
 
         if check_cancelled is not None and check_cancelled():
@@ -1463,7 +1666,7 @@ def finalize_ranked_outputs(
             ) as stream:
                 tmp_csv = Path(stream.name)
                 writer = csv.writer(stream)
-                writer.writerow(final_labels)
+                writer.writerow(out_final_labels)
                 writer.writerows(final_rows)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -1567,6 +1770,7 @@ def finalize_ranked_outputs(
             "finalized": True,
             "accepted_designs": len(matched_designs),
             "ranked_designs": len(ranked_copies),
+            "mol1_ok_designs": mol1_ok_count,
         }
 
 
@@ -1770,7 +1974,7 @@ class CampaignState:
                 "ranked_designs": len(ranked_pdb_names(design_paths)),
                 "target_designs": target,
                 "max_trajectories": max_traj,
-                "rank_by": str(rank_by),
+                "rank_by": _normalize_rank_by(rank_by) or "Average_i_pTM",
                 "invocation_id": inv_id,
                 "invocation_max_attempts": max_att,
                 "invocation_claimed_attempts": 0,
@@ -2066,7 +2270,7 @@ class CampaignState:
                 "claimed_trajectories": completed_val,
                 "accepted_designs": len(matched_accepted_designs(design_paths)),
                 "ranked_designs": int(ranked_designs),
-                "rank_by": str(rank_by),
+                "rank_by": _normalize_rank_by(rank_by) or "Average_i_pTM",
                 "stop_reason": str(stop_reason),
                 "goal_reached": bool(goal_reached),
                 "exhausted": bool(not goal_reached and stop_reason in EXHAUSTION_STOP_REASONS),
@@ -2144,11 +2348,12 @@ class CampaignState:
         if check_cancelled is not None and check_cancelled():
             raise InterruptedError("Finalization cancelled before staging")
 
+        canonical_rank_by = _normalize_rank_by(rank_by) or "Average_i_pTM"
         try:
             result = finalize_ranked_outputs(
                 design_paths, mpnn_csv, final_labels, final_csv,
                 advanced_settings, target_settings, design_labels,
-                rank_by=rank_by, finalize=True,
+                rank_by=canonical_rank_by, finalize=True,
                 on_before_publish=lambda: self.begin_finalization(expected_invocation_id=expected_invocation_id),
                 check_cancelled=check_cancelled,
                 require_all_tables=require_all_tables,
@@ -2182,7 +2387,7 @@ class CampaignState:
 
         final_state = self.mark_finalized(
             stop_reason=final_reason,
-            rank_by=rank_by,
+            rank_by=canonical_rank_by,
             design_paths=design_paths,
             ranked_designs=result["ranked_designs"],
             goal_reached=result["goal_reached"],
@@ -2192,4 +2397,18 @@ class CampaignState:
         )
         for line in format_campaign_close_messages(final_state):
             print(line, flush=True)
+        if is_mol1_rank_by(canonical_rank_by) and int(result.get("ranked_designs", 0)) > 0:
+            ok_cnt = int(result.get("mol1_ok_designs", 0))
+            total_ranked = int(result.get("ranked_designs", 0))
+            if ok_cnt == 0:
+                print(
+                    f"Warning: 0/{total_ranked} accepted design(s) passed the Mol-1 pose/clash gate "
+                    "(Tier 0); Accepted/Ranked/ contains disqualified/unscored designs in Tier 1/2.",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"Mol-1 gate summary: {ok_cnt}/{total_ranked} accepted design(s) passed Tier 0 (ok).",
+                    flush=True,
+                )
         return 0, final_state

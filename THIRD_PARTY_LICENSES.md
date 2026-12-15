@@ -230,3 +230,32 @@ permitted under Section 4 of [LICENSE](LICENSE)):
 3. **Preserve upstream notices:** Retain `/app/LICENSE`, `/app/THIRD_PARTY_LICENSES.md`,
    DeepMind's `/app/params/LICENSE` (`CC-BY-4.0`), and full BSD-3-Clause / MIT / LGPL /
    GPL notices for installed runtime packages.
+
+---
+
+## 8. Optional Mol-1 Co-Folding Runtime (`cf-af3`) and Model Weights
+
+FreeBindCraft's optional Mol-1 validation and ranking path (`--mol1`, `--rank-by mol1`)
+invokes an external, user-installed `cf-af3` executable built from upstream `colabfold-cuda`
+or `colabfold-metal` (optionally set up via `extras/install_colabfold_af3.sh`). Neither the
+`cf-af3` binary nor Mol-1 model weights are bundled in FreeBindCraft or installed by default;
+both are strictly opt-in and retain their own upstream licenses:
+
+- **`sokrypton/colabfold-cuda` and `sokrypton/colabfold-metal` (`cf-af3` runtime):**
+  - Sources: https://github.com/sokrypton/colabfold-cuda (Linux NVIDIA CUDA) and
+    https://github.com/sokrypton/colabfold-metal (Apple Silicon Metal).
+  - License: **Beerware License (Revision 42)** (`Sergey Ovchinnikov`; verbatim notice
+    preserved in Section 5 above).
+- **Mol-1 model code and checkpoint weights (Molence Bio):**
+  - Source: https://github.com/molence/Mol-1
+  - Technical report: https://arxiv.org/abs/2612.08103 (*Mol-1: Open Frontier Biomolecular Intelligence*, Molence Research Team, 2026).
+  - Source code license: **Apache-2.0** (Molence Bio / Molence Research Team).
+  - Hosted converted weights: https://huggingface.co/sokrypton/af3-any-model
+  - Model weights: Separately hosted converted checkpoint files
+    (https://huggingface.co/sokrypton/af3-any-model) fetched on demand by `cf-af3` /
+    `fetch-weights` into the user's local cache (default `~/.cache/localfold`, or
+    `LOCALFOLD_WEIGHTS_DIR`). These third-party weights are never bundled in FreeBindCraft,
+    are not claimed as Licensor weights under [LICENSE](LICENSE), and remain subject to
+    their upstream Molence Bio / hosting license terms; users and redistributors should
+    review and comply with those upstream terms before downloading or redistributing
+    checkpoint files.

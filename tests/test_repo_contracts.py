@@ -442,7 +442,8 @@ class RepoContractLintTests(unittest.TestCase):
         self.assertTrue(lint_repo.check_wizard_source_parity("bindcraft.py", reversed_selector))
 
         # 2) Removing ipSAE choice from bindcraft.py parser must fail
-        no_ipsae = bc_src.replace("choices=['i_pTM', 'ipSAE']", "choices=['i_pTM']")
+        no_ipsae = bc_src.replace("choices=['i_pTM', 'ipSAE', 'mol1']", "choices=['i_pTM', 'mol1']")
+        self.assertNotEqual(no_ipsae, bc_src)
         self.assertTrue(lint_repo.check_bindcraft_parser_ast_slice(no_ipsae))
 
         # 3) Broken .md reference in code and broken HTML <img src> in Markdown must fail

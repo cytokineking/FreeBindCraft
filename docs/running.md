@@ -81,7 +81,9 @@ can satisfy thresholds without measuring the intended property.
 Read the exact values before comparing pass rates across engines. [Metric contract](reference.md#backend-metrics)
 
 By default final designs are ranked by `Average_i_pTM`. Pass `--rank-by ipSAE` to sort by
-`Average_ipSAE`. The fork records trajectory ipSAE, per-model ipSAE and the model average.
+`Average_ipSAE`, or `--mol1` / `--rank-by mol1` to validate accepted complexes with Mol-1
+and rank by `Mol1_Interface_ipTM` ([Optional Mol-1 validation and ranking](#optional-mol-1-validation-and-ranking)).
+The fork records trajectory ipSAE, per-model ipSAE and the model average.
 When opening older CSVs it migrates headers and preserves existing data.
 A newly added column can be empty for a historical row.
 
@@ -92,9 +94,10 @@ A newly added column can be empty for a historical row.
 | `Trajectory/` | Designed backbones, relaxed structures, clashing and low-confidence trajectories, optional plots, animations and pickles. |
 | `MPNN/` | Sequence variants, binder predictions and relaxed complexes. |
 | `Accepted/`, `Accepted/Ranked/` | Passing complexes and final rank-prefixed PDBs. |
+| `Mol1/` | Optional Mol-1 validation outputs (`mol1_scores.csv`, `predictions/`, `target_manifest.json`, `templates/`, `msas/`). |
 | `Rejected/` | Rejected structures retained by the run. |
 | `trajectory_stats.csv`, `mpnn_design_stats.csv` | Trajectory and sequence/model measurements. |
-| `final_design_stats.csv` | Accepted designs updated incrementally during the run (blank `Rank` until finalization rewrites it sorted with `Rank` `1..N` matching `Accepted/Ranked/`; check `.campaign_state.json` `finalized` for completion). |
+| `final_design_stats.csv` | Accepted designs updated incrementally during the run (blank `Rank` until finalization rewrites it sorted with `Rank` `1..N` matching `Accepted/Ranked/`; includes 13 left-joined `Mol1_*` columns when `Mol1/mol1_scores.csv` exists; check `.campaign_state.json` `finalized` for completion). |
 | `failure_csv.csv`, `rejected_mpnn_full_stats.csv` | Failure counts and rejected-sequence statistics. |
 
 ## Resume or finalize
@@ -108,13 +111,122 @@ For CPU-only ranking of an existing run, invoke (or use `./run_apple_silicon.sh`
 python bindcraft.py --settings settings_target/my_target.json --finalize-only --rank-by ipSAE
 ```
 
+`--finalize-only` (including `--finalize-only --rank-by mol1`) is **strictly CPU-only and network-free**: it only re-gates and ranks existing `Mol1/mol1_scores.csv` rows and never calls `cf-af3` or the MSA server. Use `python3 extras/rescore_accepted_with_mol1.py` to generate or replace Mol-1 predictions.
+
 Sidecar telemetry is on by default for active campaign runs (`--finalize-only` exits before
 recorder initialization). Active invocations write process and device events to
 `<design_path>/telemetry/<invocation_id>/*.jsonl`. Set `BINDCRAFT_TELEMETRY=0` to disable it.
+
+## Optional Mol-1 validation and ranking
+
+FreeBindCraft supports opt-in orthogonal structure validation of accepted designs with
+[Mol-1](https://github.com/molence/Mol-1) (Molence Bio; [arXiv:2612.08103](https://arxiv.org/abs/2612.08103)) via Sergey Ovchinnikov’s native C++/CUDA/Metal `cf-af3` executable ([`colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda) on Linux
+NVIDIA CUDA or [`colabfold-metal`](https://github.com/sokrypton/colabfold-metal) on Apple Silicon Metal), adding **zero PyTorch
+dependency** to FreeBindCraft. Docker images do not pre-bundle `cf-af3` (run Mol-1
+natively or bind-mount `cf-af3` and its weights cache into the container).
+
+### One-time setup
+
+Build `cf-af3` from a pinned tested upstream revision and pre-fetch Mol-1 weights
+(cached in `~/.cache/localfold` by default, or pass `--weights-dir DIR` and set
+`LOCALFOLD_WEIGHTS_DIR` or `--mol1-weights-dir DIR`):
+
+```bash
+bash extras/install_colabfold_af3.sh
+```
+
+On GPU-less HPC login/build nodes where `nvidia-smi` reports no GPU, pass target CUDA SM
+architectures explicitly (for example, `--archs "80 89 90 120"`). Use `--ref REF` to
+override the pinned upstream commit/branch/tag, `--skip-weights` to skip downloading
+weights during the build, or `--force` to overwrite an unmanaged pre-existing `cf-af3`
+in `--bin-dir`.
+
+### Run a campaign with Mol-1
+
+Enable Mol-1 co-folding with `--mol1` (which also defaults `--rank-by` to `mol1` unless
+another metric is explicitly chosen; use `./run_apple_silicon.sh` on Apple Silicon):
+
+```bash
+python bindcraft.py -s settings_target/my_target.json --mol1
+```
+
+Use `--mol1-bin PATH` (or `CF_AF3_BIN` / `BINDCRAFT_MOL1_BIN`) to point to an explicit
+`cf-af3` binary, `--mol1-weights-dir DIR` (or `LOCALFOLD_WEIGHTS_DIR`) to select the
+weights cache, and `--mol1-force` to recompute cached `Mol1/` predictions.
+
+By default, FreeBindCraft builds a normalized target structural template
+(`Mol1/templates/target_template.pdb`) and runs a **single cached target-only MSA search**
+(`Mol1/msas/target_<chain>.a3m`): at most one API request per unique target chain with
+`>= 15` residues (identical homomeric chains reuse one search; short peptide chains
+`< 15` residues remain single-sequence). **De novo binder sequences are never sent** to an
+MSA server in either mode.
+
+- **Sequence privacy (`--no-msa` / `--mol1-no-msa`):** Disables the target-only MSA
+  search so **zero target sequences** (and zero binder sequences) are ever sent to any
+  MSA server, using target template conditioning instead. Alternatively, pass
+  `--mol1-msa-server URL` (or `BINDCRAFT_MOL1_MSA_SERVER`) to query a private MMseqs2
+  server.
+- **Air-gapped compute nodes:** Truly air-gapped execution requires both
+  `--no-msa` / `--mol1-no-msa` **and** pre-fetched Mol-1 weights staged ahead of time via
+  `bash extras/install_colabfold_af3.sh` (in `LOCALFOLD_WEIGHTS_DIR` /
+  `--mol1-weights-dir` or `~/.cache/localfold`).
+
+### Pose gating, 3-tier ranking, and switching metrics
+
+Mol-1 scores each accepted complex across `--mol1-samples` diffusion samples (default `5`,
+with `--mol1-recycles 19` = 20 trunk passes):
+
+- **`Mol1_Interface_ipTM`** is mean-averaged across all `N` samples (each sample's
+  `max_{t<K} 0.5 * (chain_pair_iptm[K][t] + chain_pair_iptm[t][K])` across the `K` target chains), and
+  **`Mol1_Best_Interface_ipTM`** records the maximum across samples.
+- **`Mol1_Binder_RMSD`** (target-aligned binder Cα RMSD against the accepted AF2 complex;
+  default cutoff `--mol1-max-rmsd 2.5` Å, `<= 0` disables pose gating) and
+  **`Mol1_has_clash`** are evaluated on the top-ranked Mol-1 structure (`<design>.cif`).
+
+Designs are ordered in three strict tiers:
+
+1. **Tier 0 (`ok`):** Clash-free (`Mol1_has_clash == 0`) designs passing the pose gate,
+   sorted by mean `Mol1_Interface_ipTM` descending.
+2. **Tier 1 (`pose_mismatch`, then `clash`):** Valid predictions disqualified by binder
+   RMSD or steric clash.
+3. **Tier 2 (`failed` / unscored):** Designs missing a valid Mol-1 score, ordered by AF2
+   `Average_i_pTM` descending.
+
+`Accepted/` AF2 PDBs and `mpnn_design_stats.csv` remain untouched. You can switch the
+active ranking non-destructively at any time, or re-gate cached Mol-1 predictions under a
+new `--mol1-max-rmsd` cutoff without re-folding on GPU (`--finalize-only --rank-by mol1`
+is strictly CPU-only and network-free: it re-gates and ranks existing
+`Mol1/mol1_scores.csv` rows and never calls `cf-af3` or the MSA server; use
+`extras/rescore_accepted_with_mol1.py` to generate or replace predictions):
+
+```bash
+python bindcraft.py -s settings_target/my_target.json --finalize-only --rank-by i_pTM
+python bindcraft.py -s settings_target/my_target.json --finalize-only --rank-by ipSAE
+python bindcraft.py -s settings_target/my_target.json --finalize-only --rank-by mol1 --mol1-max-rmsd 3.0
+```
+
+### Inline scoring, catch-up, and post-hoc rescoring
+
+During design runs, opportunistic **inline** Mol-1 scoring runs immediately after a design
+is accepted when memory headroom is sufficient (VRAM-gated and fail-open on high-VRAM
+single-worker non-MPS NVIDIA GPUs and `>= 64 GiB` Apple Silicon hosts; override via
+`BINDCRAFT_MOL1_INLINE=auto|0|1`). If a worker defers inline scoring—including under
+multi-worker GPU packing or active NVIDIA MPS—guaranteed **post-worker catch-up** scores
+all remaining accepted designs once design workers exit and release GPU memory.
+Budget-exhausted incomplete campaigns (`max_attempts`, `max_trajectories`,
+`low_acceptance_rate`) run post-worker Mol-1 catch-up automatically. Runs aborted via
+`Ctrl-C` / `SIGINT` / SLURM `SIGTERM` or a worker crash preserve any already-completed
+inline scores in `Mol1/mol1_scores.csv` and can be finished anytime with
+`python3 extras/rescore_accepted_with_mol1.py`.
+
+To score or re-score accepted designs from an already-completed or interrupted campaign,
+run `python3 extras/rescore_accepted_with_mol1.py` ([Utilities](reference.md#utilities)).
 
 ## Inspect campaign outcomes
 
 Use `extras/analyze_bindcraft_rejections.py` to count which thresholds removed candidates.
 Use `extras/rescore_accepted_with_rosetta.py` in a PyRosetta environment to score
 accepted structures and optionally apply FastRelax before comparison.
+Use `extras/rescore_accepted_with_mol1.py` to run post-hoc Mol-1 co-folding validation and
+re-ranking on an existing campaign directory.
 [Post-run commands](reference.md#utilities)

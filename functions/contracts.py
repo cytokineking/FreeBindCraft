@@ -27,8 +27,124 @@ from typing import Any, Literal, Protocol, TypedDict
 BackendName = Literal["pyrosetta", "openmm", "tmol"]
 VALID_SCORING_BACKENDS: tuple[BackendName, ...] = ("pyrosetta", "openmm", "tmol")
 
-RankMetric = Literal["i_pTM", "ipSAE"]
-VALID_RANK_METRICS: tuple[RankMetric, ...] = ("i_pTM", "ipSAE")
+RankMetric = Literal["i_pTM", "ipSAE", "mol1"]
+VALID_RANK_METRICS: tuple[RankMetric, ...] = ("i_pTM", "ipSAE", "mol1")
+
+MOL1_DIRNAME: str = "Mol1"
+MOL1_SCORES_FILENAME: str = "mol1_scores.csv"
+
+MOL1_SCORE_COLUMNS: tuple[str, ...] = (
+    "Mol1_Status",
+    "Mol1_Pose_Pass",
+    "Mol1_Interface_ipTM",
+    "Mol1_Best_Interface_ipTM",
+    "Mol1_Binder_RMSD",
+    "Mol1_Binder_Chain_ipTM",
+    "Mol1_Chain_Pair_ipTM",
+    "Mol1_ipTM",
+    "Mol1_pTM",
+    "Mol1_Interface_PAE_min",
+    "Mol1_Binder_pLDDT",
+    "Mol1_has_clash",
+    "Mol1_Ranking_Score",
+)
+
+_RANK_BY_COLUMN_MAP: dict[str, str] = {
+    "i_pTM": "Average_i_pTM",
+    "Average_i_pTM": "Average_i_pTM",
+    "ipSAE": "Average_ipSAE",
+    "Average_ipSAE": "Average_ipSAE",
+    "mol1": "Mol1_Interface_ipTM",
+    "Mol1_Interface_ipTM": "Mol1_Interface_ipTM",
+}
+
+
+def resolve_rank_by_column(rank_by: str) -> str:
+    """Resolve a CLI ``--rank-by`` metric or canonical column name to its CSV column."""
+    if not isinstance(rank_by, str):
+        raise ValueError(
+            f"Unknown rank_by metric {rank_by!r}; expected one of {VALID_RANK_METRICS} "
+            "or canonical column names ('Average_i_pTM', 'Average_ipSAE', 'Mol1_Interface_ipTM')."
+        )
+    col = _RANK_BY_COLUMN_MAP.get(rank_by.strip())
+    if col is None:
+        raise ValueError(
+            f"Unknown rank_by metric {rank_by!r}; expected one of {VALID_RANK_METRICS} "
+            "or canonical column names ('Average_i_pTM', 'Average_ipSAE', 'Mol1_Interface_ipTM')."
+        )
+    return col
+
+
+def is_mol1_rank_by(rank_by: str | None) -> bool:
+    """Return True iff ``rank_by`` selects Mol-1 3-tier ranking."""
+    return isinstance(rank_by, str) and rank_by.strip() in ("mol1", "Mol1_Interface_ipTM")
+
+
+def parse_finite_float(val: object) -> float | None:
+    """Parse ``val`` as a finite float, returning ``None`` for blank, bool, or non-finite values."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            return None
+        try:
+            num = float(raw)
+        except (ValueError, OverflowError):
+            return None
+        return num if math.isfinite(num) else None
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def mol1_rank_sort_key(row: Mapping[str, object]) -> tuple[int, int, float, float, float, str]:
+    """Canonical strict 3-tier sort key for Mol-1 ranked designs.
+
+    - Tier 0 (qualified): ``Mol1_Status == "ok"`` with finite ``Mol1_Interface_ipTM``.
+    - Tier 1 (disqualified): ``pose_mismatch`` (sub-tier 0) strictly before ``clash`` (sub-tier 1).
+    - Tier 2 (failed / unscored): ranked by ``Average_i_pTM`` descending, then ``Design``.
+    """
+    raw_status = row.get("Mol1_Status")
+    status = "" if raw_status is None else str(raw_status).strip()
+    iface = parse_finite_float(row.get("Mol1_Interface_ipTM"))
+    best_iface = parse_finite_float(row.get("Mol1_Best_Interface_ipTM"))
+    af2_iptm = parse_finite_float(row.get("Average_i_pTM"))
+    if af2_iptm is None:
+        af2_iptm = parse_finite_float(row.get("AF2_Average_i_pTM"))
+    raw_design = row.get("Design")
+    if raw_design is None or str(raw_design).strip() == "":
+        raw_design = row.get("\ufeffDesign")
+    design = "" if raw_design is None else str(raw_design).strip()
+
+    if status == "ok" and iface is not None:
+        return (
+            0,
+            0,
+            -iface,
+            -(best_iface if best_iface is not None else float("-inf")),
+            -(af2_iptm if af2_iptm is not None else float("-inf")),
+            design,
+        )
+    if status in ("pose_mismatch", "clash"):
+        return (
+            1,
+            0 if status == "pose_mismatch" else 1,
+            -(iface if iface is not None else float("-inf")),
+            -(best_iface if best_iface is not None else float("-inf")),
+            -(af2_iptm if af2_iptm is not None else float("-inf")),
+            design,
+        )
+    return (
+        2,
+        0,
+        -(af2_iptm if af2_iptm is not None else float("-inf")),
+        0.0,
+        0.0,
+        design,
+    )
 
 CampaignStatus = Literal["running", "finalizing", "completed", "failed"]
 VALID_CAMPAIGN_STATUSES: frozenset[str] = frozenset({

@@ -4,34 +4,35 @@
   <img src="free-bindcraft.png" alt="FreeBindCraft" width="100%" />
 </p>
 
-FreeBindCraft runs Martin Pacesa’s BindCraft protein binder design workflow on
-Linux NVIDIA GPUs and Apple Silicon. It adds PyRosetta-free scoring (`tmol` and OpenMM),
-ipSAE ranking, and optional automatic multi-worker GPU packing (default: 1 worker per GPU;
-enable with `--workers-per-gpu auto`).
+FreeBindCraft is an independent accelerated fork maintained by
+[Ariax Bio, LLC](https://www.ariax.bio) and derived from Martin Pacesa’s
+[BindCraft](https://github.com/martinpacesa/BindCraft). It runs protein binder design
+on Linux NVIDIA GPUs and Apple Silicon with PyRosetta-free scoring (`tmol` and OpenMM),
+ipSAE ranking, and accelerated AlphaFold2 kernels. For orthogonal post-AF2 validation,
+it also supports opt-in [Mol-1](https://github.com/molence/Mol-1) co-folding and
+pose-gated ranking (`--mol1`, `--rank-by mol1`) via Sergey Ovchinnikov’s native
+C++/CUDA/Metal `cf-af3` ([`colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda) /
+[`colabfold-metal`](https://github.com/sokrypton/colabfold-metal)) with zero added
+PyTorch dependency.
 
-In same-GPU benchmarks on an RTX PRO 6000, FreeBindCraft `v2.3.0` runs fixed-workload
-campaigns up to **6.12× faster** than `v1.0.7` with three NVIDIA MPS workers (**84% fewer
-GPU-hours**; **4.79× faster** with two non-MPS workers), cuts single-worker 10-sequence
-Ubiquitin wall time by **15–17%** over `v2.2.0` (**+20.1% to +25.7%** steady-state
-throughput), reduces peak GPU memory by up to **58%** compared to stock `v1.0.7` kernels
-at 768 residues, and fits substantially larger target–binder complexes under shipping
-memory limits: **448 residues on 16 GB (RTX A4000)**, **640 on 24 GB (RTX 4090)**,
-**1,024 on 48 GB (L40S; 960 unchunked)**, and **1,280 unchunked on 96 GB (RTX PRO 6000)**.
-On a 128 GB Apple M5 Max, it runs AlphaFold2 design steps up to **2.76× faster** than
-stock Metal and handles complexes up to **617 residues**.
-[Upstream BindCraft](https://github.com/martinpacesa/BindCraft) · [Quick start](#quick-start) · [Changelog](CHANGELOG.md)
+Compared to stock `v1.0.7`, FreeBindCraft runs up to **6.12× faster** on NVIDIA GPUs
+(**4.79×** without MPS) with up to **58% lower peak memory**, scaling to **448–1,280
+residues** across 16–96 GB GPUs—and up to **2.76× faster** on Apple Silicon (up to
+**617 residues** on a 128 GB M5 Max).
+[Quick start](#quick-start) · [Mol-1 validation](docs/running.md#optional-mol-1-validation-and-ranking) · [Changelog](CHANGELOG.md) · [Hosted on Ariax Bio](https://www.ariax.bio/resources/faster-bindcraft-and-bindcraft2)
 
 FreeBindCraft is source-available and free for academic research, internal commercial
 use (including biotech and pharmaceutical drug discovery on your own hardware or private
-cloud), and non-hosted contracted design work — with no Rosetta license needed and no
-Ariax Bio claims or royalties on the sequences, structures, or therapeutics you design.
+cloud), and non-hosted contracted design work—with no Rosetta license needed and no
+Ariax Bio claims or royalties on designed sequences, structures, or therapeutics.
 Offering third-party hosted, API, or commercial platform execution requires a commercial
 license ([license summary](#citations-and-license) · [full license](LICENSE)).
 
 ## Benchmarks
 
-Fixed-workload trajectory throughput (`v1.0.7 → v2.3.0`) on RTX PRO 6000 and live
-`v1.0.7` (stock AF2) vs. `v2.3.0` complex-size limits across 16–96 GB NVIDIA GPUs:
+Fixed-workload throughput (`v1.0.7 → v2.3.0`) on RTX PRO 6000 and live complex-size
+limits across 16–96 GB NVIDIA GPUs (the core BindCraft design algorithm is unchanged in
+`v2.4.0`):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="performance_data/figures/freebindcraft_hero_dark.svg" />
@@ -39,61 +40,67 @@ Fixed-workload trajectory throughput (`v1.0.7 → v2.3.0`) on RTX PRO 6000 and l
   <img src="performance_data/figures/freebindcraft_hero_light.svg" width="100%" alt="Ubiquitin trajectory throughput rose from 14.2 to 87.2 trajectories per hour with 3 NVIDIA MPS workers (6.12x vs. v1.0.7, +6.0% paired same-host vs. v2.2.0; 68.2/hr non-MPS, 4.79x), while v2.3.0 sped up all seven same-host benchmarks by 4.4% to 20.1% (up to +25.7% warm) and ran complexes up to 448, 640, 1,024 (960 unchunked), and 1,280 (unchunked) residues on 16, 24, 48, and 96 GB GPUs." />
 </picture>
 
-On one RTX PRO 6000 in a paired same-host comparison against `v2.2.0`, `v2.3.0` improved
-every tested fixed-workload benchmark (**+4.4% to +20.1%** external throughput; **+1.6%
-to +25.7%** warm steady-state): six Ubiquitin trajectories finished in **4 min 08 s** with
-three NVIDIA MPS workers (`87.2 /hr` — **+6.0%** over `v2.2.0` on the same machine and
-**6.12×** faster than `v1.0.7`'s **25 min 16 s** OpenMM run) and **5 min 17 s** without
-MPS (`68.2 /hr`, **4.79×** vs. `v1.0.7`, `+4.4%` vs. `v2.2.0`); single-worker 10-sequence
-Ubiquitin campaigns reached **60.5 /hr** warm (**+25.7%**, cutting total wall time from
-`327.6 → 272.9 s`, **−16.7%**); fresh-restart time to first trajectory dropped **14.9%**
-(`109 → 93 s`, **4.23×** vs. `v1.0.7`, reusing all `24/24` cached models); four-length
-PD-L1 sweeps (`65–150` residues) ran **6.1% faster** overall (**+11.4%** warm, **−45.6%**
-validation/scoring wait); and 406-residue CA2 campaigns reached **4.33×** `v1.0.7`
-(`14.8 /hr` external, `18.1 /hr` warm, `+4.5%` over `v2.2.0`). These benchmarks disable
-acceptance filters (`no_filters.json`) to measure fixed computational work per trajectory;
-the number of accepted or experimentally active binders depends on the target and filter
-thresholds. Full paired tables, hardware caveats, multi-GPU ladders, and Apple Silicon
-data are in [benchmark methods and campaign data](performance_data/README.md).
+On one RTX PRO 6000, six Ubiquitin trajectories finish in **4 min 08 s** with three
+NVIDIA MPS workers (`87.2 /hr`, **6.12×** faster than `v1.0.7`'s **25 min 16 s**) or
+**5 min 17 s** without MPS (`68.2 /hr`, **4.79×**), while 406-residue CA2 campaigns reach
+**4.33×** `v1.0.7`. Across 16, 24, 48, and 96 GB NVIDIA GPUs, shipping memory limits
+support **448**, **640**, **1,024** (`960` unchunked), and **1,280** residues
+respectively. Benchmarks disable acceptance filters (`no_filters.json`) to measure fixed
+work per trajectory; full paired tables, multi-GPU ladders, hardware caveats, and Apple
+Silicon data are in [benchmark methods and campaign data](performance_data/README.md).
 
-## What's new in v2.3.0
+## What's new in v2.4.0
+
+Optional orthogonal structure validation and pose-gated ranking with
+[Mol-1](https://github.com/molence/Mol-1) (core BindCraft behavior and benchmarks are
+unchanged when `--mol1` is off):
+
+- **Native C++/CUDA/Metal Mol-1 co-folding (`--mol1`, `--rank-by mol1`).** Runs
+  `cf-af3 --model=mol1` from [`colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda)
+  (Linux `x86_64`/`aarch64`) or [`colabfold-metal`](https://github.com/sokrypton/colabfold-metal)
+  (Apple Silicon) with zero PyTorch dependency, conditioning target chains on a normalized
+  structural template plus one batched, cached target-only ColabFold MSA per campaign
+  (`--mol1-no-msa` for offline runs; `--mol1-msa-server URL` for custom servers).
+- **Pose-agreement gating and reversible 3-tier ranking.** Evaluates 5-sample mean
+  symmetrized `Mol1_Interface_ipTM`, steric clashes, and target-aligned binder Cα RMSD
+  against each accepted AF2 complex (`--mol1-max-rmsd 2.5` Å default) to disqualify
+  shifted or off-target poses even when ipTM is high. Scores live in a separate
+  `Mol1/mol1_scores.csv` ledger so `Accepted/` stays untouched and
+  `--finalize-only --rank-by i_pTM|ipSAE|mol1` can switch rankings or re-gate RMSD
+  cutoffs strictly offline.
+- **Inline scoring, post-worker catch-up, and standalone rescoring.** Scores designs
+  immediately after acceptance when GPU/unified memory headroom allows, and guarantees
+  post-worker catch-up across remaining accepted designs once design workers exit (with
+  dynamic multi-GPU scheduling). Completed or interrupted runs can be rescored anytime
+  with `extras/rescore_accepted_with_mol1.py` (including `--top N`).
+
+```bash
+bash extras/install_colabfold_af3.sh                # one-time build of cf-af3 + Mol-1 weights
+python bindcraft.py -s settings_target/my_target.json --mol1
+python3 extras/rescore_accepted_with_mol1.py runs/my_run --settings settings_target/my_target.json --top 20
+```
+
+<a id="whats-new-in-v230"></a>
+<details>
+<summary>Previous release: What's new in v2.3.0</summary>
 
 Improvements over `v2.2.0` on NVIDIA GPUs (focused on faster everyday single-worker runs,
 fewer variable-length compilation pauses, and larger complexes on 16–48 GB GPUs):
 
-- **Faster out-of-the-box single-worker campaigns through overlapped relaxation and
-  in-memory scoring (`+4.4%` to `+20.1%` end-to-end; up to `+25.7%` warm steady-state).**
-  FreeBindCraft can now start designing the next binder candidate while finishing `tmol`
-  structural relaxation and scoring for the previous one, reuses each relaxed structure in
-  memory for interface scoring (still writing the requested PDBs while avoiding an
-  intermediate reload), and relaxes up to 8 candidates per batch on 80+ GB GPUs. On the
-  3-trajectory × 10-sequence Ubiquitin benchmark, foreground waiting time for validation
-  and scoring dropped from `156.1` to `102.5 s` (**−34.3%**, lifting warm throughput from
-  `48.2 → 60.5 /hr` and cutting total time **4.33×** vs. `v1.0.7`), and in-memory scoring
-  matched standalone rescoring of the same relaxed structures within **≤ 0.01 REU**
-  (**≤ 0.04 REU** after `Bio.PDB` re-alignment across 20 tested complexes).
-- **Fewer compilation pauses across variable-length binder sweeps.** When exploring a
-  binder length range (such as `65–150` residues on PD-L1) with 4-stage design on NVIDIA
-  GPUs, FreeBindCraft automatically groups nearby lengths into shared padded shapes so
-  AlphaFold2 compiles only a few times instead of recompiling for every new length, while
-  still writing exact-length binder structures. In a separate 8-length PD-L1 ablation
-  (`65–150` residues, padding off vs. auto), cold runtime shape misses dropped from **8
-  to 3** (**−19.2%** AlphaFold2 design time, **−11.3%** total cold wall time,
-  **122/122** padded-run PDBs verified exact length), with a **+2.8%** warm replay
-  trade-off ([details](performance_data/README.md#improvements-in-v230)).
-- **Larger target–binder complexes without chunking on 16–48 GB GPUs (`2.0–3.3×` vs.
-  `v1.0.7`).** Recalibrated memory tiers raise single-worker (non-MPS) unchunked limits
-  from **384 → 448 residues on 16 GB** (RTX A4000, **1.25×** faster step and **−1.35 GiB**
-  peak memory at `448 aa`), **512 → 640 residues on 24 GB** (RTX 4090, **1.13×** faster
-  and **−2.78 GiB** at `640 aa` vs. `v2.2.0`; **2.61×** faster and **−43%** memory at
-  `512 aa` vs. stock `v1.0.7`, which OOMs at `617 aa`), and **768 → 960 residues on 48 GB**
-  (L40S, **1.16×** faster and **−6.39 GiB** at `960 aa` vs. `v2.2.0`; **2.81×** faster and
-  **−51%** memory at `617 aa` vs. stock `v1.0.7`, which OOMs at `768 aa`, with Flash
-  chunking extending to **1,024 residues**)—while 96 GB RTX PRO 6000 runs **1,280
-  residues** unchunked (**3.91×** faster and **−58%** memory at `768 aa` vs. stock
-  `v1.0.7`). AlphaFold2 validation passes also ran **7.8–16.7% faster** on L40S
-  (**0.9–17.0%** across four tested lengths on RTX PRO 6000; **4.3–17.0%** on 8-aligned
-  lengths).
+- **Faster single-worker campaigns through overlapped relaxation and in-memory scoring (`+4.4%` to `+20.1%` end-to-end; up to `+25.7%` warm).**
+  Overlaps `tmol` relaxation/scoring across trajectories, reuses relaxed structures in
+  memory for interface scoring (matching standalone rescoring within **≤ 0.01 REU**), and
+  relaxes up to 8 candidates per batch on 80+ GB GPUs.
+- **Fewer compilation pauses across variable-length binder sweeps.** Automatically groups
+  nearby binder lengths into shared padded shapes on CUDA 4-stage design while writing
+  exact-length structures (cutting cold shape misses from **8 to 3** on an 8-length PD-L1
+  ablation; [details](performance_data/README.md#improvements-in-v230)).
+- **Larger unchunked complexes on 16–48 GB GPUs (`2.0–3.3×` vs. `v1.0.7`).** Raised
+  single-worker unchunked limits to **448 aa on 16 GB**, **640 aa on 24 GB**, **960 aa on
+  48 GB** (**1,024** chunked), and **1,280 aa on 96 GB**, alongside **7.8–16.7%** faster
+  AF2 validation passes on L40S (**0.9–17.0%** on RTX PRO 6000).
+
+</details>
 
 <a id="whats-new-in-v220"></a>
 <details>
@@ -184,8 +191,9 @@ preset sets `max_trajectories: 1`. A completed attempt can yield zero accepted d
 
 ### Docker and SLURM
 
-For NVIDIA Docker, build with `docker build -t freebindcraft:gpu .`, then run `python docker_cli.py`.
+For NVIDIA Docker, build with `docker build -t freebindcraft:gpu .`, then run `python docker_cli.py` (Docker images do not pre-bundle optional `cf-af3`; run Mol-1 natively or bind-mount `cf-af3` and its weights cache).
 On a cluster, submit `sbatch bindcraft.slurm --settings settings_target/ubiquitin_apple_small.json --advanced settings_advanced/apple_silicon_ubiquitin_small.json --backend tmol`.
+Managed cloud runs are also available on [Ariax Bio](https://www.ariax.bio/resources/faster-bindcraft-and-bindcraft2) ([project setup docs](https://www.ariax.bio/docs/bindcraft-project-setup)).
 [Platform setup and volume mounts](docs/platforms.md)
 
 ## Scoring backends
@@ -210,9 +218,14 @@ With `--no-pyrosetta`, it follows **tmol → openmm**.
 ## Citations and license
 
 Cite Pacesa et al., *One-shot design of functional protein binders with BindCraft*
-(*Nature*, 2025), and Dunbrack for ipSAE ranking. [BindCraft paper](https://www.nature.com/articles/s41586-025-09429-6) · [ipSAE preprint](https://www.biorxiv.org/content/10.1101/2025.02.10.637595v1)
+(*Nature*, 2025), and Dunbrack for ipSAE ranking. When using optional Mol-1 co-folding
+validation (`--mol1`, `--rank-by mol1`), also cite the Molence Research Team for Mol-1
+(*Mol-1: Open Frontier Biomolecular Intelligence*, 2026) and acknowledge Sergey
+Ovchinnikov’s `colabfold-cuda` / `colabfold-metal` (which also provides the vendored
+`omm/relax` CUDA relaxation engine).
+[BindCraft paper](https://www.nature.com/articles/s41586-025-09429-6) · [ipSAE preprint](https://www.biorxiv.org/content/10.1101/2025.02.10.637595v1) · [Mol-1 repo](https://github.com/molence/Mol-1) · [Mol-1 report](https://arxiv.org/abs/2612.08103) · [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda) · [colabfold-metal](https://github.com/sokrypton/colabfold-metal)
 
-FreeBindCraft is an independent fork maintained by Ariax Bio, LLC (not affiliated with
+FreeBindCraft is an independent fork maintained by Ariax Bio, LLC ([project overview](https://www.ariax.bio/resources/freebindcraft-open-source-unleashed); not affiliated with
 or endorsed by the upstream BindCraft authors; "Free" refers to running without
 PyRosetta—no Rosetta license needed). Ariax Bio's contributions are source-available
 under the [Ariax Bio Source-Available License 1.0](LICENSE): free for academic research
