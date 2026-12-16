@@ -39,6 +39,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import os
+import sys
 import threading
 import zlib
 
@@ -78,6 +79,33 @@ def configure_mpnn_length_range(min_total: int | None, max_total: int | None = N
     return _MPNN_TOTAL_LENGTH_RANGE
 
 
+def _is_threefry_prng_active(environ=None) -> bool:
+    """Return True iff JAX uses partitionable prefix-invariant ``threefry2x32``.
+
+    Fails closed (returns False) when ``jax_threefry_partitionable`` is disabled,
+    unavailable, or JAX has not been initialized yet so ``PAD_MPNN=auto`` never
+    silently alters seeded decoding order or Gumbel noise.
+    """
+    env = os.environ if environ is None else environ
+    raw_part = str(env.get("JAX_THREEFRY_PARTITIONABLE", "")).strip().lower()
+    if raw_part in _FALSE_VALUES:
+        return False
+    raw_impl = str(env.get("JAX_DEFAULT_PRNG_IMPL", "")).strip().lower()
+    if raw_impl and raw_impl != "threefry2x32":
+        return False
+
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        return False
+    try:
+        cfg = jax_mod.config
+        impl = getattr(cfg, "jax_default_prng_impl", None)
+        partitionable = getattr(cfg, "jax_threefry_partitionable", None)
+    except Exception:
+        return False
+    return str(impl) == "threefry2x32" and (partitionable is True)
+
+
 def resolve_mpnn_capacity(
     real_len: int,
     *,
@@ -85,15 +113,23 @@ def resolve_mpnn_capacity(
     length_range: tuple[int, int] | None = None,
     environ=None,
 ) -> tuple[int, bool]:
-    """Resolve ``(capacity, padded_active)`` for ProteinMPNN under ``FREEBINDCRAFT_PAD_MPNN=auto|on|off``."""
+    """Resolve ``(capacity, padded_active)`` for ProteinMPNN under ``FREEBINDCRAFT_PAD_MPNN=auto|on|off``.
+
+    Defaults to ``auto``: stays strictly exact for fixed-length campaigns (``lo == hi``) or
+    unconfigured ranges, and collapses variable-length campaigns (``lo < hi``) into 1–4 aligned
+    buckets (1 bucket whenever the aligned span is moderate, avoiding ~4.8s foreground compiles
+    per length for ~10ms warm padding cost) with exact seeded Threefry AR parity.
+    """
     from . import af2_padding
     from .padding import choose_capacity, plan_capacities
 
     n = int(real_len)
     if n <= int(k_neighbors):
         return n, False
-    mode = af2_padding.parse_pad_mode(PAD_MPNN_ENV, default="off", environ=environ)
+    mode = af2_padding.parse_pad_mode(PAD_MPNN_ENV, default="auto", environ=environ)
     if mode == "off":
+        return n, False
+    if mode == "auto" and not _is_threefry_prng_active(environ=environ):
         return n, False
 
     lrange = length_range
@@ -105,18 +141,27 @@ def resolve_mpnn_capacity(
     max_cache = mpnn_jit_cache_max_size()
     if lrange is not None:
         lo, hi = int(lrange[0]), int(lrange[1])
+        if lo > hi:
+            lo, hi = hi, lo
         if n < lo or n > hi:
             if mode == "auto":
                 return n, False
             lo, hi = min(lo, n), max(hi, n)
         width = hi - lo + 1
-        if mode == "auto" and width <= max_cache:
+        if mode == "auto" and width <= 1:
             return n, False
-        slots = min(DEFAULT_MPNN_PAD_SLOTS, max_cache)
+        align = DEFAULT_MPNN_PAD_ALIGNMENT
+        cap_hi = -(-hi // align) * align
+        if cap_hi - lo <= 160 and cap_hi <= 2 * lo:
+            return cap_hi, True
+        if cap_hi - lo <= 320:
+            slots = min(2, max_cache)
+        else:
+            slots = min(DEFAULT_MPNN_PAD_SLOTS, max_cache)
         if width <= slots:
-            cap = -(-n // DEFAULT_MPNN_PAD_ALIGNMENT) * DEFAULT_MPNN_PAD_ALIGNMENT
+            cap = -(-n // align) * align
             return cap, True
-        caps = plan_capacities(lo, hi, slots, alignment=DEFAULT_MPNN_PAD_ALIGNMENT)
+        caps = plan_capacities(lo, hi, slots, alignment=align)
         if not caps:
             return n, False
         return choose_capacity(n, caps), True
@@ -354,8 +399,14 @@ def _tree_has_deleted_or_tracer(tree, jax_mod) -> bool:
     return False
 
 
-def _get_device_params(model_self):
-    """Return ``(device_params, params_struct_sig, device_key, x64_flag)``.
+def _get_device_params(model_self, *, params_mode: str = "device"):
+    """Return ``(params_or_spec, params_struct_sig, device_key, x64_flag)``.
+
+    ``params_mode`` separates static signature inspection from device materialization:
+      - ``"sig_only"``: CPU metadata only (returns ``None`` for params; zero ``device_put`` or CRC32).
+      - ``"abstract"``: returns ``ShapeDtypeStruct`` tree targeting ``dev`` (zero ``device_put`` for
+        background ``lower().compile()``).
+      - ``"device"`` (default): returns live device-resident params with CRC32/deletion validation.
 
     Invalidates on weight replacement, in-place NumPy edits (via CRC32), active
     device changes (``jax.default_device``), ``x64`` toggles, or deleted device
@@ -382,8 +433,31 @@ def _get_device_params(model_self):
         ),
     )
 
+    if params_mode == "sig_only":
+        return None, struct_sig, device_key, x64_flag
+
     if params_has_tracer:
         return params, struct_sig, device_key, x64_flag
+
+    if params_mode == "abstract":
+        sharding_mod = getattr(jax, "sharding", None)
+        sds_sharding = (
+            sharding_mod.SingleDeviceSharding(dev)
+            if sharding_mod is not None and hasattr(sharding_mod, "SingleDeviceSharding")
+            else None
+        )
+
+        def _to_sds(leaf):
+            shape = getattr(leaf, "shape", None)
+            dtype = getattr(leaf, "dtype", None)
+            if shape is None or dtype is None:
+                return leaf
+            if sds_sharding is not None:
+                return jax.ShapeDtypeStruct(shape, dtype, sharding=sds_sharding)
+            return jax.ShapeDtypeStruct(shape, dtype)
+
+        abstract_params = jax.tree_util.tree_map(_to_sds, params)
+        return abstract_params, struct_sig, device_key, x64_flag
 
     leaf_identity = tuple(_leaf_identity_token(x, np) for x in leaves)
     cache_id = (id(params), treedef, leaf_identity, device_key, x64_flag)
@@ -444,9 +518,10 @@ class _BoundedJitCache:
     executable without wiping surviving LRU entries or unrelated JIT caches.
     """
 
-    def __init__(self, *, compile_factory, key_builder, max_size: int):
+    def __init__(self, *, compile_factory, key_builder, max_size: int, sig_builder=None):
         self._compile_factory = compile_factory
         self._key_builder = key_builder
+        self._sig_builder = sig_builder
         self._max_size = max(1, int(max_size))
         self._entries: OrderedDict = OrderedDict()
         self._lock = threading.RLock()
@@ -492,23 +567,45 @@ class _BoundedJitCache:
                 clear()
         return fn
 
-    def __call__(self, *args, **kwargs):
-        built = self._key_builder(*args, **kwargs)
+    @staticmethod
+    def _unpack_built(built):
         if len(built) == 4:
-            cache_key, call_args, call_kwargs, factory_ctx = built
+            return built
+        cache_key, call_args, call_kwargs = built
+        return cache_key, call_args, call_kwargs, None
+
+    def _build_request(self, args, kwargs, *, params_mode: str = "device"):
+        if self._sig_builder is not None and params_mode != "device":
+            built = self._sig_builder(params_mode, *args, **kwargs)
         else:
-            cache_key, call_args, call_kwargs = built
-            factory_ctx = None
+            built = self._key_builder(*args, **kwargs)
+        return self._unpack_built(built)
+
+    def __call__(self, *args, **kwargs):
+        cache_key, call_args, call_kwargs, factory_ctx = self._build_request(args, kwargs)
         fn = self._get_or_create(cache_key, factory_ctx)
         return fn(*call_args, **call_kwargs)
 
+    def has_cached_key(self, *args, **kwargs) -> bool:
+        """Return True iff the static signature for ``(args, kwargs)`` is already resident."""
+        cache_key, _, _, _ = self._build_request(args, kwargs, params_mode="sig_only")
+        with self._lock:
+            return cache_key in self._entries
+
+    def precompile(self, *args, **kwargs) -> bool:
+        """Register the JIT slot in LRU and CPU-compile via ``lower().compile()`` without GPU dispatch."""
+        cache_key, call_args, call_kwargs, factory_ctx = self._build_request(
+            args, kwargs, params_mode="abstract"
+        )
+        with self._lock:
+            if cache_key in self._entries:
+                return True
+        fn = self._get_or_create(cache_key, factory_ctx)
+        fn.lower(*call_args, **call_kwargs).compile()
+        return True
+
     def lower(self, *args, **kwargs):
-        built = self._key_builder(*args, **kwargs)
-        if len(built) == 4:
-            cache_key, call_args, call_kwargs, factory_ctx = built
-        else:
-            cache_key, call_args, call_kwargs = built
-            factory_ctx = None
+        cache_key, call_args, call_kwargs, factory_ctx = self._build_request(args, kwargs)
         with self._lock:
             fn = self._entries.get(cache_key)
         if fn is None:
@@ -874,8 +971,10 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
 
             return jax.jit(_slot)
 
-        def _score_key_builder(X, mask, residue_idx, chain_idx, key, **kwargs):
-            dev_params, params_sig, device_key, x64_flag = _get_device_params(self)
+        def _build_score_request(params_mode, X, mask, residue_idx, chain_idx, key, **kwargs):
+            dev_params, params_sig, device_key, x64_flag = _get_device_params(
+                self, params_mode=params_mode
+            )
             _, config_sig, _ = _live_model_config(self)
             cache_key = (
                 "score",
@@ -892,9 +991,13 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
             )
             return cache_key, (dev_params, X, mask, residue_idx, chain_idx, key), kwargs
 
+        def _score_key_builder(X, mask, residue_idx, chain_idx, key, **kwargs):
+            return _build_score_request("device", X, mask, residue_idx, chain_idx, key, **kwargs)
+
         self._score = _BoundedJitCache(
             compile_factory=_make_score_slot,
             key_builder=_score_key_builder,
+            sig_builder=_build_score_request,
             max_size=cache_max,
         )
 
@@ -916,10 +1019,12 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
 
             return jax.jit(_slot, static_argnames=["tied_lengths"])
 
-        def _sample_key_builder(
-            X, mask, residue_idx, chain_idx, key, temperature=0.1, tied_lengths=False, **kwargs
+        def _build_sample_request(
+            params_mode, X, mask, residue_idx, chain_idx, key, temperature=0.1, tied_lengths=False, **kwargs
         ):
-            dev_params, params_sig, device_key, x64_flag = _get_device_params(self)
+            dev_params, params_sig, device_key, x64_flag = _get_device_params(
+                self, params_mode=params_mode
+            )
             _, config_sig, _ = _live_model_config(self)
             temp_val = float(temperature) if type(temperature) in (int, float) else temperature
             tied_flag = bool(tied_lengths)
@@ -943,9 +1048,25 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
             call_kwargs["tied_lengths"] = tied_flag
             return cache_key, (dev_params, X, mask, residue_idx, chain_idx, key), call_kwargs
 
+        def _sample_key_builder(
+            X, mask, residue_idx, chain_idx, key, temperature=0.1, tied_lengths=False, **kwargs
+        ):
+            return _build_sample_request(
+                "device",
+                X,
+                mask,
+                residue_idx,
+                chain_idx,
+                key,
+                temperature=temperature,
+                tied_lengths=tied_lengths,
+                **kwargs,
+            )
+
         self._sample = _BoundedJitCache(
             compile_factory=_make_sample_slot,
             key_builder=_sample_key_builder,
+            sig_builder=_build_sample_request,
             max_size=cache_max,
         )
 
@@ -1007,15 +1128,18 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
 
             return jax.jit(_unhoisted_slot, static_argnames=["tied_lengths"])
 
-        def _sample_parallel_key_builder(keys, inputs, temperature, tied_lengths=False):
-            dev_params, params_sig, device_key, x64_flag = _get_device_params(self)
-            cfg, config_sig, can_hoist = _live_model_config(self)
-            self._fbc_mpnn_encoder_hoisted = can_hoist
-            self._fbc_mpnn_encoder_rng_advances = (
-                mpnn_encoder_rng_advance_count(int(cfg.get("num_encoder_layers", 3)))
-                if can_hoist
-                else 0
+        def _build_sample_parallel_request(params_mode, keys, inputs, temperature, tied_lengths=False):
+            dev_params, params_sig, device_key, x64_flag = _get_device_params(
+                self, params_mode=params_mode
             )
+            cfg, config_sig, can_hoist = _live_model_config(self)
+            if params_mode != "sig_only":
+                self._fbc_mpnn_encoder_hoisted = can_hoist
+                self._fbc_mpnn_encoder_rng_advances = (
+                    mpnn_encoder_rng_advance_count(int(cfg.get("num_encoder_layers", 3)))
+                    if can_hoist
+                    else 0
+                )
             clean_inputs = dict(inputs)
             clean_inputs.pop("temperature", None)
             clean_inputs.pop("key", None)
@@ -1039,9 +1163,13 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
                 (cfg, config_sig, can_hoist),
             )
 
+        def _sample_parallel_key_builder(keys, inputs, temperature, tied_lengths=False):
+            return _build_sample_parallel_request("device", keys, inputs, temperature, tied_lengths)
+
         self._sample_parallel = _BoundedJitCache(
             compile_factory=_make_sample_parallel_slot,
             key_builder=_sample_parallel_key_builder,
+            sig_builder=_build_sample_parallel_request,
             max_size=cache_max,
         )
 
@@ -1061,8 +1189,10 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
 
             return jax.jit(_slot)
 
-        def _rescore_parallel_key_builder(keys, inputs, S, decoding_order):
-            dev_params, params_sig, device_key, x64_flag = _get_device_params(self)
+        def _build_rescore_parallel_request(params_mode, keys, inputs, S, decoding_order):
+            dev_params, params_sig, device_key, x64_flag = _get_device_params(
+                self, params_mode=params_mode
+            )
             _, config_sig, _ = _live_model_config(self)
             clean_inputs = dict(inputs)
             clean_inputs.pop("S", None)
@@ -1082,9 +1212,13 @@ def install_mpnn_hooks(cdu_mod=None) -> bool:
             )
             return cache_key, (dev_params, keys, clean_inputs, S, decoding_order), {}
 
+        def _rescore_parallel_key_builder(keys, inputs, S, decoding_order):
+            return _build_rescore_parallel_request("device", keys, inputs, S, decoding_order)
+
         self._rescore_parallel = _BoundedJitCache(
             compile_factory=_make_rescore_parallel_slot,
             key_builder=_rescore_parallel_key_builder,
+            sig_builder=_build_rescore_parallel_request,
             max_size=cache_max,
         )
         self._fbc_mpnn_setup_applied = True

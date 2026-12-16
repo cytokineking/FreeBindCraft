@@ -1510,14 +1510,15 @@ class TestIteration3Gate2CouncilFixes(unittest.TestCase):
                     side_effect=lambda m, **kw: (precompiled.append(kw.get("skip_if_disk_cached")), True)[1],
                 ),
             ):
-                # Cached mode: prepares & lowers in-memory even though disk marker exists
+                # Cached mode: prepares & lowers complex + monomer in-memory even though disk marker exists
                 ok_cached = runtime_lifecycle.precompile_val_complex_background(
                     self.pdb, "A", 70, self.settings, False,
                     validation_runtime=val_rt_cached, shape_key=expected_complex_key, cache_dir=tmp, cdu_mod=cdu,
                 )
                 self.assertTrue(ok_cached)
                 self.assertIn(70, val_rt_cached.complex_lengths)
-                self.assertEqual(precompiled, [False])
+                self.assertIn(70, val_rt_cached.binder_lengths)
+                self.assertEqual(precompiled, [False, False])
 
                 # Uncached mode (validation_runtime=None): skips via valid disk marker (0 throwaway compiles)
                 ok_uncached = runtime_lifecycle.precompile_val_complex_background(
@@ -1525,7 +1526,7 @@ class TestIteration3Gate2CouncilFixes(unittest.TestCase):
                     validation_runtime=None, shape_key=expected_complex_key, cache_dir=tmp, cdu_mod=cdu,
                 )
                 self.assertTrue(ok_uncached)
-                self.assertEqual(len(precompiled), 1)
+                self.assertEqual(len(precompiled), 2)
 
     def test_rng_isolation_no_unisolated_retry_and_deterministic_validation_key(self):
         """P1-5: No unisolated TypeError retry; identical seeded outputs & global RNG across bg ON/OFF/prewarmed."""

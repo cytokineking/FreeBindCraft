@@ -12,9 +12,11 @@ import re
 import shutil
 import stat
 import string
+import subprocess
 import math
 import gc
 import tempfile
+import threading
 import uuid
 import warnings
 import numpy as np
@@ -22,13 +24,32 @@ from collections import defaultdict
 from scipy.spatial import cKDTree
 from Bio import BiopythonWarning
 from Bio.PDB import PDBParser, DSSP, Selection, Polypeptide, PDBIO, Superimposer
+from Bio.PDB.AbstractPropertyMap import AbstractResiduePropertyMap
+from Bio.PDB.DSSP import dssp_dict_from_pdb_file, residue_max_acc as _dssp_residue_max_acc
+from Bio.PDB.PDBExceptions import PDBException
+from Bio.PDB.Polypeptide import is_aa, protein_letters_3to1
 from Bio.SeqUtils.ProtParam import ProteinAnalysis
+from Bio.SVDSuperimposer import SVDSuperimposer
 from Bio.PDB.Selection import unfold_entities
-from Bio.PDB.Polypeptide import is_aa
 from .logging_utils import vprint
+from .scoring_cache import (
+    clear_pdb_cache,
+    get_parsed_pdb,
+    invalidate_pdb_cache,
+    pdb_cache_stats,
+)
 
 # Global cache for DSSP results to reduce redundant calculations
 _dssp_cache = {}
+
+# Bounded stat-keyed cache for DSSP binary SHA-256 digests and version strings
+_dssp_meta_lock = threading.Lock()
+_dssp_binary_digest_cache = {}
+_DSSP_BINARY_DIGEST_CACHE_MAX = 64
+_dssp_version_cache = {}
+_DSSP_VERSION_CACHE_MAX = 64
+_BIOPYTHON_DSSP = DSSP
+_DSSP_CYS_RE = re.compile(r"[a-z]")
 
 
 def _resolve_dssp_executable(dssp_path):
@@ -79,19 +100,27 @@ def _dssp_binary_identity(dssp_path):
     if real is not None:
         try:
             st = os.stat(real)
-            digest = hashlib.sha256()
-            with open(real, "rb") as fh:
-                for chunk in iter(lambda: fh.read(65536), b""):
-                    digest.update(chunk)
-            return (
+            stat_sig = (
                 real,
                 int(st.st_dev),
                 int(st.st_ino),
                 int(st.st_size),
                 int(st.st_mtime_ns),
                 int(st.st_ctime_ns),
-                digest.hexdigest(),
             )
+            with _dssp_meta_lock:
+                digest_hex = _dssp_binary_digest_cache.get(stat_sig)
+            if digest_hex is None:
+                digest = hashlib.sha256()
+                with open(real, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        digest.update(chunk)
+                digest_hex = digest.hexdigest()
+                with _dssp_meta_lock:
+                    if len(_dssp_binary_digest_cache) >= _DSSP_BINARY_DIGEST_CACHE_MAX:
+                        _dssp_binary_digest_cache.clear()
+                    _dssp_binary_digest_cache[stat_sig] = digest_hex
+            return (*stat_sig, digest_hex)
         except OSError:
             return real
     return text
@@ -124,13 +153,112 @@ def _dssp_cache_key(pdb_file, dssp_path=None):
             return (pdb_file, dssp_id) if dssp_id is not None else pdb_file
     return (pdb_file, dssp_id) if dssp_id is not None else pdb_file
 
+def _get_cached_dssp_version(dssp_path):
+    """Return cached DSSP version string for ``dssp_path`` keyed by binary identity."""
+    bin_id = _dssp_binary_identity(dssp_path)
+    with _dssp_meta_lock:
+        cached = _dssp_version_cache.get(bin_id)
+    if cached is not None:
+        return cached
+    version_string = subprocess.check_output([dssp_path, "--version"], text=True)
+    match = re.search(r"\s*([\d.]+)", version_string)
+    if match is None:
+        raise ValueError(f"Could not parse DSSP version from {version_string!r}")
+    ver = match.group(1)
+    with _dssp_meta_lock:
+        if len(_dssp_version_cache) >= _DSSP_VERSION_CACHE_MAX:
+            _dssp_version_cache.clear()
+        _dssp_version_cache[bin_id] = ver
+    return ver
+
+
+def _build_fast_dssp_map(parsed, dssp_dict, dssp_keys):
+    """Build an ``AbstractResiduePropertyMap`` matching ``Bio.PDB.DSSP`` without ``PDBParser``."""
+    max_acc = _dssp_residue_max_acc["Sander"]
+    dssp_map = {}
+    dssp_list = []
+    for key in dssp_keys:
+        chain_id, res_id = key
+        chain_data = parsed.chains.get(chain_id)
+        if chain_data is None or res_id[0] != " " or res_id[2] != " ":
+            return None
+        resname = chain_data.res_names_by_resseq.get(res_id[1])
+        if resname is None:
+            return None
+        (
+            aa,
+            ss,
+            acc,
+            phi,
+            psi,
+            dssp_index,
+            nh_o_1_relidx,
+            nh_o_1_energy,
+            o_nh_1_relidx,
+            o_nh_1_energy,
+            nh_o_2_relidx,
+            nh_o_2_energy,
+            o_nh_2_relidx,
+            o_nh_2_energy,
+        ) = dssp_dict[key]
+        try:
+            rel_acc = acc / max_acc[resname]
+            if rel_acc > 1.0:
+                rel_acc = 1.0
+        except KeyError:
+            rel_acc = "NA"
+        one_letter = protein_letters_3to1.get(resname, "X")
+        if one_letter == "C" and _DSSP_CYS_RE.match(aa):
+            aa = "C"
+        if one_letter != aa:
+            return None
+        dssp_vals = (
+            dssp_index,
+            aa,
+            ss,
+            rel_acc,
+            phi,
+            psi,
+            nh_o_1_relidx,
+            nh_o_1_energy,
+            o_nh_1_relidx,
+            o_nh_1_energy,
+            nh_o_2_relidx,
+            nh_o_2_energy,
+            o_nh_2_relidx,
+            o_nh_2_energy,
+        )
+        dssp_map[key] = dssp_vals
+        dssp_list.append(dssp_vals)
+    return AbstractResiduePropertyMap(dssp_map, dssp_keys, dssp_list)
+
+
 def _run_dssp(model, pdb_file, dssp_path):
     """Keep DSSP diagnostics except its harmless PDB format probe on success."""
     result = None
     notices = []
     try:
         with warnings.catch_warnings(record=True) as notices:
-            result = DSSP(model, pdb_file, dssp=dssp_path)
+            use_fast = (
+                model is None
+                and DSSP is _BIOPYTHON_DSSP
+                and isinstance(pdb_file, (str, os.PathLike))
+                and os.fspath(pdb_file).lower().endswith((".pdb", ".ent"))
+                and os.path.isfile(pdb_file)
+            )
+            if use_fast:
+                parsed = get_parsed_pdb(pdb_file)
+                if parsed.is_fast_path:
+                    dssp_version = _get_cached_dssp_version(dssp_path)
+                    dssp_dict, dssp_keys = dssp_dict_from_pdb_file(
+                        os.fspath(pdb_file), dssp_path, dssp_version
+                    )
+                    result = _build_fast_dssp_map(parsed, dssp_dict, dssp_keys)
+            if result is None:
+                eff_model = model
+                if eff_model is None and DSSP is _BIOPYTHON_DSSP:
+                    eff_model = PDBParser(QUIET=True).get_structure("protein", pdb_file)[0]
+                result = DSSP(eff_model, pdb_file, dssp=dssp_path)
         return result
     finally:
         for notice in notices:
@@ -227,19 +355,23 @@ def safe_dssp_calculation(model, pdb_file, dssp_path, max_retries=3, *, cache_fa
                     _dssp_cache[cache_key] = None
                 return None
         finally:
-            # Ensure any partial DSSP objects are cleaned up
+            # Ensure any partial DSSP objects are cleaned up on retries without
+            # forcing a full gen-2 stop-the-world gc.collect() on every healthy call.
             if dssp is not None and attempt < max_retries - 1:
                 try:
                     del dssp
                 except Exception:
                     pass
-            gc.collect()
     return None
 
 def clear_dssp_cache():
-    """Clear the DSSP cache to free memory."""
+    """Clear the DSSP and scoring PDB caches to free memory."""
     global _dssp_cache
     _dssp_cache.clear()
+    with _dssp_meta_lock:
+        _dssp_binary_digest_cache.clear()
+        _dssp_version_cache.clear()
+    clear_pdb_cache()
     gc.collect()
 
 # analyze sequence composition of design
@@ -280,85 +412,72 @@ def validate_design_sequence(sequence, num_clashes, advanced_settings):
 
 # temporary function, calculate RMSD of input PDB and trajectory target
 def target_pdb_rmsd(trajectory_pdb, starting_pdb, chain_ids_string):
-    # Parse the PDB files
-    parser = PDBParser(QUIET=True)
-    structure_trajectory = parser.get_structure('trajectory', trajectory_pdb)
-    structure_starting = parser.get_structure('starting', starting_pdb)
-    
+    parsed_trajectory = get_parsed_pdb(trajectory_pdb)
+    parsed_starting = get_parsed_pdb(starting_pdb)
+
     # Extract chain A from trajectory_pdb
-    chain_trajectory = structure_trajectory[0]['A']
-    
+    chain_traj = parsed_trajectory.chains['A']
+
     # Extract the specified chains from starting_pdb
-    chain_ids = chain_ids_string.split(',')
-    residues_starting = []
-    for chain_id in chain_ids:
-        chain_id = chain_id.strip()
-        chain = structure_starting[0][chain_id]
-        for residue in chain:
-            if is_aa(residue, standard=True):
-                residues_starting.append(residue)
-    
-    # Extract residues from chain A in trajectory_pdb
-    residues_trajectory = [residue for residue in chain_trajectory if is_aa(residue, standard=True)]
-    
+    chain_ids = [cid.strip() for cid in chain_ids_string.split(',')]
+    if len(chain_ids) == 1:
+        ch_start = parsed_starting.chains[chain_ids[0]]
+        start_has_ca = ch_start.std_has_ca
+        start_ca_coords = ch_start.std_ca_coords
+    else:
+        start_chains = [parsed_starting.chains[cid] for cid in chain_ids]
+        start_has_ca = np.concatenate([c.std_has_ca for c in start_chains])
+        start_ca_coords = np.concatenate([c.std_ca_coords for c in start_chains], axis=0)
+
     # Ensure that both structures have the same number of residues
-    min_length = min(len(residues_starting), len(residues_trajectory))
-    residues_starting = residues_starting[:min_length]
-    residues_trajectory = residues_trajectory[:min_length]
-    
-    # Collect CA atoms from the two sets of residues
-    atoms_starting = [residue['CA'] for residue in residues_starting if 'CA' in residue]
-    atoms_trajectory = [residue['CA'] for residue in residues_trajectory if 'CA' in residue]
-    
-    # Calculate RMSD using structural alignment
-    sup = Superimposer()
-    sup.set_atoms(atoms_starting, atoms_trajectory)
-    rmsd = sup.rms
-    
+    min_length = min(len(start_has_ca), len(chain_traj.std_has_ca))
+    fixed_coord = start_ca_coords[:min_length][start_has_ca[:min_length]].astype(np.float64)
+    moving_coord = chain_traj.std_ca_coords[:min_length][chain_traj.std_has_ca[:min_length]].astype(np.float64)
+
+    if len(fixed_coord) != len(moving_coord):
+        raise PDBException("Fixed and moving atom lists differ in size")
+
+    # Calculate RMSD using structural alignment (matches Bio.PDB.Superimposer)
+    sup = SVDSuperimposer()
+    sup.set(fixed_coord, moving_coord)
+    sup.run()
+    rmsd = sup.get_rms()
+
     return round(rmsd, 2)
 
 # detect C alpha clashes for deformed trajectories
 def calculate_clash_score(pdb_file, threshold=2.4, only_ca=False):
-    parser = PDBParser(QUIET=True)
-    structure = parser.get_structure('protein', pdb_file)
+    parsed = get_parsed_pdb(pdb_file)
 
-    atoms = []
-    atom_info = []  # Detailed atom info for debugging and processing
+    if not only_ca:
+        # Sidechain/heavy-atom clashes only count pairs between different chains
+        chain_arrays = [arr for arr in parsed.heavy_by_chain.values() if len(arr) > 0]
+        if len(chain_arrays) < 2:
+            return 0
+        trees = [cKDTree(arr) for arr in chain_arrays]
+        total = 0
+        for a in range(len(trees)):
+            for b in range(a + 1, len(trees)):
+                total += int(trees[a].count_neighbors(trees[b], threshold))
+        return total
 
-    for model in structure:
-        for chain in model:
-            for residue in chain:
-                for atom in residue:
-                    if atom.element == 'H':  # Skip hydrogen atoms
-                        continue
-                    if only_ca and atom.get_name() != 'CA':
-                        continue
-                    atoms.append(atom.coord)
-                    atom_info.append((chain.id, residue.id[1], atom.get_name(), atom.coord))
+    mask = parsed.heavy_is_ca
+    coords = parsed.heavy_coords[mask]
+    if len(coords) == 0:
+        return 0
+    cidx = parsed.heavy_chain_idx[mask]
+    rseq = parsed.heavy_resseq[mask]
 
-    tree = cKDTree(atoms)
-    pairs = tree.query_pairs(threshold)
-
-    valid_pairs = set()
-    for (i, j) in pairs:
-        chain_i, res_i, name_i, coord_i = atom_info[i]
-        chain_j, res_j, name_j, coord_j = atom_info[j]
-
-        # Exclude clashes within the same residue
-        if chain_i == chain_j and res_i == res_j:
-            continue
-
-        # Exclude directly sequential residues in the same chain for all atoms
-        if chain_i == chain_j and abs(res_i - res_j) == 1:
-            continue
-
-        # If calculating sidechain clashes, only consider clashes between different chains
-        if not only_ca and chain_i == chain_j:
-            continue
-
-        valid_pairs.add((i, j))
-
-    return len(valid_pairs)
+    tree = cKDTree(coords)
+    pairs = tree.query_pairs(threshold, output_type="ndarray")
+    if len(pairs) == 0:
+        return 0
+    i = pairs[:, 0]
+    j = pairs[:, 1]
+    same_chain = cidx[i] == cidx[j]
+    res_diff = np.abs(rseq[i] - rseq[j])
+    # Exclude same residue (diff == 0) and directly sequential residues (diff == 1) in same chain
+    return int(np.count_nonzero((~same_chain) | (res_diff > 1)))
 
 three_to_one_map = {
     'ALA': 'A', 'CYS': 'C', 'ASP': 'D', 'GLU': 'E', 'PHE': 'F',
@@ -408,50 +527,36 @@ def resolve_target_chains(available_chains, binder_chain="B", target_chain=None)
 
 # identify interacting residues at the binder interface
 def hotspot_residues(trajectory_pdb, binder_chain="B", atom_distance_cutoff=4.0, target_chain=None):
-    # Parse the PDB file
-    parser = PDBParser(QUIET=True)
-    structure = parser.get_structure("complex", trajectory_pdb)
-    model = structure[0]
+    parsed = get_parsed_pdb(trajectory_pdb)
 
     # Get the specified binder chain
-    if binder_chain not in model:
+    binder_data = parsed.chains.get(binder_chain)
+    if binder_data is None or len(binder_data.all_coords) == 0:
         return {}
-    binder_atoms = Selection.unfold_entities(model[binder_chain], 'A')
-    if not binder_atoms:
-        return {}
-    binder_coords = np.array([atom.coord for atom in binder_atoms])
 
     # Resolve target chain(s) consistently with multi-chain SASA and tmol scoring
-    target_chains = resolve_target_chains(model, binder_chain=binder_chain, target_chain=target_chain)
-    target_atoms = []
-    for cid in target_chains:
-        target_atoms.extend(Selection.unfold_entities(model[cid], 'A'))
-
-    if not target_atoms:
+    target_chains = resolve_target_chains(parsed.chain_order, binder_chain=binder_chain, target_chain=target_chain)
+    target_arrays = [parsed.chains[cid].all_coords for cid in target_chains if len(parsed.chains[cid].all_coords) > 0]
+    if not target_arrays:
         return {}
-    target_coords = np.array([atom.coord for atom in target_atoms])
+    target_coords = target_arrays[0] if len(target_arrays) == 1 else np.concatenate(target_arrays, axis=0)
 
     # Build KD trees for both chains
-    binder_tree = cKDTree(binder_coords)
+    binder_tree = cKDTree(binder_data.all_coords)
     target_tree = cKDTree(target_coords)
-
-    # Prepare to collect interacting residues
-    interacting_residues = {}
 
     # Query the tree for pairs of atoms within the distance cutoff
     pairs = binder_tree.query_ball_tree(target_tree, atom_distance_cutoff)
 
-    # Process each binder atom's interactions
+    interacting_residues = {}
+    all_resseq = binder_data.all_resseq
+    all_resname = binder_data.all_resname
     for binder_idx, close_indices in enumerate(pairs):
-        binder_residue = binder_atoms[binder_idx].get_parent()
-        binder_resname = binder_residue.get_resname()
-
-        # Convert three-letter code to single-letter code using the manual dictionary
-        if binder_resname in three_to_one_map:
-            aa_single_letter = three_to_one_map[binder_resname]
-            for close_idx in close_indices:
-                target_residue = target_atoms[close_idx].get_parent()
-                interacting_residues[binder_residue.id[1]] = aa_single_letter
+        if not close_indices:
+            continue
+        aa_single_letter = three_to_one_map.get(all_resname[binder_idx])
+        if aa_single_letter is not None:
+            interacting_residues[all_resseq[binder_idx]] = aa_single_letter
 
     return interacting_residues
 
@@ -490,13 +595,11 @@ def _parse_interface_residue_numbers(interface_residues, chain_id="B"):
 
 # calculate secondary structure percentage of design
 def calc_ss_percentage(pdb_file, advanced_settings, chain_id="B", atom_distance_cutoff=4.0, interface_residues=None):
-    # Parse the structure
-    parser = PDBParser(QUIET=True)
-    structure = parser.get_structure('protein', pdb_file)
-    model = structure[0]  # Consider only the first model in the structure
+    # Reuse cached parsed PDB coordinates/B-factors (and validate file existence)
+    parsed = get_parsed_pdb(pdb_file)
 
-    # Calculate DSSP for the model with proper cleanup
-    dssp = safe_dssp_calculation(model, pdb_file, advanced_settings["dssp_path"])
+    # Calculate DSSP (hits _dssp_cache with zero PDBParser work when prewarmed)
+    dssp = safe_dssp_calculation(None, pdb_file, advanced_settings["dssp_path"])
     if dssp is None:
         print(f"Warning: DSSP calculation failed for {pdb_file}, returning default values")
         # Return default values if DSSP fails: helix%, beta%, loop%, interface_helix%, interface_beta%, interface_loop%, i_plddt, ss_plddt
@@ -509,14 +612,13 @@ def calc_ss_percentage(pdb_file, advanced_settings, chain_id="B", atom_distance_
     plddts_ss = []
 
     # Get chain and interacting residues once
-    chain = model[chain_id]
+    chain_data = parsed.chains[chain_id]
     if interface_residues is None:
         interacting_residues = set(hotspot_residues(pdb_file, chain_id, atom_distance_cutoff).keys())
     else:
         interacting_residues = _parse_interface_residue_numbers(interface_residues, chain_id=chain_id)
 
-    for residue in chain:
-        residue_id = residue.id[1]
+    for residue_id, avg_plddt in chain_data.res_bfactors:
         if (chain_id, residue_id) in dssp:
             ss = dssp[(chain_id, residue_id)][2]  # Get the secondary structure
             ss_type = 'loop'
@@ -529,15 +631,13 @@ def calc_ss_percentage(pdb_file, advanced_settings, chain_id="B", atom_distance_
 
             if ss_type != 'loop':
                 # calculate secondary structure normalised pLDDT
-                avg_plddt_ss = sum(atom.bfactor for atom in residue) / len(residue)
-                plddts_ss.append(avg_plddt_ss)
+                plddts_ss.append(avg_plddt)
 
             if residue_id in interacting_residues:
                 ss_interface_counts[ss_type] += 1
 
                 # calculate interface pLDDT
-                avg_plddt_residue = sum(atom.bfactor for atom in residue) / len(residue)
-                plddts_interface.append(avg_plddt_residue)
+                plddts_interface.append(avg_plddt)
 
     # Calculate percentages
     total_residues = sum(ss_counts.values())
@@ -548,10 +648,6 @@ def calc_ss_percentage(pdb_file, advanced_settings, chain_id="B", atom_distance_
 
     i_plddt = round(sum(plddts_interface) / len(plddts_interface) / 100, 2) if plddts_interface else 0
     ss_plddt = round(sum(plddts_ss) / len(plddts_ss) / 100, 2) if plddts_ss else 0
-
-    # Explicitly clean up references to help with garbage collection
-    del dssp, structure, model, parser
-    gc.collect()
 
     return (*percentages, *interface_percentages, i_plddt, ss_plddt)
 
@@ -575,57 +671,52 @@ def biopython_align_pdbs(reference_pdb, align_pdb, reference_chain_id, align_cha
         reference_chain_id: Chain ID of the reference structure to use for alignment
         align_chain_id: Chain ID of the structure to be aligned
     """
-    # Parse the PDB files
-    parser = PDBParser(QUIET=True)
-    reference_structure = parser.get_structure('reference', reference_pdb)
-    align_structure = parser.get_structure('align', align_pdb)
-    
     # If the chain IDs contain commas, split them and only take the first value
     reference_chain_id = reference_chain_id.split(',')[0]
     align_chain_id = align_chain_id.split(',')[0]
-    
-    # Get the specified chains
-    reference_chain = reference_structure[0][reference_chain_id]
+
+    # Reuse cached reference CA coordinates; parse moving structure for transform+save
+    parsed_ref = get_parsed_pdb(reference_pdb)
+    ref_ca = parsed_ref.chains[reference_chain_id].ext_ca_coords
+
+    parser = PDBParser(QUIET=True)
+    align_structure = parser.get_structure('align', align_pdb)
     align_chain = align_structure[0][align_chain_id]
-    
-    # Extract CA atoms for alignment
-    reference_atoms = []
-    align_atoms = []
-    
-    for residue in reference_chain:
-        if is_aa(residue) and 'CA' in residue:
-            reference_atoms.append(residue['CA'])
-    
-    for residue in align_chain:
-        if is_aa(residue) and 'CA' in residue:
-            align_atoms.append(residue['CA'])
+
+    align_atoms = [residue['CA'] for residue in align_chain if is_aa(residue) and 'CA' in residue]
 
     # Use min length to ensure comparable sets
-    min_length = min(len(reference_atoms), len(align_atoms))
+    min_length = min(len(ref_ca), len(align_atoms))
     if min_length == 0:
         print(
             f"Warning: No common C-alpha atoms found for alignment between "
             f"{reference_pdb} ({reference_chain_id}) and {align_pdb} ({align_chain_id}); skipping alignment."
         )
         return
-    reference_atoms = reference_atoms[:min_length]
-    align_atoms = align_atoms[:min_length]
-    
-    # Align structures
-    sup = Superimposer()
-    sup.set_atoms(reference_atoms, align_atoms)
-    
+    fixed_coord = ref_ca[:min_length].astype(np.float64)
+    moving_coord = np.array([atom.get_coord() for atom in align_atoms[:min_length]], dtype=np.float64)
+
+    # Align structures (bit-identical to Bio.PDB.Superimposer)
+    sup = SVDSuperimposer()
+    sup.set(fixed_coord, moving_coord)
+    sup.run()
+    rot, tran = sup.get_rotran()
+    rot_f = rot.astype("f")
+    tran_f = tran.astype("f")
+
     # Apply rotation/translation to all atoms in the structure
-    sup.apply(align_structure.get_atoms())
-    
+    for atom in align_structure.get_atoms():
+        atom.transform(rot_f, tran_f)
+
     # Save the aligned structure
     io = PDBIO()
     io.set_structure(align_structure)
     io.save(align_pdb)
-    
-    # Clean the aligned PDB to maintain consistency
+
+    # Clean the aligned PDB to maintain consistency and invalidate cached coords
     from .generic_utils import clean_pdb
     clean_pdb(align_pdb)
+    invalidate_pdb_cache(align_pdb)
 
 
 # PyRosetta-free implementation of unaligned_rmsd using Biopython
@@ -642,49 +733,35 @@ def biopython_unaligned_rmsd(reference_pdb, align_pdb, reference_chain_id, align
     Returns:
         float: RMSD value
     """
-    # Parse the PDB files
-    parser = PDBParser(QUIET=True)
-    reference_structure = parser.get_structure('reference', reference_pdb)
-    align_structure = parser.get_structure('align', align_pdb)
-    
     # If the chain IDs contain commas, split them and only take the first value
     reference_chain_id = reference_chain_id.split(',')[0]
     align_chain_id = align_chain_id.split(',')[0]
-    
-    # Get the specified chains
-    reference_chain = reference_structure[0][reference_chain_id]
-    align_chain = align_structure[0][align_chain_id]
-    
-    # Extract CA atoms for RMSD calculation
-    reference_atoms = []
-    align_atoms = []
-    
-    for residue in reference_chain:
-        if is_aa(residue) and 'CA' in residue:
-            reference_atoms.append(residue['CA'])
-    
-    for residue in align_chain:
-        if is_aa(residue) and 'CA' in residue:
-            align_atoms.append(residue['CA'])
+
+    parsed_ref = get_parsed_pdb(reference_pdb)
+    parsed_aln = get_parsed_pdb(align_pdb)
+
+    ref_ca = parsed_ref.chains[reference_chain_id].ext_ca_coords
+    aln_ca = parsed_aln.chains[align_chain_id].ext_ca_coords
 
     # Use min length to ensure comparable sets
-    min_length = min(len(reference_atoms), len(align_atoms))
+    min_length = min(len(ref_ca), len(aln_ca))
     if min_length == 0:
         print(
             f"Warning: No common C-alpha atoms found for unaligned RMSD between "
             f"{reference_pdb} ({reference_chain_id}) and {align_pdb} ({align_chain_id}); returning None."
         )
         return None
-    reference_atoms = reference_atoms[:min_length]
-    align_atoms = align_atoms[:min_length]
-    
-    # Calculate RMSD without performing alignment
+
+    # Calculate RMSD without performing alignment, preserving exact legacy BioPython
+    # per-residue float32 coordinate-difference summation and sequential accumulation order.
+    diff = ref_ca[:min_length] - aln_ca[:min_length]
+    sq = diff * diff
+    per_res_sq = (sq[:, 0] + sq[:, 1]) + sq[:, 2]
     squared_sum = 0.0
-    for ref_atom, align_atom in zip(reference_atoms, align_atoms):
-        squared_sum += sum((ref_atom.coord - align_atom.coord)**2)
-    
-    rmsd = math.sqrt(squared_sum / len(reference_atoms))
-    
+    for val in per_res_sq:
+        squared_sum += val
+    rmsd = math.sqrt(squared_sum / min_length)
+
     return round(rmsd, 2)
 
 def biopython_align_all_ca(reference_pdb_path: str, pdb_to_align_path: str):
@@ -747,9 +824,10 @@ def biopython_align_all_ca(reference_pdb_path: str, pdb_to_align_path: str):
     try:
         io.save(pdb_to_align_path)
         # print(f"Successfully aligned {pdb_to_align_path} to {reference_pdb_path} based on all CA atoms.")
-        # Clean the PDB after alignment
+        # Clean the PDB after alignment and invalidate cached coords
         from .generic_utils import clean_pdb # Local import to avoid circular dependency issues at module load time
         clean_pdb(pdb_to_align_path)
+        invalidate_pdb_cache(pdb_to_align_path)
     except Exception as e:
         print(f"Error saving aligned PDB file {pdb_to_align_path}: {e}")
 
@@ -780,21 +858,15 @@ def compute_target_chain_lengths(starting_pdb_path: str, chains: str):
         if not chain_ids:
             return []
 
-        parser = PDBParser(QUIET=True)
-        structure = parser.get_structure('start', starting_pdb_path)
-        model = structure[0]
+        parsed = get_parsed_pdb(starting_pdb_path)
 
         lengths = []
         for cid in chain_ids:
-            if cid not in model:
+            chain_data = parsed.chains.get(cid)
+            if chain_data is None:
                 lengths.append(0)
                 continue
-            chain = model[cid]
-            count = 0
-            for residue in chain:
-                if is_aa(residue, standard=True):
-                    count += 1
-            lengths.append(int(count))
+            lengths.append(int(len(chain_data.std_resseqs)))
         return lengths
     except Exception:
         return []
@@ -824,22 +896,16 @@ def compute_target_segment_lengths(starting_pdb_path: str, chains: str):
         if not chain_ids:
             return []
 
-        parser = PDBParser(QUIET=True)
-        structure = parser.get_structure('start', starting_pdb_path)
-        model = structure[0]
+        parsed = get_parsed_pdb(starting_pdb_path)
 
         all_segment_lengths = []
         for cid in chain_ids:
-            if cid not in model:
+            chain_data = parsed.chains.get(cid)
+            if chain_data is None:
                 continue
-            chain = model[cid]
             seg_len = 0
             last_resseq = None
-            for residue in chain:
-                if not is_aa(residue, standard=True):
-                    continue
-                # residue.id is (hetfield, resseq, icode)
-                resseq = residue.id[1]
+            for resseq in chain_data.std_resseqs:
                 if last_resseq is None:
                     seg_len = 1
                 else:
@@ -942,6 +1008,7 @@ def split_chain_into_subchains(pdb_in_path: str,
                 os.fsync(fout.fileno())
             os.replace(tmp_path, out_path)
             tmp_path = None
+            invalidate_pdb_cache(out_path)
         finally:
             if tmp_path is not None and os.path.exists(tmp_path):
                 try:

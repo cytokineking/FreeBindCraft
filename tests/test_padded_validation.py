@@ -208,13 +208,18 @@ class TestMpnnRngIsolationAndBucketing(unittest.TestCase):
         prev_range = mpnn_patches._MPNN_TOTAL_LENGTH_RANGE
         try:
             mpnn_patches.configure_mpnn_length_range(70, 150)
-            # Default FREEBINDCRAFT_PAD_MPNN is 'off' (held pending seeded AR equivalence)
-            _, default_active70 = mpnn_patches.resolve_mpnn_capacity(70, k_neighbors=64)
-            self.assertFalse(default_active70)
-            # Explicit opt-in FREEBINDCRAFT_PAD_MPNN=auto buckets width=81 > cache_max=8 into 4 slots
+            # Default FREEBINDCRAFT_PAD_MPNN is 'auto': activates for variable-length ranges
+            # and can be disabled explicitly via FREEBINDCRAFT_PAD_MPNN=off.
+            default_cap70, default_active70 = mpnn_patches.resolve_mpnn_capacity(70, k_neighbors=64)
+            self.assertTrue(default_active70)
+            with patch.dict(os.environ, {"FREEBINDCRAFT_PAD_MPNN": "off"}):
+                _, off_active70 = mpnn_patches.resolve_mpnn_capacity(70, k_neighbors=64)
+                self.assertFalse(off_active70)
+            # Explicit FREEBINDCRAFT_PAD_MPNN=auto buckets width=81 into shared aligned slots
             with patch.dict(os.environ, {"FREEBINDCRAFT_PAD_MPNN": "auto"}):
                 cap70, active70 = mpnn_patches.resolve_mpnn_capacity(70, k_neighbors=64)
                 cap80, active80 = mpnn_patches.resolve_mpnn_capacity(80, k_neighbors=64)
+            self.assertEqual(default_cap70, cap70)
             self.assertTrue(active70 and active80)
             self.assertEqual(cap70, cap80)  # Both share the same bucket!
 

@@ -15,10 +15,11 @@ C++/CUDA/Metal `cf-af3` ([`colabfold-cuda`](https://github.com/sokrypton/colabfo
 [`colabfold-metal`](https://github.com/sokrypton/colabfold-metal)) with zero added
 PyTorch dependency.
 
-Compared to stock `v1.0.7`, FreeBindCraft runs up to **6.12× faster** on NVIDIA GPUs
-(**4.79×** without MPS) with up to **58% lower peak memory**, scaling to **448–1,280
-residues** across 16–96 GB GPUs—and up to **2.76× faster** on Apple Silicon (up to
-**617 residues** on a 128 GB M5 Max).
+Compared to stock `v1.0.7`, FreeBindCraft runs up to **7.49× faster** on an RTX PRO 6000
+(**5.69×** without MPS; **6.33× / 5.02×** normalized to our earlier workstation baseline)
+with up to **58% lower peak memory**, scaling to **448–1,280 residues** across 16–96 GB
+GPUs—and up to **2.76× faster** design steps on Apple Silicon (up to **617 residues** on a
+128 GB M5 Max).
 [Quick start](#quick-start) · [Mol-1 validation](docs/running.md#optional-mol-1-validation-and-ranking) · [Changelog](CHANGELOG.md) · [Hosted on Ariax Bio](https://www.ariax.bio/resources/faster-bindcraft-and-bindcraft2)
 
 FreeBindCraft is source-available and free for academic research, internal commercial
@@ -30,26 +31,51 @@ license ([license summary](#citations-and-license) · [full license](LICENSE)).
 
 ## Benchmarks
 
-Fixed-workload throughput (`v1.0.7 → v2.3.0`) on RTX PRO 6000 and live complex-size
-limits across 16–96 GB NVIDIA GPUs (the core BindCraft design algorithm and fixed-length
-benchmarks are unchanged in `v2.4.0`–`v2.5.0`):
+Fixed-workload throughput (`v1.0.7 → v2.6.0`) on an RTX PRO 6000 and live complex-size
+limits across 16–96 GB NVIDIA GPUs:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="performance_data/figures/freebindcraft_hero_dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="performance_data/figures/freebindcraft_hero_light.svg" />
-  <img src="performance_data/figures/freebindcraft_hero_light.svg" width="100%" alt="Ubiquitin trajectory throughput rose from 14.2 to 87.2 trajectories per hour with 3 NVIDIA MPS workers (6.12x vs. v1.0.7, +6.0% paired same-host vs. v2.2.0; 68.2/hr non-MPS, 4.79x), while v2.3.0 sped up all seven same-host benchmarks by 4.4% to 20.1% (up to +25.7% warm) and ran complexes up to 448, 640, 1,024 (960 unchunked), and 1,280 (unchunked) residues on 16, 24, 48, and 96 GB GPUs." />
+  <img src="performance_data/figures/freebindcraft_hero_light.svg" width="100%" alt="Ubiquitin trajectory throughput rose from 14.2 to 106.7 trajectories per hour with 3 NVIDIA MPS workers on an RTX PRO 6000 (7.49x vs. v1.0.7, 6.33x bridged to our earlier v2.3.0 host; 81.1/hr non-MPS, 5.69x), while v2.6.0 sped up same-machine benchmarks by 2.7% to 26.9% over v2.3.0 and supports complexes up to 448, 640, 1,024 (960 unchunked), and 1,280 (unchunked) residues on 16, 24, 48, and 96 GB GPUs." />
 </picture>
 
-On one RTX PRO 6000, six Ubiquitin trajectories finish in **4 min 08 s** with three
-NVIDIA MPS workers (`87.2 /hr`, **6.12×** faster than `v1.0.7`'s **25 min 16 s**) or
-**5 min 17 s** without MPS (`68.2 /hr`, **4.79×**), while 406-residue CA2 campaigns reach
-**4.33×** `v1.0.7`. Across 16, 24, 48, and 96 GB NVIDIA GPUs, shipping memory limits
-support **448**, **640**, **1,024** (`960` unchunked), and **1,280** residues
-respectively. Benchmarks disable acceptance filters (`no_filters.json`) to measure fixed
-work per trajectory; full paired tables, multi-GPU ladders, hardware caveats, and Apple
-Silicon data are in [benchmark methods and campaign data](performance_data/README.md).
+On one RTX PRO 6000, six Ubiquitin trajectories finish in **3 min 23 s** with three NVIDIA
+MPS workers (`106.7 /hr`, **7.49×** faster than `v1.0.7`'s **25 min 16 s**) or **4 min 26 s**
+without MPS (`81.1 /hr`, **5.69×**). Single-worker 10-sequence Ubiquitin campaigns run
+**18.5–26.9% faster** than `v2.3.0` (`57.0 /hr`, `74.4 /hr` warm, **6.23×** vs. `v1.0.7`),
+and 406-residue CA2 campaigns reach **4.68×**. Across 16, 24, 48, and 96 GB NVIDIA GPUs,
+default memory settings support **448**, **640**, **1,024** (`960` unchunked), and **1,280**
+residues respectively. Benchmarks disable acceptance filters (`no_filters.json`) to measure
+fixed work per trajectory; full paired tables, host/driver notes, multi-GPU ladders, and
+Apple Silicon data are in [benchmark methods and campaign data](performance_data/README.md).
 
-## What's new in v2.5.0
+## What's new in v2.6.0
+
+Faster post-design candidate scoring, deeper overlapped `tmol` relaxation, and background
+validation precompilation—speeding up single-worker Ubiquitin campaigns by **14.4–26.9%**
+over `v2.3.0` and cutting the validation & scoring loop nearly in half (**1.96×**, `−49%`)
+while preserving scoring parity and GPU memory limits:
+
+- **6–13× faster CPU structure scoring and DSSP analysis.**
+  Caches parsed PDB coordinates and `mkdssp` lookups and removes redundant garbage-collection
+  pauses, cutting foreground candidate scoring by **84–92%** (`18.6 → 1.4 s` on `3×10`
+  Ubiquitin, **13.0×** with `tmol`; shared code also benefits `pyrosetta` and `openmm`) while
+  matching stock BioPython DSSP and RMSD filter thresholds.
+- **Deeper overlapped `tmol` relaxation with automatic multi-candidate batching.**
+  Queues more background `tmol` relaxations across trajectories and batches candidates
+  together on `≥ 40–80 GiB` NVIDIA GPUs, cutting foreground `tmol` wait time by **36–43%**
+  while preserving FIFO CSV output ordering, rescore energy parity, and clean `Ctrl-C`
+  shutdown.
+- **Background MPNN & monomer validation precompilation plus adaptive MPNN padding (`FREEBINDCRAFT_PAD_MPNN=auto`).**
+  Precompiles ProteinMPNN and monomer AlphaFold2 validation in the background during design
+  and automatically pads variable-length MPNN inputs to reduce recompiles—cutting
+  ProteinMPNN time **13–54×** and monomer validation **1.7–5.4×** (`100%` warm cache hits)
+  while lowering peak host RAM on Ubiquitin and PD-L1 campaigns.
+
+<a id="whats-new-in-v250"></a>
+<details>
+<summary>Previous release: What's new in v2.5.0</summary>
 
 Adaptive length padding across Apple Silicon Metal and peptide/multi-stage protocols, plus
 simpler always-on resident runtimes with uniform length sampling:
@@ -71,6 +97,8 @@ simpler always-on resident runtimes with uniform length sampling:
   that caused validation/design cache misses after trajectory 1, keeps padded and exact
   entries resident together in multi-slot LRU caches when ranges straddle unpadded limits,
   and fixes a backend-hint mismatch in CUDA expanded-tier slot resolution.
+
+</details>
 
 <a id="whats-new-in-v240"></a>
 <details>

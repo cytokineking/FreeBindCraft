@@ -53,10 +53,14 @@ from .logging_utils import vprint
 DEFAULT_TMOL_SCORE_BATCH_SIZE = 8
 DEFAULT_SCORE_ALT_THREADS = 4
 DEFAULT_TMOL_TIMEOUT_SECONDS = 600.0
+DEFAULT_ASYNC_TMOL_QUEUE_DEPTH = 8
+MAX_ASYNC_TMOL_QUEUE_DEPTH = 32
 CUDA_ASYNC_TMOL_MIN_VRAM_GIB = 40.0
+CUDA_XLARGE_VRAM_THRESHOLD_GIB = 80.0
 CUDA_OMM_CONTEXT_HEADROOM_GIB = 0.5
 CUDA_TMOL_PREWARM_MIN_FREE_VRAM_GIB = 2.5
 CUDA_CROSS_TRAJ_MIN_FREE_VRAM_GIB = 3.0
+_COALESCEABLE_BATCH_CMDS = frozenset({"relax_and_score_batch", "relax_batch"})
 
 _STANDARD_AA_3 = frozenset({
     "ALA", "ARG", "ASN", "ASP", "CYS",
@@ -145,6 +149,291 @@ class _TmolWorkerAbortedError(RuntimeError):
     """Raised when an in-flight persistent tmol worker is force-aborted on teardown."""
 
 
+def _is_native_tmol_relax_backend(relax_backend=None):
+    """Return True iff relaxation uses native ``tmol`` (not ``omm-cuda`` or another custom backend)."""
+    raw = relax_backend
+    if raw is None or not str(raw).strip():
+        raw = (
+            os.environ.get("BINDCRAFT_RELAX_BACKEND", "").strip()
+            or os.environ.get("FREEBINDCRAFT_RELAX_BACKEND", "").strip()
+        )
+    if not raw:
+        return True
+    return str(raw).strip().lower() in ("backend", "auto", "tmol")
+
+
+def resolve_async_tmol_queue_depth(
+    default=DEFAULT_ASYNC_TMOL_QUEUE_DEPTH,
+    *,
+    relax_backend=None,
+    poses_per_candidate=None,
+    persistent=None,
+    device=None,
+    fused=None,
+    max_batch_size=None,
+    score_max_batch_size=DEFAULT_TMOL_SCORE_BATCH_SIZE,
+    cuda_vram_gib=None,
+):
+    """Return bounded effective FIFO queue depth ``K`` for :class:`AsyncTmolDrainQueue`.
+
+    Reads ``FREEBINDCRAFT_ASYNC_TMOL_QUEUE_DEPTH`` (positive integer clamped to
+    ``[1, MAX_ASYNC_TMOL_QUEUE_DEPTH]``; default ``8``). Clamps effective depth
+    strictly to ``1`` unless persistent native ``tmol`` coalescing is enabled
+    (``FREEBINDCRAFT_TMOL_COALESCE`` on, persistent worker enabled, native ``tmol``
+    relax rather than custom ``omm-cuda``) AND, when ``poses_per_candidate`` is
+    supplied, at least two candidate requests (``2 * poses_per_candidate``, with
+    ``poses_per_candidate >= 2`` for batch RPC coalescing) fit within the effective
+    ``tmol`` relax/score batch limit.
+    """
+    raw = os.environ.get("FREEBINDCRAFT_ASYNC_TMOL_QUEUE_DEPTH", "").strip()
+    if not raw:
+        val = int(default)
+    else:
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid FREEBINDCRAFT_ASYNC_TMOL_QUEUE_DEPTH={raw!r}; expected positive integer"
+            ) from exc
+    if val < 1:
+        raise ValueError(
+            f"FREEBINDCRAFT_ASYNC_TMOL_QUEUE_DEPTH must be >= 1, got {val!r}"
+        )
+    bounded = min(val, MAX_ASYNC_TMOL_QUEUE_DEPTH)
+    if bounded <= 1:
+        return 1
+    if (
+        not tmol_coalesce_enabled()
+        or not _use_persistent_worker(persistent)
+        or not _is_native_tmol_relax_backend(relax_backend)
+    ):
+        return 1
+    if poses_per_candidate is not None:
+        n_poses = int(poses_per_candidate)
+        if n_poses < 2:
+            return 1
+        use_fused = tmol_fused_relax_score_enabled() if fused is None else bool(fused)
+        probe_payload = {
+            "cmd": "relax_and_score_batch" if use_fused else "relax_batch",
+            "device": _resolve_tmol_device(device),
+            "score_max_batch_size": score_max_batch_size,
+        }
+        if max_batch_size is not None:
+            probe_payload["max_batch_size"] = max_batch_size
+        eff_limit = _resolve_tmol_coalesce_max_poses(
+            probe_payload, cuda_vram_gib=cuda_vram_gib
+        )
+        if (2 * n_poses) > eff_limit:
+            return 1
+    return bounded
+
+
+def tmol_coalesce_enabled():
+    """Return True when waiting compatible persistent-worker batch RPCs coalesce (default True)."""
+    raw = os.environ.get("FREEBINDCRAFT_TMOL_COALESCE", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no", "disabled")
+
+
+def _resolve_tmol_coalesce_max_poses(payload, *, cuda_vram_gib=None):
+    """Resolve max combined poses per coalesced RPC matching ``tmol_worker._resolve_relax_batch_size``."""
+    explicit_max = payload.get("max_batch_size")
+    if explicit_max is not None:
+        relax_lim = max(1, int(explicit_max))
+    else:
+        raw_env = os.environ.get("FREEBINDCRAFT_TMOL_RELAX_BATCH_SIZE", "").strip()
+        if raw_env:
+            try:
+                parsed = int(raw_env)
+                relax_lim = parsed if parsed >= 1 else 2
+            except ValueError:
+                relax_lim = 2
+        else:
+            dev = str(payload.get("device") or "").strip().lower()
+            if dev == "cpu":
+                relax_lim = 4 if _is_apple_silicon() else 2
+            elif _is_apple_silicon():
+                relax_lim = 4
+            else:
+                vram_gib = _query_cuda_vram_gib() if cuda_vram_gib is None else cuda_vram_gib
+                if vram_gib is not None and vram_gib >= CUDA_XLARGE_VRAM_THRESHOLD_GIB:
+                    relax_lim = 8
+                elif vram_gib is not None and vram_gib >= CUDA_ASYNC_TMOL_MIN_VRAM_GIB:
+                    relax_lim = 4
+                else:
+                    relax_lim = 2
+    if payload.get("cmd") == "relax_and_score_batch":
+        score_lim = max(
+            1, int(payload.get("score_max_batch_size", DEFAULT_TMOL_SCORE_BATCH_SIZE))
+        )
+        return max(1, min(relax_lim, score_lim))
+    return max(1, relax_lim)
+
+
+def _coalesce_compat_key(payload):
+    """Return a hashable compatibility key for coalesceable batch payloads, or None."""
+    if not isinstance(payload, dict) or not tmol_coalesce_enabled():
+        return None
+    cmd = payload.get("cmd")
+    if cmd not in _COALESCEABLE_BATCH_CMDS:
+        return None
+    ins = payload.get("inputs")
+    outs = payload.get("outputs")
+    if (
+        not isinstance(ins, list)
+        or not isinstance(outs, list)
+        or len(ins) < 1
+        or len(ins) != len(outs)
+    ):
+        return None
+    key = tuple(
+        (k, payload[k])
+        for k in sorted(payload.keys())
+        if k not in ("inputs", "outputs")
+    )
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key
+
+
+def _merge_coalesced_payloads(batch):
+    """Combine inputs/outputs of compatible ``_PendingRpc`` tickets into one worker payload."""
+    merged = dict(batch[0].payload)
+    merged["inputs"] = [p for ticket in batch for p in ticket.payload["inputs"]]
+    merged["outputs"] = [p for ticket in batch for p in ticket.payload["outputs"]]
+    return merged
+
+
+def _split_coalesced_result(cmd, merged_res, pose_counts):
+    """Split a coalesced ``relax_and_score_batch`` or ``relax_batch`` worker result per ticket."""
+    if not isinstance(merged_res, dict):
+        raise ValueError(f"Expected dict result for {cmd}, got {type(merged_res).__name__}")
+    total_poses = sum(int(c) for c in pose_counts)
+    if total_poses <= 0:
+        raise ValueError(f"Invalid pose_counts={pose_counts!r}")
+
+    if cmd == "relax_and_score_batch":
+        relax_part = merged_res.get("relax")
+        score_part = merged_res.get("score")
+        if not isinstance(relax_part, dict) or not isinstance(score_part, dict):
+            raise ValueError("Coalesced relax_and_score_batch missing relax/score dicts")
+        init_e = relax_part.get("initial_energies")
+        final_e = relax_part.get("final_energies")
+        score_items = score_part.get("results")
+        if (
+            not isinstance(init_e, list)
+            or not isinstance(final_e, list)
+            or not isinstance(score_items, list)
+            or len(init_e) != total_poses
+            or len(final_e) != total_poses
+            or len(score_items) != total_poses
+        ):
+            raise ValueError(
+                f"Coalesced relax_and_score_batch length mismatch for total_poses={total_poses}"
+            )
+        r_total = float(merged_res.get("relax_seconds", relax_part.get("relax_seconds", 0.0)))
+        s_total = float(merged_res.get("score_seconds", score_part.get("score_seconds", 0.0)))
+        t_total = float(merged_res.get("total_seconds", r_total + s_total))
+        out = []
+        offset = 0
+        for count in pose_counts:
+            end = offset + count
+            frac = float(count) / float(total_poses)
+            sub_relax = dict(relax_part)
+            sub_relax["n_poses"] = count
+            sub_relax["initial_energies"] = list(init_e[offset:end])
+            sub_relax["final_energies"] = list(final_e[offset:end])
+            sub_relax["relax_seconds"] = r_total * frac
+            sub_score = dict(score_part)
+            sub_score["n_poses"] = count
+            sub_score["results"] = list(score_items[offset:end])
+            sub_score["score_seconds"] = s_total * frac
+            sub_outer = dict(merged_res)
+            sub_outer["n_poses"] = count
+            sub_outer["relax"] = sub_relax
+            sub_outer["score"] = sub_score
+            sub_outer["relax_seconds"] = r_total * frac
+            sub_outer["score_seconds"] = s_total * frac
+            sub_outer["total_seconds"] = t_total * frac
+            out.append(sub_outer)
+            offset = end
+        return out
+
+    if cmd == "relax_batch":
+        init_e = merged_res.get("initial_energies")
+        final_e = merged_res.get("final_energies")
+        if (
+            not isinstance(init_e, list)
+            or not isinstance(final_e, list)
+            or len(init_e) != total_poses
+            or len(final_e) != total_poses
+        ):
+            raise ValueError(
+                f"Coalesced relax_batch length mismatch for total_poses={total_poses}"
+            )
+        r_total = float(merged_res.get("relax_seconds", 0.0))
+        out = []
+        offset = 0
+        for count in pose_counts:
+            end = offset + count
+            frac = float(count) / float(total_poses)
+            sub = dict(merged_res)
+            sub["n_poses"] = count
+            sub["initial_energies"] = list(init_e[offset:end])
+            sub["final_energies"] = list(final_e[offset:end])
+            sub["relax_seconds"] = r_total * frac
+            out.append(sub)
+            offset = end
+        return out
+
+    raise ValueError(f"Unsupported coalesced command: {cmd!r}")
+
+
+class _PendingRpc:
+    """Ticket for one caller waiting on a ``_PersistentTmolWorker`` RPC (solo or coalesced)."""
+
+    __slots__ = (
+        "payload",
+        "eff_timeout",
+        "deadline",
+        "job_token",
+        "abort_event",
+        "coalesce_key",
+        "n_poses",
+        "max_poses",
+        "claimed",
+        "done_event",
+        "result",
+        "error",
+    )
+
+    def __init__(
+        self,
+        payload,
+        *,
+        eff_timeout,
+        deadline,
+        job_token,
+        abort_event,
+        coalesce_key,
+        n_poses,
+        max_poses,
+    ):
+        self.payload = payload
+        self.eff_timeout = eff_timeout
+        self.deadline = deadline
+        self.job_token = job_token
+        self.abort_event = abort_event
+        self.coalesce_key = coalesce_key
+        self.n_poses = n_poses
+        self.max_poses = max_poses
+        self.claimed = False
+        self.done_event = threading.Event()
+        self.result = None
+        self.error = None
+
+
 class _PersistentTmolWorker:
     """Long-lived PyTorch/tmol worker subprocess communicating via JSON lines."""
 
@@ -153,13 +442,19 @@ class _PersistentTmolWorker:
         self._proc = None
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
+        self._queue_cond = threading.Condition(threading.Lock())
+        self._busy = False
+        self._pending_requests = collections.deque()
         self._stderr_lines = collections.deque(maxlen=200)
         self._stderr_thread = None
         self._abort_gen = 0
         self._active_job_token = None
+        self._active_job_tokens = set()
         self._prewarming = False
         self._prewarm_dispatched = False
         self._shutdown_requested = False
+        self._coalesced_batches = 0
+        self._coalesced_requests = 0
 
     @property
     def pid(self):
@@ -317,26 +612,19 @@ class _PersistentTmolWorker:
             raise RuntimeError(f"Malformed tmol worker response: {resp!r}")
         return resp
 
-    def request(self, payload, timeout=None, *, job_token=None, abort_event=None):
-        eff_timeout = _resolve_tmol_timeout(timeout)
-        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+    def _execute_single_rpc_locked(
+        self, payload, eff_timeout, deadline, *, job_token=None, abort_event=None
+    ):
+        """Execute one RPC while holding ``self._lock`` (exact retry/timeout/abort semantics)."""
         if abort_event is not None and abort_event.is_set():
-            raise _TmolWorkerAbortedError("tmol persistent worker request aborted before lock")
-        acquired = (
-            self._lock.acquire(timeout=eff_timeout)
-            if eff_timeout is not None
-            else self._lock.acquire()
-        )
-        if not acquired:
-            raise TimeoutError(
-                f"Timed out waiting {eff_timeout:.1f}s for tmol persistent worker request lock"
-            )
+            raise _TmolWorkerAbortedError("tmol persistent worker request aborted while queued")
+        with self._proc_lock:
+            if self._shutdown_requested:
+                raise _TmolWorkerAbortedError("tmol persistent worker is shutting down")
+            self._active_job_token = job_token
+            self._active_job_tokens = {job_token} if job_token is not None else set()
+            start_gen = self._abort_gen
         try:
-            if abort_event is not None and abort_event.is_set():
-                raise _TmolWorkerAbortedError("tmol persistent worker request aborted while queued")
-            with self._proc_lock:
-                self._active_job_token = job_token
-                start_gen = self._abort_gen
             last_exc = None
             for attempt in range(2):
                 if abort_event is not None and abort_event.is_set():
@@ -356,7 +644,9 @@ class _PersistentTmolWorker:
                     # rather than waiting through a second full timeout.
                     raise
                 except (BrokenPipeError, EOFError, OSError) as exc:
-                    if self._abort_gen != start_gen or (abort_event is not None and abort_event.is_set()):
+                    if self._abort_gen != start_gen or (
+                        abort_event is not None and abort_event.is_set()
+                    ):
                         raise _TmolWorkerAbortedError("tmol persistent worker aborted") from exc
                     last_exc = exc
                     if attempt == 0:
@@ -372,13 +662,349 @@ class _PersistentTmolWorker:
         finally:
             with self._proc_lock:
                 self._active_job_token = None
-            self._lock.release()
+                self._active_job_tokens.clear()
 
         if not resp.get("ok"):
             if logging.getLogger("functions").isEnabledFor(logging.DEBUG) and resp.get("traceback"):
                 sys.stderr.write(resp["traceback"])
             raise RuntimeError(resp.get("error") or "tmol worker command failed")
         return resp["result"]
+
+    def _execute_coalesced_batch_locked(self, batch):
+        """Execute a coalesced multi-ticket batch while holding ``self._lock``.
+
+        Falls back cleanly to per-ticket isolation if the merged RPC errors or if
+        one member is aborted while siblings remain active.
+        """
+        active = []
+        for ticket in batch:
+            if self._shutdown_requested or (
+                ticket.abort_event is not None and ticket.abort_event.is_set()
+            ):
+                ticket.error = _TmolWorkerAbortedError("tmol persistent worker request aborted")
+                ticket.done_event.set()
+            else:
+                active.append(ticket)
+
+        if not active:
+            return
+        if len(active) == 1:
+            t0 = active[0]
+            try:
+                t0.result = self._execute_single_rpc_locked(
+                    t0.payload,
+                    t0.eff_timeout,
+                    t0.deadline,
+                    job_token=t0.job_token,
+                    abort_event=t0.abort_event,
+                )
+            except BaseException as exc:
+                t0.error = exc
+            finally:
+                t0.done_event.set()
+            return
+
+        cmd = active[0].payload["cmd"]
+        merged_payload = _merge_coalesced_payloads(active)
+        deadlines = [t.deadline for t in active if t.deadline is not None]
+        batch_deadline = min(deadlines) if deadlines else None
+        batch_eff_timeout = min(
+            (t.eff_timeout for t in active if t.eff_timeout is not None),
+            default=DEFAULT_TMOL_TIMEOUT_SECONDS,
+        )
+
+        with self._proc_lock:
+            if self._shutdown_requested:
+                for ticket in active:
+                    ticket.error = _TmolWorkerAbortedError("tmol persistent worker is shutting down")
+                    ticket.done_event.set()
+                return
+            self._active_job_token = active[0].job_token
+            self._active_job_tokens = {
+                t.job_token for t in active if t.job_token is not None
+            }
+            start_gen = self._abort_gen
+
+        # Re-check abort events AFTER publishing _active_job_tokens so no abort
+        # can slip between queue claim and subprocess dispatch.
+        still_active = []
+        for ticket in active:
+            if ticket.abort_event is not None and ticket.abort_event.is_set():
+                ticket.error = _TmolWorkerAbortedError("tmol persistent worker request aborted")
+                ticket.done_event.set()
+            else:
+                still_active.append(ticket)
+        if len(still_active) != len(active):
+            with self._proc_lock:
+                self._active_job_token = None
+                self._active_job_tokens.clear()
+            if still_active:
+                self._execute_coalesced_batch_locked(still_active)
+            return
+
+        resp = None
+        batch_timeout_exc = None
+        needs_isolation = False
+        try:
+            for attempt in range(2):
+                if any(t.abort_event is not None and t.abort_event.is_set() for t in active):
+                    needs_isolation = True
+                    break
+                rem_timeout = None
+                if batch_deadline is not None:
+                    rem_timeout = batch_deadline - time.monotonic()
+                    if rem_timeout <= 0.0:
+                        batch_timeout_exc = TimeoutError(
+                            f"tmol persistent worker coalesced request exceeded timeout ({batch_eff_timeout:.1f}s)"
+                        )
+                        break
+                try:
+                    resp = self._send_once(merged_payload, rem_timeout)
+                    break
+                except TimeoutError as exc:
+                    batch_timeout_exc = exc
+                    break
+                except (BrokenPipeError, EOFError, OSError) as exc:
+                    if self._abort_gen != start_gen or any(
+                        t.abort_event is not None and t.abort_event.is_set() for t in active
+                    ):
+                        needs_isolation = True
+                        break
+                    if attempt == 0:
+                        vprint(
+                            f"[tmol-Worker] Restarting persistent worker after unexpected disconnect: {exc}"
+                        )
+                        continue
+                    needs_isolation = True
+                    break
+        finally:
+            with self._proc_lock:
+                self._active_job_token = None
+                self._active_job_tokens.clear()
+
+        if batch_timeout_exc is not None:
+            for ticket in active:
+                ticket.error = batch_timeout_exc
+                ticket.done_event.set()
+            return
+
+        if not needs_isolation and isinstance(resp, dict) and resp.get("ok"):
+            try:
+                per_ticket = _split_coalesced_result(
+                    cmd, resp["result"], [t.n_poses for t in active]
+                )
+            except Exception as split_exc:
+                vprint(
+                    f"[tmol-Worker] WARN: Coalesced batch result split failed ({split_exc}); "
+                    "isolating requests individually."
+                )
+                needs_isolation = True
+            else:
+                self._coalesced_batches += 1
+                self._coalesced_requests += len(active)
+                vprint(
+                    f"[tmol-Worker] Coalesced {len(active)} {cmd} RPCs "
+                    f"({sum(t.n_poses for t in active)} poses) in one PoseStack pass"
+                )
+                for ticket, sub_res in zip(active, per_ticket):
+                    if ticket.abort_event is not None and ticket.abort_event.is_set():
+                        ticket.error = _TmolWorkerAbortedError("tmol persistent worker aborted")
+                    else:
+                        ticket.result = sub_res
+                    ticket.done_event.set()
+                return
+
+        if not needs_isolation and isinstance(resp, dict) and not resp.get("ok"):
+            vprint(
+                f"[tmol-Worker] WARN: Coalesced {cmd} batch ({len(active)} jobs) returned error "
+                f"({resp.get('error')}); retrying non-aborted jobs individually for isolation."
+            )
+
+        # Resolve aborted members immediately so callers tearing down never wait on surviving siblings.
+        survivors = []
+        for ticket in active:
+            if self._shutdown_requested or (
+                ticket.abort_event is not None and ticket.abort_event.is_set()
+            ):
+                ticket.error = _TmolWorkerAbortedError("tmol persistent worker aborted")
+                ticket.done_event.set()
+            else:
+                survivors.append(ticket)
+
+        # Isolate surviving members solo so innocent siblings recover cleanly.
+        for ticket in survivors:
+            if self._shutdown_requested or (
+                ticket.abort_event is not None and ticket.abort_event.is_set()
+            ):
+                ticket.error = _TmolWorkerAbortedError("tmol persistent worker aborted")
+                ticket.done_event.set()
+                continue
+            try:
+                ticket.result = self._execute_single_rpc_locked(
+                    ticket.payload,
+                    ticket.eff_timeout,
+                    ticket.deadline,
+                    job_token=ticket.job_token,
+                    abort_event=ticket.abort_event,
+                )
+            except BaseException as exc:
+                ticket.error = exc
+            finally:
+                ticket.done_event.set()
+
+    def request(self, payload, timeout=None, *, job_token=None, abort_event=None):
+        eff_timeout = _resolve_tmol_timeout(timeout)
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+        if abort_event is not None and abort_event.is_set():
+            raise _TmolWorkerAbortedError("tmol persistent worker request aborted before lock")
+        if self._shutdown_requested:
+            raise _TmolWorkerAbortedError("tmol persistent worker is shutting down")
+
+        ckey = _coalesce_compat_key(payload)
+        n_poses = len(payload["inputs"]) if ckey is not None else 0
+        max_poses = _resolve_tmol_coalesce_max_poses(payload) if ckey is not None else 0
+        ticket = _PendingRpc(
+            payload,
+            eff_timeout=eff_timeout,
+            deadline=deadline,
+            job_token=job_token,
+            abort_event=abort_event,
+            coalesce_key=ckey,
+            n_poses=n_poses,
+            max_poses=max_poses,
+        )
+
+        leader_batch = None
+        with self._queue_cond:
+            self._pending_requests.append(ticket)
+            while not ticket.claimed:
+                if self._shutdown_requested or (
+                    abort_event is not None and abort_event.is_set()
+                ):
+                    try:
+                        self._pending_requests.remove(ticket)
+                    except ValueError:
+                        pass
+                    self._queue_cond.notify_all()
+                    raise _TmolWorkerAbortedError(
+                        "tmol persistent worker request aborted while queued"
+                    )
+                if not self._busy and self._pending_requests and self._pending_requests[0] is ticket:
+                    self._busy = True
+                    self._pending_requests.popleft()
+                    ticket.claimed = True
+                    leader_batch = [ticket]
+                    if ckey is not None and n_poses < max_poses:
+                        total_poses = n_poses
+                        seen_outs = set(payload.get("outputs") or ())
+                        while self._pending_requests:
+                            nxt = self._pending_requests[0]
+                            if self._shutdown_requested or (
+                                nxt.abort_event is not None and nxt.abort_event.is_set()
+                            ):
+                                self._pending_requests.popleft()
+                                nxt.claimed = True
+                                nxt.error = _TmolWorkerAbortedError(
+                                    "tmol persistent worker request aborted while queued"
+                                )
+                                nxt.done_event.set()
+                                continue
+                            if (
+                                nxt.coalesce_key != ckey
+                                or (total_poses + nxt.n_poses) > max_poses
+                            ):
+                                break
+                            nxt_outs = set(nxt.payload.get("outputs") or ())
+                            if seen_outs & nxt_outs:
+                                break
+                            self._pending_requests.popleft()
+                            nxt.claimed = True
+                            leader_batch.append(nxt)
+                            total_poses += nxt.n_poses
+                            seen_outs.update(nxt_outs)
+                    break
+
+                wait_s = None
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        try:
+                            self._pending_requests.remove(ticket)
+                        except ValueError:
+                            pass
+                        self._queue_cond.notify_all()
+                        raise TimeoutError(
+                            f"Timed out waiting {eff_timeout:.1f}s for tmol persistent worker request lock"
+                        )
+                    wait_s = min(rem, 0.05) if abort_event is not None else rem
+                elif abort_event is not None:
+                    wait_s = 0.05
+                self._queue_cond.wait(timeout=wait_s)
+
+        if leader_batch is None:
+            # Follower path: claimed into another leader's coalesced batch.
+            while not ticket.done_event.is_set():
+                rem = (deadline - time.monotonic()) if deadline is not None else None
+                if rem is not None and rem <= 0.0:
+                    raise TimeoutError(
+                        f"tmol persistent worker request exceeded timeout ({eff_timeout:.1f}s)"
+                    )
+                wait_slice = min(rem, 0.1) if rem is not None else 0.1
+                ticket.done_event.wait(timeout=wait_slice)
+            if ticket.error is not None:
+                raise ticket.error
+            return ticket.result
+
+        # Leader path: hold self._lock while running solo or coalesced batch RPC.
+        lock_acquired = False
+        try:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    timeout_err = TimeoutError(
+                        f"Timed out waiting {eff_timeout:.1f}s for tmol persistent worker request lock"
+                    )
+                    for member in leader_batch:
+                        member.error = timeout_err
+                        member.done_event.set()
+                    raise timeout_err
+                lock_acquired = self._lock.acquire(timeout=rem)
+            else:
+                lock_acquired = self._lock.acquire()
+            if not lock_acquired:
+                timeout_err = TimeoutError(
+                    f"Timed out waiting {eff_timeout:.1f}s for tmol persistent worker request lock"
+                )
+                for member in leader_batch:
+                    member.error = timeout_err
+                    member.done_event.set()
+                raise timeout_err
+
+            if len(leader_batch) == 1:
+                return self._execute_single_rpc_locked(
+                    payload,
+                    eff_timeout,
+                    deadline,
+                    job_token=job_token,
+                    abort_event=abort_event,
+                )
+
+            self._execute_coalesced_batch_locked(leader_batch)
+            if ticket.error is not None:
+                raise ticket.error
+            return ticket.result
+        except BaseException as exc:
+            for member in leader_batch[1:]:
+                if not member.done_event.is_set():
+                    member.error = exc
+                    member.done_event.set()
+            raise
+        finally:
+            if lock_acquired:
+                self._lock.release()
+            with self._queue_cond:
+                self._busy = False
+                self._queue_cond.notify_all()
 
     def warmup(self, payload=None, timeout=120.0):
         """Pre-warm the persistent worker once if it has not already started.
@@ -419,14 +1045,21 @@ class _PersistentTmolWorker:
         """Force-terminate and reap an in-flight worker subprocess without blocking on ``_lock``.
 
         When ``expected_token`` is supplied, only terminates if that exact request token
-        currently owns the active RPC (preventing an aborted queued job from killing
-        another job's active RPC).
+        currently owns (or participates in) the active RPC (preventing an aborted queued job
+        from killing another job's active RPC). Always wakes queued waiters so aborted tickets
+        exit promptly.
         """
         with self._proc_lock:
-            if expected_token is not None and self._active_job_token is not expected_token:
-                return
-            self._abort_gen += 1
-            proc = self._proc
+            if expected_token is not None and (
+                self._active_job_token is not expected_token
+                and expected_token not in self._active_job_tokens
+            ):
+                proc = None
+            else:
+                self._abort_gen += 1
+                proc = self._proc
+        with self._queue_cond:
+            self._queue_cond.notify_all()
         if proc is None:
             return
         try:
@@ -451,6 +1084,8 @@ class _PersistentTmolWorker:
                 proc = self._proc
             else:
                 proc = None
+        with self._queue_cond:
+            self._queue_cond.notify_all()
         if proc is not None:
             try:
                 if proc.poll() is None:
@@ -2613,39 +3248,68 @@ def async_tmol_cross_traj_enabled(
     return math.isfinite(free_val) and free_val >= min_free
 
 
-class AsyncTmolDrainSlot:
-    """Bounded depth=1 deferred finalization slot for async ``tmol`` relax+score jobs.
+class AsyncTmolDrainQueue:
+    """Bounded depth=K FIFO deferred finalization queue for async ``tmol`` relax+score jobs.
 
-    Allows at most one passing MPNN candidate (and optionally its enclosing trajectory
-    finalizer across the trajectory N -> N+1 boundary) to finish ``tmol`` in the
-    background while AF2 runs on GPU, preserving strict FIFO CSV/log ordering,
+    Allows up to ``max_depth`` passing MPNN candidates (and optionally their enclosing
+    trajectory finalizer across the trajectory N -> N+1 boundary) to finish ``tmol``
+    in the background while AF2 runs on GPU, preserving strict FIFO CSV/log ordering,
     acceptance-limit parity, resource cleanup, and exception propagation.
     """
 
-    def __init__(self):
-        self._entry = None
+    def __init__(self, max_depth=None):
+        if max_depth is None:
+            max_depth = resolve_async_tmol_queue_depth()
+        depth = int(max_depth)
+        if depth < 1:
+            raise ValueError(f"max_depth must be >= 1, got {max_depth!r}")
+        self._max_depth = depth
+        self._entries = collections.deque()
+
+    @property
+    def max_depth(self):
+        return self._max_depth
+
+    @property
+    def pending_count(self):
+        return len(self._entries)
 
     @property
     def has_pending(self):
-        return self._entry is not None
+        return bool(self._entries)
+
+    @property
+    def is_full(self):
+        return len(self._entries) >= self._max_depth
 
     @property
     def has_trajectory_finalizer(self):
-        return self._entry is not None and self._entry.get("traj_finalize_fn") is not None
+        return any(entry.get("traj_finalize_fn") is not None for entry in self._entries)
 
     def is_ready(self):
-        if self._entry is None:
+        """Return True when the oldest (FIFO head) pending entry has finished its background job."""
+        if not self._entries:
             return False
-        job = self._entry.get("job")
+        job = self._entries[0].get("job")
         return job is None or bool(job.done)
 
+    def all_ready(self):
+        """Return True when the queue is non-empty and every pending entry is ready."""
+        if not self._entries:
+            return False
+        return all(
+            (entry.get("job") is None or bool(entry["job"].done))
+            for entry in self._entries
+        )
+
     def defer(self, job, scope, finalize_fn, *, abort_fn=None):
-        """Stash one in-flight candidate finalizer (strictly bounded to depth=1; rejects double-adoption)."""
-        if self._entry is not None:
+        """Enqueue one in-flight candidate finalizer (strictly bounded by ``max_depth``)."""
+        if len(self._entries) >= self._max_depth:
             raise RuntimeError(
-                "AsyncTmolDrainSlot already holds a pending entry; drain() or abort() before calling defer()."
+                f"{type(self).__name__} is full (max_depth={self._max_depth}); "
+                "drain() or abort() before calling defer()."
             )
-        self._entry = {
+        self._entries.append({
             "job": job,
             "scope": scope,
             "finalize_fn": finalize_fn,
@@ -2653,11 +3317,11 @@ class AsyncTmolDrainSlot:
             "deferred_rejects": [],
             "traj_finalize_fn": None,
             "traj_abort_fn": None,
-        }
+        })
 
     def append_deferred_reject(self, callback, *, abort_callback=None):
-        """Queue a rejection-log callback (and optional abort cleanup) strictly after pending commit."""
-        if self._entry is None:
+        """Queue a rejection-log callback strictly after the most recently deferred candidate."""
+        if not self._entries:
             try:
                 callback()
             except BaseException:
@@ -2668,21 +3332,88 @@ class AsyncTmolDrainSlot:
                         pass
                 raise
             return
-        self._entry["deferred_rejects"].append((callback, abort_callback))
+        self._entries[-1]["deferred_rejects"].append((callback, abort_callback))
 
     def attach_trajectory_finalizer(self, traj_finalize_fn, *, traj_abort_fn=None):
-        """Promote the pending intra-trajectory candidate into a cross-trajectory slot."""
-        if self._entry is None:
-            raise RuntimeError("Cannot attach trajectory finalizer when AsyncTmolDrainSlot is empty")
-        self._entry["traj_finalize_fn"] = traj_finalize_fn
-        self._entry["traj_abort_fn"] = traj_abort_fn
+        """Attach trajectory finalization to the tail entry so it runs only after all candidates commit."""
+        if not self._entries:
+            raise RuntimeError(
+                f"Cannot attach trajectory finalizer when {type(self).__name__} is empty"
+            )
+        self._entries[-1]["traj_finalize_fn"] = traj_finalize_fn
+        self._entries[-1]["traj_abort_fn"] = traj_abort_fn
 
-    def drain(self, *, run_traj_finalizer=True):
-        """Wait for the pending candidate, flush logs/CSV in exact order, and return its result."""
-        entry = self._entry
-        if entry is None:
+    @staticmethod
+    def _pre_signal_abort(entries):
+        """Signal abort on every queued job first so killing the active worker never spawns a new one."""
+        for entry in entries:
+            job = entry.get("job")
+            if job is not None:
+                req_abort = getattr(job, "request_abort", None)
+                if callable(req_abort):
+                    try:
+                        req_abort()
+                    except Exception:
+                        pass
+
+    def pre_signal_abort(self):
+        """Non-blocking pre-signal of abort on every queued job before any scope tears down a worker."""
+        if self._entries:
+            self._pre_signal_abort(list(self._entries))
+
+    @staticmethod
+    def _abort_entry(
+        entry,
+        *,
+        flushed_rejects=0,
+        run_traj_abort=True,
+        timeout=2.0,
+        abort_scope=True,
+    ):
+        if abort_scope:
+            scope = entry.get("scope")
+            if scope is not None:
+                try:
+                    scope.cleanup(abort=True, timeout=timeout)
+                except Exception:
+                    pass
+        for _cb, ab in entry["deferred_rejects"][flushed_rejects:]:
+            if ab is not None:
+                try:
+                    ab()
+                except Exception:
+                    pass
+        if entry["abort_fn"] is not None:
+            try:
+                entry["abort_fn"]()
+            except Exception:
+                pass
+        if run_traj_abort and entry["traj_abort_fn"] is not None:
+            try:
+                entry["traj_abort_fn"]()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _aggregate_results(results):
+        if not results:
             return None
-        self._entry = None
+        if len(results) == 1:
+            return results[0]
+        total_acc = 0
+        traj_done = False
+        for res in results:
+            if isinstance(res, dict):
+                total_acc += int(res.get("accepted_delta", 0))
+                if res.get("trajectory_done"):
+                    traj_done = True
+        out = {"accepted_delta": total_acc}
+        if traj_done:
+            out["trajectory_done"] = True
+        return out
+
+    def _drain_head_entry(self, *, run_traj_finalizer=True):
+        entry = self._entries.popleft()
         flushed_rejects = 0
         try:
             res = entry["finalize_fn"]()
@@ -2696,58 +3427,59 @@ class AsyncTmolDrainSlot:
                     res["trajectory_done"] = True
             return res
         except BaseException:
-            for _cb, ab in entry["deferred_rejects"][flushed_rejects:]:
-                if ab is not None:
-                    try:
-                        ab()
-                    except Exception:
-                        pass
-            if entry["abort_fn"] is not None:
-                try:
-                    entry["abort_fn"]()
-                except Exception:
-                    pass
-            if run_traj_finalizer and entry["traj_abort_fn"] is not None:
-                try:
-                    entry["traj_abort_fn"]()
-                except Exception:
-                    pass
+            remaining = list(self._entries)
+            self._entries.clear()
+            self._pre_signal_abort([entry] + remaining)
+            self._abort_entry(
+                entry,
+                flushed_rejects=flushed_rejects,
+                run_traj_abort=run_traj_finalizer,
+                abort_scope=False,
+            )
+            for rem in remaining:
+                self._abort_entry(rem, run_traj_abort=True, abort_scope=True)
             raise
 
+    def drain_one(self, *, run_traj_finalizer=True):
+        """Wait for only the oldest (FIFO head) pending candidate and return its result."""
+        if not self._entries:
+            return None
+        return self._drain_head_entry(run_traj_finalizer=run_traj_finalizer)
+
+    def drain(self, *, run_traj_finalizer=True):
+        """Wait for all pending candidates in strict FIFO order, flush logs/CSV, and return aggregated result."""
+        if not self._entries:
+            return None
+        results = []
+        while self._entries:
+            results.append(self._drain_head_entry(run_traj_finalizer=run_traj_finalizer))
+        return self._aggregate_results(results)
+
     def drain_if_ready(self, *, run_traj_finalizer=True):
-        """Non-blocking poll: drain immediately if the background job has finished."""
+        """Non-blocking poll: drain all contiguous ready FIFO head entries immediately."""
         if not self.is_ready():
             return False, None
-        return True, self.drain(run_traj_finalizer=run_traj_finalizer)
+        results = []
+        while self.is_ready():
+            results.append(self._drain_head_entry(run_traj_finalizer=run_traj_finalizer))
+        return True, self._aggregate_results(results)
 
     def abort(self, *, timeout=2.0):
-        """Force-abort any pending background job and release its reservations/claims."""
-        entry = self._entry
-        if entry is None:
+        """Force-abort all pending background jobs and release their reservations/claims."""
+        if not self._entries:
             return
-        self._entry = None
-        scope = entry.get("scope")
-        if scope is not None:
-            try:
-                scope.cleanup(abort=True, timeout=timeout)
-            except Exception:
-                pass
-        for _cb, ab in entry["deferred_rejects"]:
-            if ab is not None:
-                try:
-                    ab()
-                except Exception:
-                    pass
-        if entry["abort_fn"] is not None:
-            try:
-                entry["abort_fn"]()
-            except Exception:
-                pass
-        if entry["traj_abort_fn"] is not None:
-            try:
-                entry["traj_abort_fn"]()
-            except Exception:
-                pass
+        entries = list(self._entries)
+        self._entries.clear()
+        self._pre_signal_abort(entries)
+        for entry in entries:
+            self._abort_entry(entry, run_traj_abort=True, timeout=timeout, abort_scope=True)
+
+
+class AsyncTmolDrainSlot(AsyncTmolDrainQueue):
+    """Backward-compatible depth=1 specialization of :class:`AsyncTmolDrainQueue`."""
+
+    def __init__(self, max_depth=1):
+        super().__init__(max_depth=max_depth)
 
 
 def tmol_prewarm_enabled(
@@ -2975,6 +3707,13 @@ class AsyncTmolJob:
     def cancel_pending_score(self):
         """Skip the optional post-relax scoring stage if relax has not finished yet."""
         self._cancel_score_event.set()
+
+    def request_abort(self):
+        """Non-blocking signal cancelling pending score and latching abort before teardown."""
+        self.cancel_pending_score()
+        if self._abort_event is not None:
+            self._abort_event.set()
+        self._future.cancel()
 
     def result(self, timeout=None):
         """Wait for the background tmol job and return ``{'relax_meta': ..., 'score_results': ...}``.

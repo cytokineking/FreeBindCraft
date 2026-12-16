@@ -1607,7 +1607,12 @@ def build_validation_scan_precompile_args(
     """
     cdu = _resolve_cdu(cdu_mod)
     from .af2_loss_patches import prepare_static_empty_extra_msa_call
-    from .runtime_lifecycle import _normalize_precompile_opt
+    from .runtime_lifecycle import (
+        _abstract_prng_key_spec,
+        _build_abstract_initial_recycle_state,
+        _make_abstract_sds,
+        _normalize_precompile_opt,
+    )
 
     jax_mod = cdu.jax
     jnp_mod = cdu.jnp
@@ -1618,11 +1623,9 @@ def build_validation_scan_precompile_args(
 
     inputs_copy = dict(getattr(model, "_inputs", {}) or {})
     inputs_copy["opt"] = _normalize_precompile_opt(getattr(model, "opt", {}) or {}, role="fn", cdu=cdu)
-    prev, init_atom_pos = cdu._build_initial_recycle_state(model, dev)
+    prev, init_atom_pos = _build_abstract_initial_recycle_state(model, cdu, dev)
     if a.get("use_initial_atom_pos") and init_atom_pos is not None:
-        inputs_copy["initial_atom_pos"] = jax_mod.device_put(
-            jnp_mod.asarray(init_atom_pos, dtype=jnp_mod.float32), dev
-        )
+        inputs_copy["initial_atom_pos"] = init_atom_pos
     shared_raw = {k: v for k, v in inputs_copy.items() if k != "prev"}
     shared_inputs, is_static_empty, extra_msa_ctx = prepare_static_empty_extra_msa_call(
         cdu, model, shared_raw
@@ -1630,15 +1633,15 @@ def build_validation_scan_precompile_args(
 
     params_copy = dict(getattr(model, "_params", {}) or {})
     if "seq" in params_copy:
-        params_copy["seq"] = jax_mod.device_put(
-            jnp_mod.asarray(params_copy["seq"], dtype=jnp_mod.float32), dev
+        seq_val = params_copy["seq"]
+        seq_shape = tuple(
+            int(d) for d in getattr(seq_val, "shape", cdu.np.asarray(seq_val).shape)
         )
+        params_copy["seq"] = _make_abstract_sds(jax_mod, seq_shape, jnp_mod.float32, dev=dev)
 
     n_rec = int(num_recycles if num_recycles is not None else (getattr(model, "opt", {}) or {}).get("num_recycles", 0))
     cycles = max(1, n_rec + 1)
-    dummy_keys_arr = jax_mod.device_put(
-        jnp_mod.stack([jax_mod.random.PRNGKey(0)] * cycles, axis=0), dev
-    )
+    dummy_keys_arr = _abstract_prng_key_spec(jax_mod, stacked=cycles, dev=dev)
     return params_copy, model_params_0, shared_inputs, prev, dummy_keys_arr, is_static_empty, extra_msa_ctx
 
 

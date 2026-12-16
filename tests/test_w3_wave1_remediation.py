@@ -367,9 +367,17 @@ class TestLane1CRemediation(unittest.TestCase):
         for k in ("ipSAE", "ipSAE_binder", "ipSAE_target", "n0dom"):
             self.assertAlmostEqual(float(pad_sc[k]), float(ref_ipsae[k]), places=5)
 
-    def test_mpnn_padding_default_off_masked_fallback_and_decoding_order_filter(self):
-        _, act = mpnn_patches.resolve_mpnn_capacity(80, k_neighbors=64, length_range=(70, 150), environ={})
-        self.assertFalse(act)
+    def test_mpnn_padding_default_auto_masked_fallback_and_decoding_order_filter(self):
+        # Default FREEBINDCRAFT_PAD_MPNN=auto activates for variable-length ranges, stays exact for fixed-length
+        cap, act = mpnn_patches.resolve_mpnn_capacity(80, k_neighbors=64, length_range=(70, 150), environ={})
+        self.assertTrue(act)
+        self.assertGreaterEqual(cap, 80)
+        _, fixed_act = mpnn_patches.resolve_mpnn_capacity(80, k_neighbors=64, length_range=(80, 80), environ={})
+        self.assertFalse(fixed_act)
+        _, off_act = mpnn_patches.resolve_mpnn_capacity(
+            80, k_neighbors=64, length_range=(70, 150), environ={"FREEBINDCRAFT_PAD_MPNN": "off"}
+        )
+        self.assertFalse(off_act)
         # Missing real residue (mask==0) falls back unpadded (returns None)
         base_inp = {
             "X": np.zeros((70, 4, 3), dtype=np.float32),

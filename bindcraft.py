@@ -1735,12 +1735,13 @@ def _authoritative_completed_trajectories():
             pass
     return max(0, int(trajectory_n) - 1)
 
-def _can_overlap_cross_trajectory_budget():
+def _can_overlap_cross_trajectory_budget(pending_candidates=1):
     """Check whether campaign limits and resumed monitoring allow starting trajectory N+1 while N drains."""
+    _pending_n = max(1, int(pending_candidates))
     _completed_after_pending = _authoritative_completed_trajectories() + 1
     if int(globals().get("_worker_count", 1)) > 1:
         return False
-    if (_matched_accepted_count() + 1) >= int(target_settings["number_of_final_designs"]):
+    if (_matched_accepted_count() + _pending_n) >= int(target_settings["number_of_final_designs"]):
         return False
     if args.max_attempts is not None and attempted_trajectories >= int(args.max_attempts):
         return False
@@ -1840,8 +1841,42 @@ def _log_rejected_mpnn(mpnn_name, sequence, failed_cols):
         insert_data(rejected_mpnn_full_stats_csv, row_list)
 
 ### start design loop
-_tmol_drain_slot_cls = globals().get("AsyncTmolDrainSlot")
-_tmol_drain_slot = _tmol_drain_slot_cls() if callable(_tmol_drain_slot_cls) else None
+_tmol_drain_slot = (
+    AsyncTmolDrainQueue(
+        max_depth=resolve_async_tmol_queue_depth(
+            relax_backend=globals().get("relax_backend"),
+            poses_per_candidate=len(prediction_models),
+        )
+    )
+    if scoring_backend == "tmol" and "AsyncTmolDrainQueue" in globals()
+    else None
+)
+_active_unadopted_tmol_scope = None
+
+
+def _apply_tmol_drain_result(_res):
+    global accepted_designs, trajectory_n
+    if isinstance(_res, dict):
+        accepted_designs += int(_res.get("accepted_delta", 0))
+        if _res.get("trajectory_done"):
+            trajectory_n += 1
+
+
+def _pre_signal_async_tmol_abort(_current_scope=None):
+    for _sc in (_current_scope, _active_unadopted_tmol_scope):
+        if _sc is not None:
+            _sc_job = getattr(_sc, "job", None)
+            if _sc_job is not None:
+                _req_ab = getattr(_sc_job, "request_abort", None)
+                if callable(_req_ab):
+                    try:
+                        _req_ab()
+                    except Exception:
+                        pass
+    if _tmol_drain_slot is not None and hasattr(_tmol_drain_slot, "pre_signal_abort"):
+        _tmol_drain_slot.pre_signal_abort()
+
+
 _cross_traj_enabled_fn = globals().get("async_tmol_cross_traj_enabled")
 _tmol_relax_and_score_fn = globals().get("tmol_relax_and_score_subprocess")
 _tmol_fused_enabled_fn = globals().get("tmol_fused_relax_score_enabled")
@@ -1852,24 +1887,19 @@ try:
         if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
             _dr_ok, _dr_res = _tmol_drain_slot.drain_if_ready()
             if _dr_ok:
-                if isinstance(_dr_res, dict):
-                    accepted_designs += int(_dr_res.get("accepted_delta", 0))
-                    if _dr_res.get("trajectory_done"):
-                        trajectory_n += 1
+                _apply_tmol_drain_result(_dr_res)
         _cross_traj_active_here = bool(
             _tmol_drain_slot is not None and _tmol_drain_slot.has_pending
         )
         if _cross_traj_active_here:
             _can_keep_cross = (
-                _can_overlap_cross_trajectory_budget()
+                _can_overlap_cross_trajectory_budget(
+                    pending_candidates=getattr(_tmol_drain_slot, "pending_count", 1)
+                )
                 and _check_cross_traj_runtime_ok(globals().get("relax_backend"))
             )
             if not _can_keep_cross:
-                _dr_res = _tmol_drain_slot.drain()
-                if isinstance(_dr_res, dict):
-                    accepted_designs += int(_dr_res.get("accepted_delta", 0))
-                    if _dr_res.get("trajectory_done"):
-                        trajectory_n += 1
+                _apply_tmol_drain_result(_tmol_drain_slot.drain())
                 _cross_traj_active_here = False
 
         _c_mod_loop = globals().get("_contracts_mod")
@@ -1883,11 +1913,7 @@ try:
         if _ledger is not None:
             if _coordinator_worker and _dw_mod is not None and not _dw_mod.coordinator_pid_alive():
                 if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
-                    _dr_res = _tmol_drain_slot.drain()
-                    if isinstance(_dr_res, dict):
-                        accepted_designs += int(_dr_res.get("accepted_delta", 0))
-                        if _dr_res.get("trajectory_done"):
-                            trajectory_n += 1
+                    _apply_tmol_drain_result(_tmol_drain_slot.drain())
                 print("Coordinator process is no longer alive; stopping worker cleanly.")
                 break
             active_claim_id, _stop_reason, _ = _ledger.claim_trajectory(
@@ -1900,11 +1926,7 @@ try:
             )
             if active_claim_id is None:
                 if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
-                    _dr_res = _tmol_drain_slot.drain()
-                    if isinstance(_dr_res, dict):
-                        accepted_designs += int(_dr_res.get("accepted_delta", 0))
-                        if _dr_res.get("trajectory_done"):
-                            trajectory_n += 1
+                    _apply_tmol_drain_result(_tmol_drain_slot.drain())
                 _driver_stop_reason = _stop_reason
                 if _stop_reason == "max_attempts_reached":
                     print(f"Attempt limit of {args.max_attempts} reached, stopping execution.")
@@ -2103,6 +2125,8 @@ try:
                             _rl_mod.preload_validation_af_params(
                                 advanced_settings, bool(multimer_validation)
                             )
+                        if hasattr(_rl_mod, "preload_mpnn_model"):
+                            _rl_mod.preload_mpnn_model(advanced_settings)
                         _tr_has_warm = (
                             trajectory_runtime.has_warm_design(
                                 target_settings["starting_pdb"],
@@ -2168,11 +2192,7 @@ try:
                 if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
                     # Drain trajectory N's deferred tmol scoring now that trajectory N+1's
                     # AF2 design overlapped it cleanly, before N+1 touches tmol or CSVs.
-                    _dr_res = _tmol_drain_slot.drain()
-                    if isinstance(_dr_res, dict):
-                        accepted_designs += int(_dr_res.get("accepted_delta", 0))
-                        if _dr_res.get("trajectory_done"):
-                            trajectory_n += 1
+                    _apply_tmol_drain_result(_tmol_drain_slot.drain())
                 trajectory_metrics = copy_dict(trajectory._tmp["best"]["aux"]["log"]) # contains plddt, ptm, i_ptm, pae, i_pae, ipSAE
                 if trajectory_metrics.get("ipSAE") is None and trajectory.aux.get("log", {}).get("ipSAE") is not None:
                     trajectory_metrics["ipSAE"] = trajectory.aux["log"]["ipSAE"]
@@ -2323,7 +2343,7 @@ try:
                     if advanced_settings["enable_mpnn"]:
                         # initialise MPNN counters
                         mpnn_n = 1
-                        accepted_mpnn = 0
+                        _traj_accepted_mpnn_box = [0]
                         design_start_time = time.time()
 
                         ### MPNN redesign of starting binder
@@ -2441,18 +2461,14 @@ try:
                             # Instantiate binder monomer prediction model lazily only when an MPNN sequence passes complex AF2 filters
                             binder_prediction_model = None
                             _staging_pruned_this_traj = False
-                            _traj_accepted_mpnn_box = [accepted_mpnn]
 
                             # Reserve each candidate right before evaluation and release after the CSV row is written.
                             for _mpnn_idx, mpnn_sequence in enumerate(mpnn_sequences):
                                 if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
                                     _dr_ok, _dr_res = _tmol_drain_slot.drain_if_ready(run_traj_finalizer=False)
-                                    if _dr_ok and isinstance(_dr_res, dict):
-                                        _d_acc = int(_dr_res.get("accepted_delta", 0))
-                                        accepted_mpnn += _d_acc
-                                        _traj_accepted_mpnn_box[0] = accepted_mpnn
-                                        accepted_designs += _d_acc
-                                        if (accepted_mpnn >= advanced_settings["max_mpnn_sequences"] or
+                                    if _dr_ok:
+                                        _apply_tmol_drain_result(_dr_res)
+                                        if (_traj_accepted_mpnn_box[0] >= advanced_settings["max_mpnn_sequences"] or
                                                 _matched_accepted_count() >= int(target_settings["number_of_final_designs"])):
                                             break
                                 _seq_reserved = False
@@ -2551,15 +2567,21 @@ try:
                                         else None
                                     )
 
+                                    _active_unadopted_tmol_scope = _async_tmol_scope
                                     if _async_tmol_scope is not None:
                                         with _async_tmol_scope:
-                                            mpnn_complex_statistics, pass_af2_filters, early_filter_details = predict_binder_complex(
-                                                complex_prediction_model,
-                                                mpnn_sequence['seq'], mpnn_design_name,
-                                                target_settings["starting_pdb"], target_settings["chains"],
-                                                length, trajectory_pdb, prediction_models, prediction_settings,
-                                                filters, design_paths, failure_csv, **_pbc_kwargs
-                                            )
+                                            try:
+                                                mpnn_complex_statistics, pass_af2_filters, early_filter_details = predict_binder_complex(
+                                                    complex_prediction_model,
+                                                    mpnn_sequence['seq'], mpnn_design_name,
+                                                    target_settings["starting_pdb"], target_settings["chains"],
+                                                    length, trajectory_pdb, prediction_models, prediction_settings,
+                                                    filters, design_paths, failure_csv, **_pbc_kwargs
+                                                )
+                                            except BaseException as _pbc_exc:
+                                                if not isinstance(_pbc_exc, Exception):
+                                                    _pre_signal_async_tmol_abort(_async_tmol_scope)
+                                                raise
                                     else:
                                         mpnn_complex_statistics, pass_af2_filters, early_filter_details = predict_binder_complex(
                                             complex_prediction_model,
@@ -2573,6 +2595,7 @@ try:
                                         if _async_tmol_scope is not None:
                                             _async_tmol_scope.cleanup()
                                             _scope_adopted = True
+                                            _active_unadopted_tmol_scope = None
                                         print(f"Base AF2 filters not passed for {mpnn_design_name}, skipping full interface scoring.")
                                         failed_base = set()
                                         for key in (early_filter_details or {}).keys():
@@ -2583,11 +2606,8 @@ try:
                                                 failed_base.add('_'.join(parts[1:]) if (len(parts) > 1 and parts[0].isdigit()) else key)
                                         if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
                                             _dr_ok, _dr_res = _tmol_drain_slot.drain_if_ready(run_traj_finalizer=False)
-                                            if _dr_ok and isinstance(_dr_res, dict):
-                                                _d_acc = int(_dr_res.get("accepted_delta", 0))
-                                                accepted_mpnn += _d_acc
-                                                _traj_accepted_mpnn_box[0] = accepted_mpnn
-                                                accepted_designs += _d_acc
+                                            if _dr_ok:
+                                                _apply_tmol_drain_result(_dr_res)
                                         if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
                                             _defer_rej_owns_res = bool(_seq_reserved and _cs_mod is not None)
                                             _rej_res_released = [False]
@@ -2628,7 +2648,7 @@ try:
                                         if _traj_tel is not None:
                                             _traj_tel.counts["n_mpnn_rejected"] += 1
                                         mpnn_n += 1
-                                        if (accepted_mpnn >= advanced_settings["max_mpnn_sequences"] or
+                                        if (_traj_accepted_mpnn_box[0] >= advanced_settings["max_mpnn_sequences"] or
                                                 _matched_accepted_count() >= int(target_settings["number_of_final_designs"])):
                                             break
                                         continue
@@ -2854,6 +2874,10 @@ try:
                                                 mpnn_complex_averages = calculate_averages(_c_complex_stats, handle_aa=True)
                                                 if _c_tel is not None:
                                                     _c_tel.add_sub("mpnn_score_s", (time.monotonic() - _t_score_mono) + _c_pre_s)
+                                            except BaseException as _fin_exc:
+                                                if not isinstance(_fin_exc, Exception):
+                                                    _pre_signal_async_tmol_abort(_c_scope)
+                                                raise
                                             finally:
                                                 if _c_scope is not None:
                                                     _c_scope.cleanup()
@@ -3010,7 +3034,6 @@ try:
 
                                                 if _c_tel is not None:
                                                     _c_tel.add_sub("mpnn_csv_filter_io_s", time.monotonic() - _t_csv_io)
-                                                gc.collect()
                                                 return {"accepted_delta": _accepted_delta}
                                             finally:
                                                 _release_res()
@@ -3053,9 +3076,8 @@ try:
                                                     )
                                                     if _can_prewarm_dssp and not _async_tmol_job.done:
                                                         try:
-                                                            _st_pre = _bio_mod.PDBParser(QUIET=True).get_structure("protein", mpnn_design_pdb)
                                                             _bio_mod.safe_dssp_calculation(
-                                                                _st_pre[0],
+                                                                None,
                                                                 mpnn_design_pdb,
                                                                 _dssp_path_pre,
                                                                 max_retries=1,
@@ -3064,20 +3086,21 @@ try:
                                                         except Exception:
                                                             pass
                                             _pre_elapsed_s = (time.monotonic() - _t_pre) if _traj_tel is not None else 0.0
-                                        except BaseException:
+                                        except BaseException as _p0_exc:
+                                            if not isinstance(_p0_exc, Exception):
+                                                _pre_signal_async_tmol_abort(_async_tmol_scope)
                                             if _async_tmol_scope is not None:
                                                 _async_tmol_scope.cleanup()
+                                                _scope_adopted = True
+                                                _active_unadopted_tmol_scope = None
                                             raise
 
-                                        # Drain any previously deferred intra-trajectory candidate BEFORE
-                                        # committing or deferring this candidate so strict FIFO order holds.
+                                        # Opportunistically flush any already-completed FIFO head entries (0 wait)
+                                        # to release queue slots and open acceptance-budget slack.
                                         if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
-                                            _dr_res = _tmol_drain_slot.drain(run_traj_finalizer=False)
-                                            if isinstance(_dr_res, dict):
-                                                _d_acc = int(_dr_res.get("accepted_delta", 0))
-                                                accepted_mpnn += _d_acc
-                                                _traj_accepted_mpnn_box[0] = accepted_mpnn
-                                                accepted_designs += _d_acc
+                                            _dr_ok, _dr_res = _tmol_drain_slot.drain_if_ready(run_traj_finalizer=False)
+                                            if _dr_ok:
+                                                _apply_tmol_drain_result(_dr_res)
 
                                         _cross_traj_pipe_ok = False
                                         if _tmol_drain_slot is not None and callable(_cross_traj_enabled_fn):
@@ -3085,24 +3108,78 @@ try:
                                                 _cross_traj_pipe_ok = bool(_cross_traj_enabled_fn(relax_backend=_mpnn_relax_backend))
                                             except TypeError:
                                                 _cross_traj_pipe_ok = bool(_cross_traj_enabled_fn())
+                                        _eff_q_depth = 1
+                                        if _tmol_drain_slot is not None:
+                                            _eff_q_depth = min(
+                                                int(_tmol_drain_slot.max_depth),
+                                                int(
+                                                    resolve_async_tmol_queue_depth(
+                                                        relax_backend=_mpnn_relax_backend,
+                                                        poses_per_candidate=len(prediction_models),
+                                                    )
+                                                ),
+                                            )
                                         _has_more_mpnn = (_mpnn_idx + 1) < len(mpnn_sequences)
+                                        _max_mpnn_lim = int(advanced_settings["max_mpnn_sequences"])
+                                        _final_designs_lim = int(target_settings["number_of_final_designs"])
+
+                                        # Drain ONLY the minimum FIFO head entries required when the queue is
+                                        # full or worst-case acceptance limits are tight (never overshooting
+                                        # max_mpnn_sequences or number_of_final_designs).
+                                        if _tmol_drain_slot is not None and _cross_traj_pipe_ok:
+                                            _drain_one_fn = getattr(_tmol_drain_slot, "drain_one", _tmol_drain_slot.drain)
+                                            while _tmol_drain_slot.has_pending:
+                                                _cur_pending = int(getattr(_tmol_drain_slot, "pending_count", 1))
+                                                _pend_after = _cur_pending + 1
+                                                _queue_full = (
+                                                    bool(getattr(_tmol_drain_slot, "is_full", True))
+                                                    or _cur_pending >= _eff_q_depth
+                                                )
+                                                if _has_more_mpnn:
+                                                    _budget_tight = (
+                                                        (_traj_accepted_mpnn_box[0] + _pend_after) >= _max_mpnn_lim
+                                                        or (_matched_accepted_count() + _pend_after) >= _final_designs_lim
+                                                    )
+                                                else:
+                                                    _budget_tight = (
+                                                        (_matched_accepted_count() + _pend_after) >= _final_designs_lim
+                                                    )
+                                                if not (_queue_full or _budget_tight):
+                                                    break
+                                                _apply_tmol_drain_result(_drain_one_fn(run_traj_finalizer=False))
+
+                                        _cur_pending_now = (
+                                            int(getattr(_tmol_drain_slot, "pending_count", 1))
+                                            if (_tmol_drain_slot is not None and _tmol_drain_slot.has_pending)
+                                            else 0
+                                        )
+                                        _pend_after_now = _cur_pending_now + 1
                                         _can_defer_intra = (
                                             _has_more_mpnn
                                             and int(globals().get("_worker_count", 1)) <= 1
-                                            and (accepted_mpnn + 1) < int(advanced_settings["max_mpnn_sequences"])
-                                            and (_matched_accepted_count() + 1) < int(target_settings["number_of_final_designs"])
+                                            and (_traj_accepted_mpnn_box[0] + _pend_after_now) < _max_mpnn_lim
+                                            and (_matched_accepted_count() + _pend_after_now) < _final_designs_lim
                                         )
                                         _can_defer_cross = (
                                             (not _has_more_mpnn)
-                                            and _can_overlap_cross_trajectory_budget()
+                                            and _can_overlap_cross_trajectory_budget(pending_candidates=_pend_after_now)
                                         )
-
+                                        _queue_has_room = (
+                                            _tmol_drain_slot is not None
+                                            and not bool(getattr(_tmol_drain_slot, "is_full", _tmol_drain_slot.has_pending))
+                                            and _cur_pending_now < _eff_q_depth
+                                        )
                                         _should_defer_now = (
                                             _tmol_drain_slot is not None
                                             and _cross_traj_pipe_ok
-                                            and (not _async_tmol_job.done)
+                                            and _queue_has_room
+                                            and ((not _async_tmol_job.done) or _tmol_drain_slot.has_pending)
                                             and (_can_defer_intra or _can_defer_cross)
                                         )
+                                        # If committing this candidate synchronously, flush all earlier
+                                        # queued entries first so strict FIFO CSV/log order holds.
+                                        if not _should_defer_now and _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                            _apply_tmol_drain_result(_tmol_drain_slot.drain(run_traj_finalizer=False))
                                         _fin_fn, _commit_fn, _abort_fn = _make_candidate_finalizer(
                                             _c_scope=_async_tmol_scope,
                                             _c_job=_async_tmol_job,
@@ -3135,22 +3212,17 @@ try:
                                                 abort_fn=_abort_fn,
                                             )
                                             _scope_adopted = True
+                                            _active_unadopted_tmol_scope = None
                                             _seq_reserved = False
                                             mpnn_n += 1
                                             continue
                                         _cand_res = _fin_fn()
                                         _scope_adopted = True
-                                        _d_acc = int(_cand_res.get("accepted_delta", 0)) if isinstance(_cand_res, dict) else 0
-                                        accepted_mpnn = _traj_accepted_mpnn_box[0]
-                                        accepted_designs += _d_acc
+                                        _active_unadopted_tmol_scope = None
+                                        _apply_tmol_drain_result(_cand_res)
                                     else:
                                         if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
-                                            _dr_res = _tmol_drain_slot.drain(run_traj_finalizer=False)
-                                            if isinstance(_dr_res, dict):
-                                                _d_acc = int(_dr_res.get("accepted_delta", 0))
-                                                accepted_mpnn += _d_acc
-                                                _traj_accepted_mpnn_box[0] = accepted_mpnn
-                                                accepted_designs += _d_acc
+                                            _apply_tmol_drain_result(_tmol_drain_slot.drain(run_traj_finalizer=False))
                                         if not _staging_pruned_this_traj and _rl_mod is not None:
                                             _rl_mod.clear_jax_staging_caches(
                                                 protected_runtimes=(validation_runtime,) if validation_runtime is not None else (),
@@ -3188,19 +3260,27 @@ try:
                                             _phase1_res["mpnn_complex_averages"],
                                             _phase1_res["mpnn_interface_residues_by_model"],
                                         )
-                                        _d_acc = int(_cand_res.get("accepted_delta", 0)) if isinstance(_cand_res, dict) else 0
-                                        accepted_mpnn = _traj_accepted_mpnn_box[0]
-                                        accepted_designs += _d_acc
+                                        _apply_tmol_drain_result(_cand_res)
 
                                     mpnn_n += 1
 
-                                    if (accepted_mpnn >= advanced_settings["max_mpnn_sequences"] or
+                                    if (_traj_accepted_mpnn_box[0] >= advanced_settings["max_mpnn_sequences"] or
                                             _matched_accepted_count() >= int(target_settings["number_of_final_designs"])):
                                         break
+                                except BaseException:
+                                    if _async_tmol_scope is not None and not _scope_adopted:
+                                        _pre_signal_async_tmol_abort(_async_tmol_scope)
+                                        try:
+                                            _async_tmol_scope.cleanup(abort=True)
+                                        except Exception:
+                                            pass
+                                        _scope_adopted = True
+                                    raise
                                 finally:
+                                    _active_unadopted_tmol_scope = None
                                     if _async_tmol_scope is not None and not _scope_adopted:
                                         try:
-                                            _async_tmol_scope.cleanup(abort=(sys.exc_info()[0] is not None))
+                                            _async_tmol_scope.cleanup(abort=False)
                                         except Exception:
                                             pass
                                     if _seq_reserved and _cs_mod is not None:
@@ -3230,10 +3310,16 @@ try:
                                 _traj_tel.memory["after_validation"] = _tel_mod.sample_worker_memory()
 
                             if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                _dr_ok, _dr_res = _tmol_drain_slot.drain_if_ready(run_traj_finalizer=False)
+                                if _dr_ok:
+                                    _apply_tmol_drain_result(_dr_res)
+                            if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
                                 _handoff_relax_backend = globals().get("relax_backend")
                                 _can_handoff_cross = (
                                     not _tmol_drain_slot.is_ready()
-                                    and _can_overlap_cross_trajectory_budget()
+                                    and _can_overlap_cross_trajectory_budget(
+                                        pending_candidates=getattr(_tmol_drain_slot, "pending_count", 1)
+                                    )
                                     and _check_cross_traj_runtime_ok(_handoff_relax_backend)
                                 )
                                 if _can_handoff_cross:
@@ -3343,15 +3429,11 @@ try:
                                     )
                                     _traj_deferred = True
                                 else:
-                                    _dr_res = _tmol_drain_slot.drain(run_traj_finalizer=False)
-                                    if isinstance(_dr_res, dict):
-                                        _d_acc = int(_dr_res.get("accepted_delta", 0))
-                                        accepted_mpnn = _traj_accepted_mpnn_box[0]
-                                        accepted_designs += _d_acc
+                                    _apply_tmol_drain_result(_tmol_drain_slot.drain(run_traj_finalizer=False))
 
                             if not _traj_deferred:
-                                if accepted_mpnn >= 1:
-                                    print("Found "+str(accepted_mpnn)+" MPNN designs passing filters")
+                                if _traj_accepted_mpnn_box[0] >= 1:
+                                    print("Found "+str(_traj_accepted_mpnn_box[0])+" MPNN designs passing filters")
                                     print("")
                                 else:
                                     print("No accepted MPNN designs found for this trajectory.")
@@ -3450,20 +3532,12 @@ try:
                         except Exception:
                             pass
     if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
-        _dr_res = _tmol_drain_slot.drain()
-        if isinstance(_dr_res, dict):
-            accepted_designs += int(_dr_res.get("accepted_delta", 0))
-            if _dr_res.get("trajectory_done"):
-                trajectory_n += 1
+        _apply_tmol_drain_result(_tmol_drain_slot.drain())
 except BaseException as _loop_exc:
     if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
         if isinstance(_loop_exc, Exception) and _tmol_drain_slot.has_trajectory_finalizer:
             try:
-                _dr_res = _tmol_drain_slot.drain()
-                if isinstance(_dr_res, dict):
-                    accepted_designs += int(_dr_res.get("accepted_delta", 0))
-                    if _dr_res.get("trajectory_done"):
-                        trajectory_n += 1
+                _apply_tmol_drain_result(_tmol_drain_slot.drain())
             except BaseException:
                 _tmol_drain_slot.abort()
         else:

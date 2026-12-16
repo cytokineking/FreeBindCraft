@@ -2354,6 +2354,87 @@ def isolated_model_prep_rng(model, *, seed: int = 0, cdu_mod=None):
             delattr(model, "set_seq")
 
 
+def _make_abstract_sds(jax_mod, shape, dtype, *, dev=None):
+    """Build a ``jax.ShapeDtypeStruct`` optionally pinned to ``SingleDeviceSharding(dev)``."""
+    sharding_mod = getattr(jax_mod, "sharding", None)
+    sds_sharding = (
+        sharding_mod.SingleDeviceSharding(dev)
+        if dev is not None and sharding_mod is not None and hasattr(sharding_mod, "SingleDeviceSharding")
+        else None
+    )
+    norm_shape = tuple(int(d) for d in shape)
+    if sds_sharding is not None:
+        return jax_mod.ShapeDtypeStruct(norm_shape, dtype, sharding=sds_sharding)
+    return jax_mod.ShapeDtypeStruct(norm_shape, dtype)
+
+
+def _abstract_prng_key_spec(jax_mod, *, batch: int | None = None, stacked: int | None = None, dev=None):
+    """Build abstract PRNG key ``ShapeDtypeStruct`` via ``jax.eval_shape`` (zero device ops).
+
+    Pure host abstract trace: never dispatches kernels to CPU or GPU even when
+    ``JAX_PLATFORMS=cuda`` excludes the CPU backend completely.
+    """
+    if stacked is not None:
+        n = max(1, int(stacked))
+        k_spec = jax_mod.eval_shape(lambda: jax_mod.random.PRNGKey(0))
+        return _make_abstract_sds(jax_mod, (n,) + tuple(k_spec.shape), k_spec.dtype, dev=dev)
+    if batch is not None:
+        n = max(1, int(batch))
+        k_spec = jax_mod.eval_shape(
+            lambda: jax_mod.random.split(jax_mod.random.split(jax_mod.random.PRNGKey(0))[1], n)
+        )
+        return _make_abstract_sds(jax_mod, k_spec.shape, k_spec.dtype, dev=dev)
+    k_spec = jax_mod.eval_shape(lambda: jax_mod.random.PRNGKey(0))
+    return _make_abstract_sds(jax_mod, k_spec.shape, k_spec.dtype, dev=dev)
+
+
+def _build_abstract_initial_recycle_state(model, cdu, dev):
+    """Build pure-abstract ``(prev_dict, init_atom_pos)`` matching ``_build_initial_recycle_state``.
+
+    Uses ``jax.ShapeDtypeStruct`` with ``SingleDeviceSharding(dev)`` so background
+    lowering performs zero ``jnp.zeros`` / ``jnp.asarray`` / ``jax.device_put`` calls.
+    Falls back to ``cdu._build_initial_recycle_state`` only when explicitly monkeypatched
+    in unit tests or when ``residue_index`` is absent on a mock model.
+    """
+    build_fn = getattr(cdu, "_build_initial_recycle_state", None)
+    inputs = getattr(model, "_inputs", None) or {}
+    is_stock_builder = (
+        type(build_fn).__name__ == "function"
+        and getattr(build_fn, "__module__", "") == "functions.colabdesign_utils"
+    )
+    if (not is_stock_builder and callable(build_fn)) or "residue_index" not in inputs:
+        return cdu._build_initial_recycle_state(model, dev)
+
+    jax_mod = cdu.jax
+    f32 = cdu.jnp.float32
+    a = getattr(model, "_args", None) or {}
+    L = int(inputs["residue_index"].shape[0])
+    use_dgram = bool(a.get("use_dgram", False))
+    prev = {
+        "prev_msa_first_row": _make_abstract_sds(jax_mod, (L, 256), f32, dev=dev),
+        "prev_pair": _make_abstract_sds(jax_mod, (L, L, 128), f32, dev=dev),
+        "prev_pos": _make_abstract_sds(jax_mod, (L, 37, 3), f32, dev=dev),
+    }
+    if use_dgram:
+        prev["prev_dgram"] = _make_abstract_sds(jax_mod, (L, L, 64), f32, dev=dev)
+
+    batch = inputs.get("batch")
+    batch_pos_shape = None
+    if batch is not None and "all_atom_positions" in batch:
+        raw_pos = batch["all_atom_positions"]
+        batch_pos_shape = tuple(int(d) for d in getattr(raw_pos, "shape", cdu.np.asarray(raw_pos).shape))
+    if a.get("use_initial_guess") and batch_pos_shape is not None:
+        prev["prev_pos"] = _make_abstract_sds(jax_mod, batch_pos_shape, f32, dev=dev)
+
+    init_atom_pos = None
+    if a.get("use_initial_atom_pos"):
+        if batch_pos_shape is not None:
+            init_atom_pos = _make_abstract_sds(jax_mod, batch_pos_shape, f32, dev=dev)
+        else:
+            init_atom_pos = prev["prev_pos"]
+    return prev, init_atom_pos
+
+
 def _normalize_precompile_opt(opt: Mapping, *, role: str, cdu) -> dict:
     """Return a copy of ``opt`` normalized identically to ``_normalize_device_inputs`` / ``predict()``."""
     from . import af2_padding
@@ -2572,21 +2653,23 @@ def precompile_af_model_fn(
                 inputs_copy = dict(getattr(model, "_inputs", {}) or {})
                 inputs_copy["opt"] = _normalize_precompile_opt(getattr(model, "opt", {}) or {}, role=role, cdu=cdu)
                 if "prev" not in inputs_copy:
-                    prev, init_atom_pos = cdu._build_initial_recycle_state(model, dev)
+                    prev, init_atom_pos = _build_abstract_initial_recycle_state(model, cdu, dev)
                     inputs_copy["prev"] = prev
                     if getattr(model, "_args", {}).get("use_initial_atom_pos") and init_atom_pos is not None:
                         inputs_copy["initial_atom_pos"] = init_atom_pos
 
                 params_copy = dict(getattr(model, "_params", {}) or {})
                 if "seq" in params_copy:
-                    params_copy["seq"] = jax_mod.device_put(
-                        cdu.jnp.asarray(params_copy["seq"], dtype=cdu.jnp.float32), dev
+                    seq_val = params_copy["seq"]
+                    seq_shape = tuple(
+                        int(d) for d in getattr(seq_val, "shape", cdu.np.asarray(seq_val).shape)
                     )
+                    params_copy["seq"] = _make_abstract_sds(jax_mod, seq_shape, cdu.jnp.float32, dev=dev)
 
                 from .af2_loss_patches import prepare_static_empty_extra_msa_call
 
                 call_inputs, _, extra_msa_ctx = prepare_static_empty_extra_msa_call(cdu, model, inputs_copy)
-                dummy_key = jax_mod.random.PRNGKey(0)
+                dummy_key = _abstract_prng_key_spec(jax_mod, dev=dev)
                 is_val_fn_role = (
                     str(role) == "fn" and _val_scan.is_validation_only_model(model)
                 )
@@ -2686,6 +2769,66 @@ def precompile_af_model_fn(
         return True
 
 
+def precompile_val_binder_background(
+    length: int,
+    advanced_settings: Mapping[str, object],
+    multimer_validation: bool,
+    *,
+    validation_runtime=None,
+    cache_dir: str | None = None,
+    cdu_mod=None,
+) -> bool:
+    """Precompile monomer validation ``fn`` for ``length`` on a resident ``validation_runtime``.
+
+    Overlaps monomer model preparation, tracing, and XLA compilation with foreground AF2
+    design (strictly CPU-side ``lower().compile()``) so ``predict_binder_alone`` hits a
+    warm compiled bucket without foreground compile stalls.
+    """
+    if validation_runtime is None or _env_is_true("BINDCRAFT_DISABLE_BG_MONOMER_COMPILE"):
+        return False
+    cdu = _resolve_cdu(cdu_mod)
+    get_bm = getattr(validation_runtime, "get_binder_model", None)
+    if not callable(get_bm):
+        return False
+    try:
+        sig = inspect.signature(get_bm)
+        supports_isolate = (
+            "isolate_rng" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        supports_isolate = False
+    if not supports_isolate:
+        return False
+    has_warm_bm = getattr(validation_runtime, "has_warm_binder", None)
+    if callable(has_warm_bm):
+        try:
+            if has_warm_bm(int(length)):
+                return True
+        except Exception:
+            pass
+    adv = dict(advanced_settings)
+    with _bg_trace_guard():
+        bm = get_bm(int(length), adv, bool(multimer_validation), isolate_rng=True)
+    actual_pad_cap = getattr(bm, "_fbc_padded_capacity", None)
+    binder_key = build_val_binder_shape_key(
+        int(length),
+        adv,
+        bool(multimer_validation),
+        padded_capacity=actual_pad_cap,
+        cdu_mod=cdu,
+    )
+    return precompile_af_model_fn(
+        bm,
+        role="fn",
+        shape_key=binder_key,
+        cache_dir=cache_dir,
+        blocking=False,
+        skip_if_disk_cached=False,
+        cdu_mod=cdu,
+    )
+
+
 def precompile_val_complex_background(
     starting_pdb: str,
     chain: str,
@@ -2696,13 +2839,17 @@ def precompile_val_complex_background(
     validation_runtime=None,
     shape_key: object = None,
     cache_dir: str | None = None,
+    include_monomer: bool = True,
+    include_mpnn: bool = True,
     cdu_mod=None,
 ) -> bool:
-    """Precompile complex validation ``fn`` for ``length`` without mutating global RNG.
+    """Precompile complex validation (plus monomer & MPNN when resident) without mutating global RNG.
 
     - When ``validation_runtime`` is provided (standard resident runtime path), prepares and compiles
-      directly on the shared runtime (even when a disk marker exists, overlapping model prep
-      + Python tracing + XLA disk deserialization off the foreground critical path).
+      complex validation directly on the shared runtime (even when a disk marker exists, overlapping
+      model prep + Python tracing + XLA disk deserialization off the foreground critical path),
+      then best-effort precompiles the matching monomer validation bucket and ProteinMPNN shape
+      during the remaining design window.
       Refuses to retry without RNG isolation if a custom runtime lacks ``isolate_rng``.
     - When ``validation_runtime is None`` (transient/fallback path), compiles via a transient
       ``ValidationModelRuntime(max_cached_lengths=1)`` ONLY when persistent XLA caching is
@@ -2757,7 +2904,7 @@ def precompile_val_complex_background(
             padded_capacity=actual_pad_cap,
             cdu_mod=cdu,
         )
-        return precompile_af_model_fn(
+        ok_complex = precompile_af_model_fn(
             cm,
             role="fn",
             shape_key=eff_key,
@@ -2766,6 +2913,38 @@ def precompile_val_complex_background(
             skip_if_disk_cached=False,
             cdu_mod=cdu,
         )
+        if ok_complex and include_monomer:
+            try:
+                precompile_val_binder_background(
+                    int(length),
+                    adv,
+                    bool(multimer_validation),
+                    validation_runtime=validation_runtime,
+                    cache_dir=cache_dir,
+                    cdu_mod=cdu,
+                )
+            except Exception as exc:
+                warnings.warn(
+                    f"Background monomer validation precompile skipped ({exc}).",
+                    RuntimeWarning,
+                )
+        if ok_complex and include_mpnn and bool(adv.get("enable_mpnn", True)):
+            t_len = getattr(cm, "_target_len", None)
+            if t_len and int(t_len) > 0:
+                try:
+                    precompile_mpnn_background(
+                        int(t_len),
+                        int(length),
+                        adv,
+                        cache_dir=cache_dir,
+                        cdu_mod=cdu,
+                    )
+                except Exception as exc:
+                    warnings.warn(
+                        f"Background MPNN precompile skipped ({exc}).",
+                        RuntimeWarning,
+                    )
+        return ok_complex
 
     # Transient (validation_runtime=None) path: only precompile if persistent XLA caching is active.
     from . import af2_kernels_pallas as _pallas_mod
@@ -2866,6 +3045,268 @@ def _write_synthetic_two_chain_pdb(path: str, target_len: int, binder_len: int) 
         fh.writelines(lines)
 
 
+def _build_synthetic_mpnn_jit_inputs(
+    mpnn_model,
+    target_len: int,
+    binder_len: int,
+    advanced_settings: Mapping[str, object],
+    *,
+    cdu,
+    mutate_model: bool = False,
+) -> tuple[dict, bool, int]:
+    """Build synthetic MPNN JIT inputs matching ``_patched_sample_parallel`` shapes/dtypes.
+
+    When ``mutate_model=False`` (background precompile path), constructs inputs strictly
+    on local NumPy buffers via ``prep_pdb`` without touching ``mpnn_model._inputs`` so
+    concurrent foreground calls remain race-free. Applies active MPNN padding buckets.
+    """
+    from . import mpnn_patches
+
+    t_len = max(1, int(target_len))
+    b_len = max(1, int(binder_len))
+    omit_aas = advanced_settings.get("omit_AAs") or None
+    np_mod = cdu.np
+
+    with tempfile.TemporaryDirectory(prefix="fbc_mpnn_warmup_") as tmp_dir:
+        syn_pdb = os.path.join(tmp_dir, "synthetic_complex.pdb")
+        _write_synthetic_two_chain_pdb(syn_pdb, t_len, b_len)
+        if mutate_model and callable(getattr(mpnn_model, "prep_inputs", None)):
+            mpnn_patches.prepare_mpnn_inputs(
+                mpnn_model,
+                pdb_filename=syn_pdb,
+                chain="A,B",
+                fix_pos="A",
+                rm_aa=omit_aas,
+            )
+            inputs_dict = dict(getattr(mpnn_model, "_inputs", {}) or {})
+            tied_lengths = bool(getattr(mpnn_model, "_tied_lengths", False))
+        elif callable(getattr(mpnn_model, "prep_inputs", None)):
+            from colabdesign.af.alphafold.common import residue_constants
+            from colabdesign.af.prep import prep_pdb
+
+            pdb = prep_pdb(syn_pdb, "A,B", ignore_missing=True)
+            atom_idx = tuple(residue_constants.atom_order[k] for k in ("N", "CA", "C", "O"))
+            lengths_list = list(pdb["lengths"])
+            n_tot = int(sum(lengths_list))
+            chain_idx = np_mod.concatenate([[idx] * l for idx, l in enumerate(lengths_list)])
+            inputs_dict = {
+                "X": pdb["batch"]["all_atom_positions"][:, atom_idx],
+                "mask": pdb["batch"]["all_atom_mask"][:, 1],
+                "S": pdb["batch"]["aatype"],
+                "residue_idx": pdb["residue_index"],
+                "chain_idx": chain_idx,
+                "lengths": np_mod.array(lengths_list),
+                "bias": np_mod.zeros((n_tot, 20)),
+                "fix_pos": np_mod.arange(int(lengths_list[0]), dtype=np_mod.int64),
+            }
+            tied_lengths = False
+        else:
+            n_tot = t_len + b_len
+            inputs_dict = {
+                "X": np_mod.zeros((n_tot, 4, 3), dtype=np_mod.float64),
+                "mask": np_mod.ones((n_tot,), dtype=np_mod.float64),
+                "S": np_mod.zeros((n_tot,), dtype=np_mod.int64),
+                "residue_idx": np_mod.concatenate([
+                    np_mod.arange(t_len, dtype=np_mod.int64),
+                    np_mod.arange(b_len, dtype=np_mod.int64) + t_len + 50,
+                ]),
+                "chain_idx": np_mod.concatenate([
+                    np_mod.zeros(t_len, dtype=np_mod.int64),
+                    np_mod.ones(b_len, dtype=np_mod.int64),
+                ]),
+                "lengths": np_mod.array([t_len, b_len], dtype=np_mod.int64),
+                "bias": np_mod.zeros((n_tot, 20), dtype=np_mod.float64),
+                "fix_pos": np_mod.arange(t_len, dtype=np_mod.int64),
+            }
+            tied_lengths = False
+
+    if getattr(mpnn_model, "_fbc_mpnn_setup_applied", False):
+        prep_jit = getattr(mpnn_patches, "_prepare_jit_inputs_with_static_fix_mask", None)
+        if callable(prep_jit):
+            inputs_dict = prep_jit(inputs_dict)
+        real_len = mpnn_patches._infer_length(inputs_dict)
+        if real_len is not None and not tied_lengths:
+            cfg, _, _ = mpnn_patches._live_model_config(mpnn_model)
+            k_nbrs = int(cfg.get("k_neighbors", 64))
+            cap, pad_active = mpnn_patches.resolve_mpnn_capacity(real_len, k_neighbors=k_nbrs)
+            if pad_active and cap > real_len:
+                padded_I = mpnn_patches._pad_mpnn_jit_inputs(
+                    inputs_dict, real_len=real_len, capacity=cap, k_neighbors=k_nbrs
+                )
+                if padded_I is not None:
+                    inputs_dict = padded_I
+
+    eff_len = int(mpnn_patches._infer_length(inputs_dict) or (t_len + b_len))
+    return inputs_dict, tied_lengths, eff_len
+
+
+def build_mpnn_shape_key(
+    eff_len: int,
+    batch: int,
+    advanced_settings: Mapping[str, object],
+    *,
+    backend: str | None = None,
+    cdu_mod=None,
+) -> tuple:
+    """Return the canonical lock & XLA disk-cache signature for ProteinMPNN ``_sample_parallel``."""
+    if backend is None:
+        cdu = _resolve_cdu(cdu_mod)
+        backend_str = str(cdu.jax.default_backend()).lower()
+    else:
+        backend_str = str(backend).lower()
+    return (
+        "mpnn_sample",
+        backend_str,
+        int(eff_len),
+        max(1, int(batch)),
+        float(advanced_settings.get("backbone_noise", 0.0)),
+        str(advanced_settings.get("model_path", "")),
+        str(advanced_settings.get("mpnn_weights", "")),
+    )
+
+
+def _build_mpnn_dummy_keys(jax_mod, batch: int):
+    """Build abstract PRNG keys via ``jax.eval_shape`` so lowering launches zero device kernels."""
+    return _abstract_prng_key_spec(jax_mod, batch=batch)
+
+
+def preload_mpnn_model(
+    advanced_settings: Mapping[str, object],
+    *,
+    cache_dir: str | None = None,
+    cdu_mod=None,
+) -> bool:
+    """Synchronously construct & upgrade the resident MPNN model on the calling (main) thread.
+
+    Must run before submitting background MPNN compilation so background compilation stays
+    strictly cache-only and never saves/reseeds/restores process-global RNG concurrently with
+    foreground AF2 design.
+    """
+    if _env_is_true("BINDCRAFT_DISABLE_BG_MPNN_COMPILE"):
+        return False
+    if not bool(advanced_settings.get("enable_mpnn", True)):
+        return False
+    if any(k not in advanced_settings for k in ("backbone_noise", "model_path", "mpnn_weights")):
+        return False
+    cdu = _resolve_cdu(cdu_mod, require=False)
+    if cdu is None:
+        return False
+    if not prewarm_mpnn_model(dict(advanced_settings), cache_dir=cache_dir, blocking=True, cdu_mod=cdu):
+        return False
+
+    cache_key = (
+        float(advanced_settings["backbone_noise"]),
+        str(advanced_settings["model_path"]),
+        str(advanced_settings["mpnn_weights"]),
+        cdu.jax.default_backend(),
+    )
+    mpnn_lock = getattr(cdu, "_MPNN_RNG_LOCK", None) or contextlib.nullcontext()
+    with mpnn_lock:
+        mpnn_model = cdu._MPNN_MODEL_CACHE.get(cache_key)
+    if mpnn_model is None:
+        return False
+
+    from . import mpnn_patches
+
+    try:
+        from colabdesign.mpnn import model as mpnn_model_mod
+
+        mk_cls = getattr(mpnn_model_mod, "mk_mpnn_model", None)
+    except Exception:
+        mk_cls = None
+    if mk_cls is not None and isinstance(mpnn_model, mk_cls):
+        mpnn_patches.install_mpnn_hooks()
+        mpnn_patches._ensure_instance_upgraded(mpnn_model)
+        if hasattr(getattr(mpnn_model, "_model", None), "params"):
+            mpnn_patches._get_device_params(mpnn_model, params_mode="device")
+    return True
+
+
+def precompile_mpnn_background(
+    target_len: int,
+    binder_len: int,
+    advanced_settings: Mapping[str, object],
+    *,
+    cache_dir: str | None = None,
+    cdu_mod=None,
+) -> bool:
+    """Best-effort cache-only CPU background precompile of ProteinMPNN into LRU + XLA disk cache.
+
+    Strictly cache-only: requires the resident MPNN model to have already been constructed on
+    the main thread (via ``preload_mpnn_model`` / ``prewarm_mpnn_model`` / ``mpnn_gen_sequence``)
+    so background threads never invoke ``mk_mpnn_model`` or touch process-global RNG state.
+    """
+    if _env_is_true("BINDCRAFT_DISABLE_BG_MPNN_COMPILE"):
+        return False
+    if not bool(advanced_settings.get("enable_mpnn", True)):
+        return False
+    if any(k not in advanced_settings for k in ("backbone_noise", "model_path", "mpnn_weights")):
+        return False
+    t_len = int(target_len)
+    b_len = int(binder_len)
+    if t_len < 1 or b_len < 1:
+        return False
+    cdu = _resolve_cdu(cdu_mod)
+
+    cache_key = (
+        float(advanced_settings["backbone_noise"]),
+        str(advanced_settings["model_path"]),
+        str(advanced_settings["mpnn_weights"]),
+        cdu.jax.default_backend(),
+    )
+    mpnn_lock = getattr(cdu, "_MPNN_RNG_LOCK", None) or contextlib.nullcontext()
+    with mpnn_lock:
+        mpnn_model = cdu._MPNN_MODEL_CACHE.get(cache_key)
+    if mpnn_model is None or cdu._tree_has_deleted_array(getattr(mpnn_model, "_params", None)):
+        return False
+
+    from . import mpnn_patches
+
+    try:
+        from colabdesign.mpnn import model as mpnn_model_mod
+
+        mk_cls = getattr(mpnn_model_mod, "mk_mpnn_model", None)
+    except Exception:
+        mk_cls = None
+    if mk_cls is not None and isinstance(mpnn_model, mk_cls):
+        mpnn_patches.install_mpnn_hooks()
+        mpnn_patches._ensure_instance_upgraded(mpnn_model)
+
+    sample_fn = getattr(mpnn_model, "_sample_parallel", None)
+    precompile_fn = getattr(sample_fn, "precompile", None)
+    if not callable(precompile_fn):
+        return False
+
+    batch = max(1, int(advanced_settings.get("num_seqs", 1) or 1))
+    temperature = float(advanced_settings.get("sampling_temp", 0.1) or 0.1)
+    inputs_dict, tied_lengths, eff_len = _build_synthetic_mpnn_jit_inputs(
+        mpnn_model, t_len, b_len, advanced_settings, cdu=cdu, mutate_model=False
+    )
+    keys = _build_mpnn_dummy_keys(cdu.jax, batch)
+
+    has_cached = getattr(sample_fn, "has_cached_key", None)
+    if callable(has_cached) and has_cached(keys, inputs_dict, temperature, tied_lengths):
+        return True
+
+    backend = str(cdu.jax.default_backend()).lower()
+    key = build_mpnn_shape_key(eff_len, batch, advanced_settings, backend=backend)
+    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu)
+    with compile_shape_lock(("mpnn_sample", key), cache_dir=cache_dir, blocking=False, cdu_mod=cdu) as acquired:
+        if not acquired:
+            return False
+        with _bg_trace_guard(), _observe_persistent_cache_keys(resolved_cache) as obs_keys:
+            precompile_fn(keys, inputs_dict, temperature, tied_lengths)
+            observed_artifacts = list(obs_keys)
+        if resolved_cache and observed_artifacts:
+            record_disk_cached_shape(
+                key,
+                artifacts=observed_artifacts,
+                cache_dir=resolved_cache,
+                cdu_mod=cdu,
+            )
+    return True
+
+
 def precompile_mpnn_shape(
     mpnn_model,
     target_len: int,
@@ -2889,18 +3330,16 @@ def precompile_mpnn_shape(
     b_len = max(1, int(binder_len))
     batch = max(1, int(advanced_settings.get("num_seqs", 1) or 1))
     temperature = float(advanced_settings.get("sampling_temp", 0.1) or 0.1)
-    omit_aas = advanced_settings.get("omit_AAs") or None
     backend = str(cdu.jax.default_backend()).lower()
-    key = shape_key or (
-        "mpnn_sample",
-        backend,
-        t_len,
-        b_len,
-        batch,
-        float(advanced_settings.get("backbone_noise", 0.0)),
-        str(advanced_settings.get("model_path", "")),
-        str(advanced_settings.get("mpnn_weights", "")),
+    inputs_dict, tied_lengths, eff_len = _build_synthetic_mpnn_jit_inputs(
+        mpnn_model, t_len, b_len, advanced_settings, cdu=cdu, mutate_model=True
     )
+    sample_fn = getattr(mpnn_model, "_sample_parallel", sample_fn)
+    lower_fn = getattr(sample_fn, "lower", lower_fn)
+    if not callable(lower_fn):
+        return False
+
+    key = shape_key or build_mpnn_shape_key(eff_len, batch, advanced_settings, backend=backend)
 
     resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu)
     if require_persisted and not resolved_cache:
@@ -2911,57 +3350,12 @@ def precompile_mpnn_shape(
         already_persisted = bool(
             resolved_cache and has_disk_cached_shape(key, cache_dir=resolved_cache, cdu_mod=cdu)
         )
-        observed_artifacts: list[str] = []
-        with tempfile.TemporaryDirectory(prefix="fbc_mpnn_warmup_") as tmp_dir:
-            syn_pdb = os.path.join(tmp_dir, "synthetic_complex.pdb")
-            _write_synthetic_two_chain_pdb(syn_pdb, t_len, b_len)
-            prep_fn = getattr(mpnn_model, "prep_inputs", None)
-            if callable(prep_fn):
-                from . import mpnn_patches
-                mpnn_patches.prepare_mpnn_inputs(
-                    mpnn_model,
-                    pdb_filename=syn_pdb,
-                    chain="A,B",
-                    fix_pos="A",
-                    rm_aa=omit_aas,
-                )
-                # prepare_mpnn_inputs may upgrade a pre-hook instance to the patched
-                # _BoundedJitCache _sample_parallel; refresh sample_fn/lower_fn and
-                # normalize inputs identically to _patched_sample_parallel.
-                sample_fn = getattr(mpnn_model, "_sample_parallel", sample_fn)
-                lower_fn = getattr(sample_fn, "lower", lower_fn)
-                inputs_dict = dict(getattr(mpnn_model, "_inputs", {}) or {})
-                if getattr(mpnn_model, "_fbc_mpnn_setup_applied", False):
-                    prep_jit = getattr(mpnn_patches, "_prepare_jit_inputs_with_static_fix_mask", None)
-                    if callable(prep_jit):
-                        inputs_dict = prep_jit(inputs_dict)
-                tied_lengths = bool(getattr(mpnn_model, "_tied_lengths", False))
-            else:
-                np_mod = cdu.np
-                n_tot = t_len + b_len
-                inputs_dict = {
-                    "X": np_mod.zeros((n_tot, 4, 3), dtype=np_mod.float64),
-                    "mask": np_mod.ones((n_tot,), dtype=np_mod.float64),
-                    "S": np_mod.zeros((n_tot,), dtype=np_mod.int64),
-                    "residue_idx": np_mod.concatenate([
-                        np_mod.arange(t_len, dtype=np_mod.int64),
-                        np_mod.arange(b_len, dtype=np_mod.int64) + t_len + 50,
-                    ]),
-                    "chain_idx": np_mod.concatenate([
-                        np_mod.zeros(t_len, dtype=np_mod.int64),
-                        np_mod.ones(b_len, dtype=np_mod.int64),
-                    ]),
-                    "lengths": np_mod.array([t_len, b_len], dtype=np_mod.int64),
-                    "bias": np_mod.zeros((n_tot, 20), dtype=np_mod.float64),
-                    "fix_pos": np_mod.arange(t_len, dtype=np_mod.int64),
-                }
-                tied_lengths = False
-
-            _, sub_key = cdu.jax.random.split(cdu.jax.random.PRNGKey(0))
-            keys = cdu.jax.random.split(sub_key, batch)
-            with _bg_trace_guard(), _observe_persistent_cache_keys(resolved_cache) as obs_keys:
-                lower_fn(keys, inputs_dict, temperature, tied_lengths).compile()
-                observed_artifacts = list(obs_keys)
+        # Foreground explicit warmup also warms PRNG split kernels into persistent XLA cache.
+        _, sub_key = cdu.jax.random.split(cdu.jax.random.PRNGKey(0))
+        keys = cdu.jax.random.split(sub_key, batch)
+        with _bg_trace_guard(), _observe_persistent_cache_keys(resolved_cache) as obs_keys:
+            lower_fn(keys, inputs_dict, temperature, tied_lengths).compile()
+            observed_artifacts = list(obs_keys)
 
         persisted_now = False
         if resolved_cache and observed_artifacts:
@@ -2997,36 +3391,39 @@ def prewarm_mpnn_model(
         str(advanced_settings["mpnn_weights"]),
         cdu.jax.default_backend(),
     )
-    existing = cdu._MPNN_MODEL_CACHE.get(cache_key)
-    if existing is not None and not cdu._tree_has_deleted_array(getattr(existing, "_params", None)):
-        return True
-    with compile_shape_lock(("mpnn_model", cache_key), cache_dir=cache_dir, blocking=blocking, cdu_mod=cdu) as acquired:
-        if not acquired:
-            return False
+    mpnn_lock = getattr(cdu, "_MPNN_RNG_LOCK", None) or contextlib.nullcontext()
+    with mpnn_lock:
         existing = cdu._MPNN_MODEL_CACHE.get(cache_key)
         if existing is not None and not cdu._tree_has_deleted_array(getattr(existing, "_params", None)):
             return True
-        construct_fn = getattr(cdu, "_construct_mpnn_model_isolated", None)
-        if callable(construct_fn):
-            mpnn_model = construct_fn(
-                backbone_noise=advanced_settings["backbone_noise"],
-                model_name=advanced_settings["model_path"],
-                weights=advanced_settings["mpnn_weights"],
-            )
-        else:
-            np_state = cdu.np.random.get_state()
-            py_state = random.getstate()
-            try:
-                mpnn_model = cdu.mk_mpnn_model(
+    with compile_shape_lock(("mpnn_model", cache_key), cache_dir=cache_dir, blocking=blocking, cdu_mod=cdu) as acquired:
+        if not acquired:
+            return False
+        with mpnn_lock:
+            existing = cdu._MPNN_MODEL_CACHE.get(cache_key)
+            if existing is not None and not cdu._tree_has_deleted_array(getattr(existing, "_params", None)):
+                return True
+            construct_fn = getattr(cdu, "_construct_mpnn_model_isolated", None)
+            if callable(construct_fn):
+                mpnn_model = construct_fn(
                     backbone_noise=advanced_settings["backbone_noise"],
                     model_name=advanced_settings["model_path"],
                     weights=advanced_settings["mpnn_weights"],
                 )
-            finally:
-                cdu.np.random.set_state(np_state)
-                random.setstate(py_state)
-        cdu._MPNN_MODEL_CACHE[cache_key] = mpnn_model
-        return True
+            else:
+                np_state = cdu.np.random.get_state()
+                py_state = random.getstate()
+                try:
+                    mpnn_model = cdu.mk_mpnn_model(
+                        backbone_noise=advanced_settings["backbone_noise"],
+                        model_name=advanced_settings["model_path"],
+                        weights=advanced_settings["mpnn_weights"],
+                    )
+                finally:
+                    cdu.np.random.set_state(np_state)
+                    random.setstate(py_state)
+            cdu._MPNN_MODEL_CACHE[cache_key] = mpnn_model
+            return True
 
 
 def select_warmup_lengths(
@@ -3343,18 +3740,37 @@ def warmup_campaign_shapes(
                 )
                 mpnn_model = cdu._MPNN_MODEL_CACHE.get(mpnn_cache_key)
                 if mpnn_model is not None and warmup_lengths and detected_target_len:
-                    for length in warmup_lengths:
-                        if precompile_mpnn_shape(
-                            mpnn_model,
-                            detected_target_len,
-                            int(length),
-                            advanced_settings,
-                            cache_dir=resolved_cache,
-                            blocking=True,
-                            require_persisted=True,
-                            cdu_mod=cdu,
-                        ):
-                            summary["mpnn_lengths"].append(int(length))
+                    from . import mpnn_patches as _mpnn_warmup_mod
+
+                    prev_mpnn_range = _mpnn_warmup_mod._MPNN_TOTAL_LENGTH_RANGE
+                    if campaign_length_range is not None:
+                        _mpnn_warmup_mod.configure_mpnn_length_range(
+                            int(detected_target_len) + campaign_length_range[0],
+                            int(detected_target_len) + campaign_length_range[1],
+                        )
+                    warmed_mpnn_caps: set[int] = set()
+                    try:
+                        for length in warmup_lengths:
+                            eff_cap, _ = _mpnn_warmup_mod.resolve_mpnn_capacity(
+                                int(detected_target_len) + int(length)
+                            )
+                            if eff_cap in warmed_mpnn_caps:
+                                summary["mpnn_lengths"].append(int(length))
+                                continue
+                            if precompile_mpnn_shape(
+                                mpnn_model,
+                                detected_target_len,
+                                int(length),
+                                advanced_settings,
+                                cache_dir=resolved_cache,
+                                blocking=True,
+                                require_persisted=True,
+                                cdu_mod=cdu,
+                            ):
+                                warmed_mpnn_caps.add(eff_cap)
+                                summary["mpnn_lengths"].append(int(length))
+                    finally:
+                        _mpnn_warmup_mod._MPNN_TOTAL_LENGTH_RANGE = prev_mpnn_range
                     clear_jax_staging_caches()
                 summary["mpnn"] = (
                     len(summary["mpnn_lengths"]) == len(warmup_lengths)

@@ -5,6 +5,63 @@ For detailed hardware benchmarks, methodology, caveats, and raw provenance, see
 [benchmark methods and campaign data](performance_data/README.md) and the
 [benchmark record](performance_data/internal/benchmark-record.md).
 
+## v2.6.0 (2026-12-16)
+
+Cuts post-design candidate scoring, `tmol` relaxation wait time, and variable-length
+ProteinMPNN / monomer validation compilation pauses—speeding up all six workload-matched
+same-host paired RTX PRO 6000 Server (`driver 580.178.04`) benchmarks by **+2.7% to +26.9%**
+over `v2.3.0` (plus **+26.3%** on an unmatched uniform-length PD-L1 sweep; reaching
+**106.7 /hr** with 3 MPS workers, **7.49×** direct / **6.33×** bridged vs. `v1.0.7`, and
+**57.0 /hr** / **74.4 /hr** warm on single-worker `3×10` Ubiquitin) while preserving
+verified scoring parity and unchanged GPU memory limits (peak NVML VRAM within `+0.33 GiB`).
+
+- **6–13× faster CPU structure scoring and DSSP analysis (measured with `tmol`; shared code also benefits `pyrosetta` and `openmm`):**
+  - Adds a stat-keyed bounded coordinate and DSSP cache (`functions/scoring_cache.py`) with
+    fast NumPy PDB parsing and safe BioPython fallback, caches `mkdssp` version/binary
+    identity checks, and removes redundant inner-loop `gc.collect()` calls from
+    `functions/biopython_utils.py`.
+  - Cuts foreground candidate scoring (`mpnn_score_s`) by **84–92%** (`18.6 → 1.4 s` on
+    `3×10` Ubiquitin, **13.0×**), trajectory scoring (`traj_score_s`) by **92%**, and
+    monomer alignment (`monomer_align_rmsd_s`) by **59%**.
+  - Verified bit-exact against stock BioPython DSSP (`0/41` mismatches on live Linux
+    `mkdssp`) and preserves exact legacy `float32` sequential RMSD accumulation (avoiding
+    boundary shifts where legacy `3.51` and `6.01` Å rounded to `3.50` and `6.00` Å;
+    `0/10,000` diffs).
+- **Deeper overlapped `tmol` relaxation with automatic PoseStack micro-batch coalescing:**
+  - Replaces the single-slot asynchronous drain with a budget-bounded FIFO drain queue
+    (`AsyncTmolDrainQueue`, default depth `8`, capped at `32` via
+    `FREEBINDCRAFT_ASYNC_TMOL_QUEUE_DEPTH`) coupled to leader/follower `tmol` PoseStack
+    micro-batch coalescing (`FREEBINDCRAFT_TMOL_COALESCE`) inside the persistent `tmol`
+    worker (`functions/tmol_utils.py`, `bindcraft.py`).
+  - Cuts foreground `tmol` async wait time by **36–43%** (`43.8 → 24.9 s` on `3×10`
+    Ubiquitin with `6.13` / `5.59 s` non-terminal waits; `0.00 s` wait on CA2 `T1`),
+    lifting single-worker `3×10` Ubiquitin throughput **+18.5% to +26.9%** over `v2.3.0`
+    (**+23.1%** wall / **+27.5%** steady `T2` over `v2.5.0`) with identical `tmol`
+    energies when rescoring identical structures (`max |ΔdG| = 0.000000`; normal batched
+    FP32 relaxation variance `0.233 REU` mean / `3.16 REU` max per-pose) and strict FIFO
+    CSV ordering.
+  - Automatically clamps effective queue depth to `1` whenever persistent native `tmol`
+    coalescing is disabled, unsupported, lacks batch capacity for two candidate requests,
+    or uses `--relax-backend omm-cuda` (preventing PyTorch–JAX SM contention), and
+    pre-signals queued jobs on `Ctrl-C` / interruption for clean teardown without spurious
+    worker respawns.
+- **Faster variable-length ProteinMPNN and monomer validation (`FREEBINDCRAFT_PAD_MPNN=auto`):**
+  - Enables adaptive multi-bucket (`1–4` buckets) MPNN length padding by default
+    (`functions/mpnn_patches.py`), failing closed to exact length whenever partitionable
+    Threefry PRNG is unavailable so generated sequences remain exact.
+  - Preloads ProteinMPNN on the main thread (preventing RNG races) and lowers both MPNN and
+    AlphaFold2 monomer validation shapes purely abstractly via `jax.eval_shape` /
+    `ShapeDtypeStruct` in the background during design (`functions/runtime_lifecycle.py`,
+    `functions/val_scan.py`)—working cleanly even under `JAX_PLATFORMS=cuda` with no CPU
+    backend.
+  - Cuts `mpnn_gen_s` by **13.2×** on fixed-length Ubiquitin (via background MPNN
+    precompilation) and **38.8–53.7×** on variable-length PD-L1 (via padding + background
+    precompilation), cuts `af2_monomer_s` **1.7–5.4×** (`100%` warm hits), converges the
+    legacy empty-cache (`189.7 s`) and traj-cache (`189.6 s`) Ubiquitin presets, and saves
+    **−46.8 s** cold (`−6.0%`) and **−6.28 s** warm-disk (`−1.2%`) on equal-work 8-attempt
+    variable-length PD-L1 sweeps with **0** LRU evictions and **−232 MiB** (cold PD-L1) /
+    **−308 MiB** (Ubiquitin ABBA mean) lower peak host RSS (CA2 `2×4` RSS `+1,012 MiB`).
+
 ## v2.5.0 (2026-12-15)
 
 Unlocks adaptive single-JIT length padding on Apple Silicon Metal and peptide / multi-stage

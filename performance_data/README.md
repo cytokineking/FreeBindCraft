@@ -8,9 +8,9 @@ require separate measurements.
 
 Two distinct, non-mixed datasets cover ten hardware platforms:
 
-| Hardware | Frozen Stack-Epoch releases (`v1.0.7`–`v2.3.0`) | Archived Dec 2026 baseline study (`v2.0.0` / `f7caa8c8`) |
+| Hardware | Frozen Stack-Epoch releases (`v1.0.7`–`v2.6.0`) | Archived Dec 2026 baseline study (`v2.0.0` / `f7caa8c8`) |
 | --- | --- | --- |
-| **RTX PRO 6000 Server · 96 GB** | CUDA E1 release campaigns (`v1.0.7–v2.3.0`), same-host paired `v2.2.0 → v2.3.0` (7 campaigns + 8-length PD-L1), CUDA MPS packing, physical capacity (`146–1,280 aa`), Bridge replays, 20-traj soak | 4-GPU × 3-backend (`tmol` / OpenMM / PyRosetta) & NVML VRAM attribution |
+| **RTX PRO 6000 Server · 96 GB** | CUDA E1 release campaigns (`v1.0.7–v2.6.0`), same-host `v2.3.0 → v2.6.0` (6 matched paired campaigns + 1 unmatched PD-L1 observation, drv `580.178.04`) & `v2.5.0 → v2.6.0` equal-work E2E, paired `v2.2.0 → v2.3.0` (7 campaigns + 8-length PD-L1), CUDA MPS packing, physical capacity (`146–1,280 aa`), Bridge replays, 20-traj soak | 4-GPU × 3-backend (`tmol` / OpenMM / PyRosetta) & NVML VRAM attribution |
 | **NVIDIA H200 SXM · 141 GB** | CUDA E1 `v2.2.0` 5-regime paired stack, flagship CUDA MPS packing, 70-complex `omm-cuda` concordance, calibrated green `v2.0.0` canary anchor | — |
 | **NVIDIA L40S · 48 GB** | `v2.3.0` unchunked capacity calibration (`768 → 960 aa`), `896→960→896` residency soak, & paired AF2 validation speedups | — |
 | **NVIDIA L40 · 48 GB** | CUDA E1 physical capacity (`146–1,152 aa`) | 4-GPU × 3-backend study & multi-worker packing |
@@ -26,58 +26,124 @@ Two distinct, non-mixed datasets cover ten hardware platforms:
 - **Physical GPU memory (`NVML` / `nvidia-smi` peak, `GiB`):** Whole-campaign GPU allocation reported by NVIDIA Management Library (`NVML`), including both main AlphaFold2 and `tmol` worker processes.
 - **Simultaneous process-tree physical footprint `ri_phys` (`GiB`):** Unified-memory measurement on Apple Silicon with verified zero swap pageouts (`pageouts_delta = 0`) and zero memory-governor stalls (`gov_stalls = 0`).
 
-## Release progression and `v2.3.0` Stack-Epoch benchmarks
+## Release progression and `v2.6.0` Stack-Epoch benchmarks
 
-**Measurement protocol (RTX PRO 6000 96 GB 600 W, locked JAX `0.11.2` / CUDA 12.9 / `cuEquivariance 0.14.0` / `tmol 1.0.0`, NVIDIA driver `580.x` across all five releases):**
+**Measurement protocol (RTX PRO 6000 Server 96 GB 600 W, locked JAX `0.11.2` / CUDA 12.9 / `cuEquivariance 0.14.0` / `tmol 1.0.0`, NVIDIA driver `580.x` across all five columns):**
 All five releases ran fixed filter-bypassed workloads (`no_filters.json`, measuring
 completed trajectories per hour rather than accepted or experimentally active binders)
 with private per-run caches and zero synthetic rescaling. Earlier releases (`v1.0.7`
 `8a10b93a`, `v2.0.0` `72484519` [amber canary], and `v2.1.0` `70ee8d90`) were recorded on
-an RTX PRO 6000 Server host (`driver 580.105.08`). To compare `v2.2.0` (`b9a4bec2`) and
-`v2.3.0` (`b2adc320`) on the same driver `580.x` series without driver-version skew, both
-ran **same-host paired back-to-back** on a 600 W RTX PRO 6000 Workstation Edition host
-(`AMD Ryzen Threadripper 9960X`, `driver 580.126.09`, single paired
-block `diagnostic_only=true`, `7/7` primary campaigns passing all workload-matching
-checks). A separate same-host paired verification on an RTX PRO 6000 Server host
-(`driver 620.70.10`) also confirmed `7/7` faster `v2.3.0` external
-throughput (`+1.7%` to `+10.9%`; details in the [benchmark record](internal/benchmark-record.md)).
-`v1.0.7` ran its shipping PyRosetta-free OpenMM CUDA configuration (`w=1`, uncached);
-`v2.0.0`–`v2.3.0` ran `--backend tmol` with default fast kernels and persistent disk
-caching (`--workers-per-gpu auto` on Ubiquitin auto-pack; `w=1` elsewhere).
+an RTX PRO 6000 Server host (`driver 580.105.08`, `AMD EPYC 9575F`). To compare `v2.3.0`
+(`b2adc320`) and `v2.6.0` (`3e51aa63`) cleanly on NVIDIA driver `580.x` without
+driver-branch skew, both ran **same-host back-to-back** on a 600 W RTX PRO 6000 Server
+host (`AMD EPYC 9B45`, `driver 580.178.04`, single paired block `diagnostic_only=true`):
+**six** campaigns passed full workload-matching pairing verification (`paired=true`),
+while `pdl1_varlen` completed with `returncode=0` and `0` runtime/relax errors as an
+unmatched same-host observation (`paired=false`, harness exit `6` because `v2.5.0+`
+uniform length sampling changed both realized lengths and greedy tries). All five GPU
+execution and `tmol` canary probes matched the Epoch-1 reference within `1.4–6.7%`, while
+the host measured `38.0–40.8%` lower estimated net XLA compilation time (`37.5` vs.
+`62.3 s`, triggering a fast-side `red` compile canary); the rightmost column therefore
+reports **both** direct unrescaled ratios against `v1.0.7` and conservative **bridged**
+ratios anchored via the earlier `v2.3.0` Workstation Edition `driver 580.126.09` run
+(`v2.3.0_WS × (v2.6.0 / v2.3.0) / v1.0.7`). A separate equal-work `v2.5.0 → v2.6.0` paired
+verification on a second RTX PRO 6000 Server host (`driver 620.70.10`) also confirmed
+`1.23×` wall / `1.28×` steady `T2` speedup on `3×10` Ubiquitin and `−46.8 s` cold
+(`−6.0%`) on equal-length 8-attempt PD-L1 (details below and in the
+[benchmark record](internal/benchmark-record.md)). `v1.0.7` ran its shipping PyRosetta-free
+OpenMM CUDA configuration (`w=1`, uncached); `v2.0.0`–`v2.6.0` ran `--backend tmol` with
+default fast kernels and persistent disk caching (`--workers-per-gpu auto` on Ubiquitin
+auto-pack; `w=1` elsewhere).
 
 *Clock definitions:* External throughput counts completed trajectories from process launch
 to exit (`3600 × N / wall_s`); warm throughput covers completions after trajectory 1;
 TTFD measures launch to completion of trajectory 1. Work columns list `trajectories ×
 MPNN sequences per trajectory` (workload size, not replicate count).
 
-| Campaign (work) | `v1.0.7` *(Server drv 580)* | `v2.0.0` *(Server drv 580)* | `v2.1.0` *(Server drv 580)* | `v2.2.0§` *(paired WS drv 580)* | `v2.3.0§` *(paired WS drv 580)* | Same-host `v2.2 → v2.3` (vs. `v1.0.7`) |
+| Campaign (work) | `v1.0.7` *(Server 580.105)* | `v2.0.0` *(Server 580.105)* | `v2.1.0` *(Server 580.105)* | `v2.3.0§` *(paired 580.178)* | `v2.6.0§` *(paired 580.178)* | Same-host `v2.3 → v2.6` (vs. `v1.0.7` direct / bridged§) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **Ubiquitin, auto-pack** (`6×4`, `146 aa`) | `14.24 /hr` *(wall `1516.5 s`, `w=1`)* | `57.37 /hr` *(wall `376.5 s`, `w=2`)* | `64.96 /hr` *(wall `332.5 s`, `w=2`)* | `82.29 /hr` *(wall `262.5 s`, `w=3` MPS)* · `65.31 /hr` *(wall `330.7 s`, `w=2` non-MPS)* | **`87.22 /hr`** *(wall `247.6 s`, `w=3` MPS)* · **`68.17 /hr`** *(wall `316.8 s`, `w=2` non-MPS)* | **`+6.0%`** MPS (**`6.12×`** vs. `v1.0.7`, **−84% GPU-hrs**) · **`+4.4%`** non-MPS (**`4.79×`**) |
-| **CA2 Medium** (`2×4`, `406 aa`, `w=1`) | `3.42 /hr` *(warm `4.09 /hr` · TTFD `1224.8 s`)* | `12.16 /hr` *(warm `14.83 /hr` · TTFD `345.8 s`)* | `13.11 /hr` *(warm `15.76 /hr` · TTFD `317.1 s`)* | `14.16 /hr` *(warm `17.82 /hr` · TTFD `301.5 s`)* | **`14.79 /hr`** *(warm **`18.11 /hr`** · TTFD **`283.1 s`**)* | **`+4.5%`** ext · **`+1.6%`** warm · **`−6.1%`** TTFD (**`4.33×`** vs. `v1.0.7`) |
-| **Ubiquitin, empty cache** (`3×10`, `146 aa`, `w=1`) | `9.14 /hr` *(warm `10.06 /hr` · TTFD `464.0 s`)* | `26.97 /hr` *(warm `34.52 /hr` · TTFD `188.8 s`)* | `30.21 /hr` *(warm `39.00 /hr` · TTFD `170.5 s`)* | `30.14 /hr` *(warm `40.54 /hr` · TTFD `176.9 s`)* | **`35.53 /hr`** *(warm **`49.76 /hr`** · TTFD **`154.5 s`**)* | **`+17.9%`** ext · **`+22.7%`** warm · **`−12.7%`** TTFD (**`3.89×`** vs. `v1.0.7`) |
-| **Ubiquitin, fresh restart** (`1×10`, `146 aa`, `w=1`) | `9.14 /hr` *(TTFD `392.8 s`)* | `30.79 /hr` *(TTFD `114.8 s` · `4/135` hits)* | `34.30 /hr` *(TTFD `102.2 s` · `133/134` hits)* | `31.86 /hr` *(TTFD `109.2 s` · `24/24` hits)* | **`37.07 /hr`** *(TTFD **`92.9 s`** · **`24/24` hits**)* | **`+16.4%`** ext · **`−14.9%`** TTFD (**`4.23×`** TTFD vs. `v1.0.7`) |
-| **Ubiquitin, traj-cache** (`3×10`, `146 aa`, `w=1`) | — *(mode absent; cold `1181.3 s`)* | `26.84 /hr` *(warm `35.87 /hr` · wall `402.4 s`)* | `30.32 /hr` *(warm `40.95 /hr` · wall `356.2 s`)* | `32.97 /hr` *(warm `48.16 /hr` · wall `327.6 s`)* | **`39.58 /hr`** *(warm **`60.52 /hr`** · wall **`272.9 s`**)* | **`+20.1%`** ext · **`+25.7%`** warm · **`−16.7%`** wall (**`4.33×`** wall vs. `v1.0.7`) |
-| **PD-L1, variable length‡** (`4×2`, `[65, 150]`, `w=1`) | `13.68 /hr` *(warm `15.32 /hr` · TTFD `345.9 s`)* | `20.91 /hr` *(warm `20.82 /hr` · TTFD `165.7 s`)* | `23.78 /hr` *(warm `23.62 /hr` · TTFD `144.5 s`)* | `23.57 /hr` *(warm `23.58 /hr` · TTFD `146.4 s`)* | **`25.00 /hr`** *(warm **`26.27 /hr`** · TTFD `158.5 s`\*)* | **`+6.1%`** ext · **`+11.4%`** warm · **`−45.6%`** scoring wait (**`1.83×`** vs. `v1.0.7`) |
+| **Ubiquitin, auto-pack** (`6×4`, `146 aa`) | `14.24 /hr` *(wall `1516.5 s`, `w=1`)* | `57.37 /hr` *(wall `376.5 s`, `w=2`)* | `64.96 /hr` *(wall `332.5 s`, `w=2`)* | `103.19 /hr` *(wall `209.3 s`, `w=3` MPS)* · `77.29 /hr` *(wall `279.5 s`, `w=2` non-MPS)* | **`106.67 /hr`** *(wall `202.5 s`, `w=3` MPS)* · **`81.06 /hr`** *(wall `266.5 s`, `w=2` non-MPS)* | **`+3.4%`** MPS (**`7.49×`** direct / **`6.33×`** bridged, **−87% GPU-hrs**) · **`+4.9%`** non-MPS (**`5.69×`** / **`5.02×`**) |
+| **CA2 Medium** (`2×4`, `406 aa`, `w=1`) | `3.42 /hr` *(warm `4.09 /hr` · TTFD `1224.8 s`)* | `12.16 /hr` *(warm `14.83 /hr` · TTFD `345.8 s`)* | `13.11 /hr` *(warm `15.76 /hr` · TTFD `317.1 s`)* | `15.56 /hr` *(warm `17.38 /hr` · TTFD `252.8 s`)* | **`15.98 /hr`** *(warm `16.99 /hr`\* · TTFD **`236.2 s`**)* | **`+2.7%`** ext · **`−6.6%`** TTFD (**`4.68×`** direct / **`4.45×`** bridged) |
+| **Ubiquitin, empty cache** (`3×10`, `146 aa`, `w=1`) | `9.14 /hr` *(warm `10.06 /hr` · TTFD `464.0 s`)* | `26.97 /hr` *(warm `34.52 /hr` · TTFD `188.8 s`)* | `30.21 /hr` *(warm `39.00 /hr` · TTFD `170.5 s`)* | `44.87 /hr` *(warm `57.38 /hr` · TTFD `112.4 s`)* | **`56.92 /hr`** *(warm **`73.80 /hr`** · TTFD **`89.1 s`**)* | **`+26.9%`** ext · **`+28.6%`** warm · **`−20.8%`** TTFD (**`6.23×`** / **`4.93×`**) |
+| **Ubiquitin, fresh restart** (`1×10`, `146 aa`, `w=1`) | `9.14 /hr` *(TTFD `392.8 s`)* | `30.79 /hr` *(TTFD `114.8 s` · `4/135` hits)* | `34.30 /hr` *(TTFD `102.2 s` · `133/134` hits)* | `45.18 /hr` *(TTFD `77.0 s` · `24/24` hits)* | **`51.68 /hr`** *(TTFD **`66.9 s`** · **`24/24` hits**)* | **`+14.4%`** ext · **`−13.1%`** TTFD (**`5.87×`** TTFD vs. `v1.0.7`; **`5.66×`** / **`4.64×`** ext) |
+| **Ubiquitin, traj-cache** (`3×10`, `146 aa`, `w=1`) | — *(mode absent; cold `1181.3 s`)* | `26.84 /hr` *(warm `35.87 /hr` · wall `402.4 s`)* | `30.32 /hr` *(warm `40.95 /hr` · wall `356.2 s`)* | `48.09 /hr` *(warm `63.73 /hr` · wall `224.6 s`)* | **`56.97 /hr`** *(warm **`74.40 /hr`** · wall **`189.6 s`**)* | **`+18.5%`** ext · **`+16.7%`** warm · **`−15.6%`** wall (**`6.23×`** wall / **`5.13×`** bridged) |
+| **PD-L1, variable length‡** (`4×2`, `[65, 150]`, `w=1`) | `13.68 /hr` *(warm `15.32 /hr` · TTFD `345.9 s`)* | `20.91 /hr` *(warm `20.82 /hr` · TTFD `165.7 s`)* | `23.78 /hr` *(warm `23.62 /hr` · TTFD `144.5 s`)* | `32.52 /hr` *(warm `33.07 /hr` · TTFD `113.2 s`)* | **`41.07 /hr`** *(warm **`48.62 /hr`** · TTFD `125.7 s`)* | **`+26.3%`** ext · **`+47.0%`** warm‡ (**`3.00×`** direct / **`2.31×`** bridged) |
 
-*‡ Changing-length note (`seed=0`): `v1.0.7` drew binder lengths `[112, 127, 95, 85]`
-(mean `104.8 aa`), whereas `v2.0.0`–`v2.3.0`'s stratified scheduler visited
-`[76, 98, 119, 140]` (mean `108.3 aa`). \*On `v2.3.0` PD-L1, adaptive length padding
-adds `+12.1 s` to Trajectory 1 (`l76`, padded into the `208 aa` bucket) so later lengths
-reuse compiled shapes (Trajectory 3 `l119` dropped from `151.8 → 66.0 s`, though
-per-trajectory random seeds differ across arms), reducing total 4-trajectory wall time
-by `35.0 s` (`611.0 → 576.0 s`).*
+*\*CA2 `2×4` warm note: In `v2.6.0`, Trajectory 1's `tmol` relaxation drained completely in the background (`0.00 s` T1 wait vs. `6.21 s` in `v2.3.0`), cutting T1 from `250.1 → 233.4 s` (`−16.6 s` TTFD) and total 2-trajectory wall time by `−12.0 s` (`462.7 → 450.7 s`), while the overlapped drain slightly lengthened T2 (`207.2 → 211.9 s`, shifting the 1-trajectory warm rate from `17.38 → 16.99 /hr`).*
 
-*§ Host & driver provenance note: `v2.2.0` (`b9a4bec2`) and `v2.3.0` (`b2adc320`) ran
-paired back-to-back on an RTX PRO 6000 Workstation Edition 600 W host (`driver 580.126.09`,
-`AMD Ryzen Threadripper 9960X`; `77` benign `sc-rs` no-dot warnings on occasional
-non-contacting filter-bypassed decoys). On an earlier RTX PRO 6000 Server host
-(`driver 580.105.08`), `v2.2.0` recorded `87.92 /hr` MPS (`66.72 /hr`
-non-MPS) because cold `tmol` startup was ~10 s faster than on the Workstation Edition host (`16.4` vs.
-`26.5 s`); on a separate Server host running driver `620.70.10` (`+17.2 s`
-cold `tmol` startup), same-host paired testing still confirmed `7/7` `v2.3.0` wins over
-`v2.2.0` (`+1.7%` to `+10.9%` ext, up to `+14.8%` warm).*
+*‡ Changing-length note (`seed=0`, unmatched `paired=false`): `v1.0.7` drew binder lengths
+`[112, 127, 95, 85]` (mean `104.8 aa`), `v2.0.0`–`v2.3.0`'s stratified scheduler visited
+`[76, 98, 119, 140]` (mean `108.3 aa`, greedy tries `[1, 1, 2, 2]`), and `v2.5.0`–`v2.6.0`'s
+uniform sampling drew `[112, 67, 110, 123]` (mean `103.0 aa`, `−4.85%` shorter mean length,
+greedy tries `[2, 1, 2, 2]`), causing the frozen harness to mark `pdl1_varlen` unmatched
+(`rc=6`) even though both processes exited `0` with `0` errors. Alongside that workload
+difference, non-design stages dropped sharply (`mpnn_gen` `53.7×`, `af2_monomer` `5.35×`,
+`mpnn_score` `14.4×`, `mpnn_loop` `1.99×`), and the exact equal-length 8-attempt
+`v2.5.0 → v2.6.0` sweep below confirmed `−46.8 s` (`−6.0%`) cold and `−6.28 s` (`−1.2%`)
+warm-disk speedup.*
 
-## Improvements in `v2.3.0`
+*§ Host & driver provenance note: `v2.3.0` (`b2adc320`) and `v2.6.0` (`3e51aa63`) ran
+same-host on an RTX PRO 6000 Server 600 W host (`driver 580.178.04`, `AMD EPYC 9B45`).
+Phase 0 canary GPU and `tmol` probes matched the Epoch-1 `driver 580.105.08` reference
+within `1.4–6.7%`, while estimated net XLA compilation time was `38.0–40.8%` lower
+(`37.5` vs. `62.3 s`, triggering a fast-side `red` compile canary) without isolating
+driver vs. CPU contributions. That faster host lifted both arms relative to the earlier
+`driver 580.126.09` Workstation Edition anchor (`v2.3.0` MPS `87.22 /hr`, non-MPS
+`68.18 /hr`). The "bridged" column multiplies the earlier `v2.3.0` WS rates by each
+campaign's same-host `v2.6.0 / v2.3.0` ratio so `v2.3.0 → v2.6.0` progress is directly
+comparable to prior releases.*
+
+## Improvements in `v2.6.0`
+
+Wave 4 focused on the remaining post-design bottlenecks—foreground CPU scoring & DSSP,
+`tmol` relaxation wait time, and variable-length ProteinMPNN / monomer validation
+compilation—while respecting every user-selected relaxation backend and keeping GPU
+memory limits unchanged (peak NVML VRAM within `+0.33 GiB` across all paired campaigns,
+`0` OOMs; peak host RSS fell `−232 MiB` on cold PD-L1 and `−308 MiB` on Ubiquitin ABBA
+mean, while CA2 `2×4` rose `+1,012 MiB`). Verification confirmed strong numerical and
+operational parity across all promoted changes: bit-exact DSSP agreement against stock
+BioPython (`0/41` mismatches on live Linux `mkdssp`), exact `float32` sequential RMSD
+threshold rounding (`0/10,000` mismatches including boundary fixtures `3.51` and `6.01` Å),
+identical `tmol` energies when rescoring the same structure (`max |ΔdG| = 0.000000`;
+coalesced batched relaxation showed normal FP32 relaxation variance of `0.233 REU` mean /
+`3.16 REU` max per-pose), `16/16` exact autoregressive MPNN sequence parity under
+partitionable Threefry PRNG, and `100%` strict FIFO CSV ordering and exact design names
+across all E2E runs.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_v26_optimizations_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_v26_optimizations_light.svg" />
+  <img src="figures/freebindcraft_v26_optimizations_light.svg" width="100%" alt="FreeBindCraft v2.6.0 breakdown: Ubiquitin 3x10 foreground stage timings including broken-axis v1.0.7 baseline showing a 49.0% drop in validation and scoring wait time (88.7 to 45.3 s, 1.96x), six workload-matched paired v2.3.0 to v2.6.0 campaigns plus an unmatched PD-L1 observation on driver 580.178.04 alongside an equal-work v2.5.0 to v2.6.0 verification inset, and sub-stage breakdown showing 13.0x faster CPU scoring, 13.2x faster MPNN generation, and 43.1% lower async tmol wait." />
+</picture>
+
+### Same-host `v2.3.0 → v2.6.0` campaigns (6 matched paired + 1 PD-L1‡; RTX PRO 6000 Server 600 W, driver `580.178.04`)
+
+| Campaign (work) | `v2.3.0` wall / warm | `v2.6.0` wall / warm | Speedup (ext / warm) | Observed timing shift |
+| --- | ---: | ---: | :---: | :--- |
+| **Ubiquitin, empty cache** (`3×10`) | `240.7 s` / `57.4 /hr` | **`189.7 s`** / **`73.8 /hr`** | **`+26.9%`** / **`+28.6%`** | Legacy empty-cache (`189.7 s`) and traj-cache (`189.6 s`) presets converge (both always-on resident); `mpnn_score` **`−92.9%`**, `af2_monomer` **`−55.7%`**, `tmol` wait **`−38.3%`** |
+| **PD-L1, 4-length sweep‡** (`4×2`, unmatched) | `442.8 s` / `33.1 /hr` | **`350.6 s`** / **`48.6 /hr`** | **`+26.3%`** / **`+47.0%`** | Unmatched uniform lengths/tries‡; `mpnn_gen` **`53.7×`**, `af2_monomer` **`5.35×`**, `mpnn_score` **`14.4×`**, `mpnn_loop` **`−49.6%`** |
+| **Ubiquitin, traj-cache** (`3×10`) | `224.6 s` / `63.7 /hr` | **`189.6 s`** / **`74.4 /hr`** | **`+18.5%`** / **`+16.7%`** | `mpnn_loop` `88.7 → 45.3 s` (**`−49.0%`**, **`1.96×`**): `tmol` wait `43.8 → 24.9 s` (`−43.1%`), `mpnn_score` `18.6 → 1.4 s` (**`13.0×`**), `mpnn_gen` **`13.2×`** |
+| **Ubiquitin, fresh restart** (`1×10`) | `79.7 s` *(TTFD `77.0 s`)* | **`69.7 s`** *(TTFD **`66.9 s`**)* | **`+14.4%`** *(`−13.1%` TTFD)* | `mpnn_loop` `32.1 → 20.0 s` (`−37.8%`), `mpnn_score` **`−92.6%`** (`24/24` XLA cache hits) |
+| **Ubiquitin, non-MPS `w=2`** (`6×4`) | `279.5 s` (`77.3 /hr`) | **`266.5 s`** (**`81.1 /hr`**) | **`+4.9%`** | Solo `w=1` non-MPS jumped `284.6 → 258.6 s` (**`83.5 /hr`** ext, **`102.0 /hr`** warm — faster than `w=2` on short runs!) |
+| **Ubiquitin, CUDA MPS `w=3`** (`6×4`) | `209.3 s` (`103.2 /hr`) | **`202.5 s`** (**`106.7 /hr`**) | **`+3.4%`** | **`7.49×`** direct / **`6.33×`** bridged vs. `v1.0.7`; solo `w=1` under MPS `327.5 → 300.4 s` (`+9.0%` from faster CPU scoring & MPNN) |
+| **CA2 Medium** (`2×4`, `406 aa`) | `462.7 s` / `17.38 /hr` | **`450.7 s`** / `16.99 /hr`\* | **`+2.7%`** *(`−6.6%` TTFD)* | `mpnn_loop` `−31.9%` (`mpnn_score` `−91.5%`, T1 `tmol` wait **`0.00 s`**); AF2 design dominates (`86.2%`) at `406 aa` |
+
+### Equal-work `v2.5.0 → v2.6.0` paired verification (RTX PRO 6000 Server 600 W, exact matched lengths & seeds)
+
+To isolate Wave 4 cleanly from `v2.5.0`'s uniform length-sampling change and verify
+`JAX_PLATFORMS=cuda` (zero CPU backend) residency, `v2.5.0` (`1b3278b7`) and `v2.6.0`
+(`3e51aa63` / `ea51ccf`) were compared back-to-back on identical seeds and binder lengths:
+
+| Workload (exact matched lengths & seeds) | `v2.5.0` (`1b3278b7`) | `v2.6.0` | Observed delta | Notes & parity |
+| --- | ---: | ---: | :---: | :--- |
+| **Ubiquitin `3×10` ABBA** (warm XLA, 2 reps) | `201.8 s` *(warm `62.2 /hr`, T2 `57.2 s`)* | **`163.9 s`** *(warm **`74.5 /hr`**, T2 **`44.8 s`**)* | **`1.23×`** wall · **`+19.8%`** warm · **`1.28×`** T2 | `mpnn_score` **`8.7×`**, `tmol` wait `−38.0%`, RSS **`−308 MiB`**; `COALESCE=0` clamp: `188.2 s` (**`1.07×`**, `0` regression) |
+| **PD-L1 8-attempt varlen** (`[65–140]`, cold, `JAX_PLATFORMS=cuda`) | `776.9 s` *(warm `41.7 /hr`, `5/8` mono hits)* | **`730.1 s`** *(warm **`44.3 /hr`**, **`8/8`** mono hits)* | **`−46.8 s`** (`1.064×`) · **`+6.3%`** warm | `mpnn_gen` **`38.8×`**, `af2_monomer` **`3.01×`**, `mpnn_score` **`8.0×`**, RSS **`−232 MiB`**, `0` LRU evictions |
+| **PD-L1 8-attempt varlen** (warm-disk restart, `JAX_PLATFORMS=cuda`) | `509.3 s` | **`503.0 s`** | **`−6.3 s`** (`−1.2%`) | `221 → 221` XLA cache files (`0` net new files), `0` LRU evictions, RSS `−218 MiB` |
+| **CA2 `2×4`** (`406 aa`, warm XLA) | `423.2 s` *(T1 `214.2 s`)* | **`417.2 s`** *(T1 **`203.3 s`**)* | **`−6.0 s`** (`1.014×`) · T1 **`1.053×`** | T1 `tmol` wait **`0.00 s`** (was `7.00 s`), `mpnn_score` **`6.3×`**, `100%` FIFO CSV & exact design names (RSS `+1,012 MiB`) |
+
+<a id="improvements-in-v230"></a>
+<details>
+<summary>Previous release: Improvements in v2.3.0 (v2.2.0 → v2.3.0 paired WS driver 580.126.09 & 16–48 GB capacity calibration)</summary>
 
 Scoped verification checks on commit `b2adc320` (and in-memory `tmol` parity checks) confirmed
 tight numerical agreement within each tested mode: unpadded FP32 dead-dropout pruning
@@ -146,16 +212,20 @@ In paired validation microbenchmarks, **NVIDIA L40S** improved **`−11.4%`**
 (`640 aa`) — **`0.9–17.0%`** across all four tested lengths (**`4.3–17.0%`** on
 8-aligned lengths).
 
-## Live GPU capacity and cliff behavior (`v1.0.7` stock AF2 vs. `v2.3.0`)
+</details>
 
-Each complex length ran in an isolated fresh subprocess under `v2.3.0`'s shipping
-production `--gpu-memory-cap 0.85` + `tmol` JAX memory budget (`0.739` on RTX 4090,
-`0.786` on L40S, `0.819` on RTX PRO 6000), comparing stock `v1.0.7` AlphaFold2 kernels
+## Live GPU capacity and cliff behavior (`v1.0.7` stock AF2 vs. `v2.3–v2.6`)
+
+GPU memory and unchunked complex-size limits are unchanged in `v2.6.0` (verified within
+`+0.33 GiB` NVML peak VRAM across all paired RTX PRO 6000 campaigns). Each complex length
+below ran in an isolated fresh subprocess under `v2.3.0`'s shipping production
+`--gpu-memory-cap 0.85` + `tmol` JAX memory budget (`0.739` on RTX 4090, `0.786` on L40S,
+`0.819` on RTX PRO 6000), comparing stock `v1.0.7` AlphaFold2 kernels
 (`v2.0.0 --no-fast-kernels`, executing the identical stock ColabDesign AF2 graph and
 `subbatch_size=4` cliff above `384 aa`) directly against `v2.3.0` (`b2adc320`) on the
 same physical GPU:
 
-| Physical GPU | `v1.0.7` fast cap† (stock OOM) | `v2.3.0` unchunked cap | `v2.3.0` production max | Gain vs. `v1.0.7` fast cap | Same-GPU `v1.0.7` vs. `v2.3.0` comparison (`JAX live peak` · `warm grad step`) |
+| Physical GPU | `v1.0.7` fast cap† (stock OOM) | `v2.3–v2.6` unchunked cap | `v2.3–v2.6` production max | Gain vs. `v1.0.7` fast cap | Same-GPU `v1.0.7` vs. `v2.3–v2.6` comparison (`JAX live peak` · `warm grad step`) |
 | --- | ---: | ---: | ---: | :---: | :--- |
 | **RTX A4000 · 16 GB** | `384 aa` | **`448 aa`** | **`448 aa`** *(staged)* | **`+17%`** | `448 aa` staged calibration: `7.50 GiB` isolated / `9.48 GiB` full-process (`0` OOMs) |
 | **RTX 4090 · 24 GB** | `384 aa` (`OOM @ 617`) | **`640 aa`** | **`640 aa`** (`OOM @ 768`) | **`+67%`** | `512 aa`: `16.62 → 9.39 GiB` (**`−43%`**), `9.80 → 3.76 s` (**`2.61×`**); `640 aa`: `13.59 GiB`, `6.16 s` (unchunked) |
