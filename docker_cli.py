@@ -250,7 +250,7 @@ def main() -> None:
         animations_on = yes_no("Enable saving animations?", default_yes=False)
         print("\nScoring/relaxation backend:")
         print("1. pyrosetta (Rosetta FastRelax & InterfaceAnalyzer)")
-        print("2. openmm (OpenMM + FASPR + Biopython/FreeSASA/sc-rs)")
+        print("2. openmm (FASPR + GPU Amber99SB omm-cuda on Linux NVIDIA GPUs, or legacy OpenMM + FASPR; Biopython/FreeSASA/sc-rs scoring)")
         print("3. tmol (PyTorch/tmol FastRelax & scoring + OpenMM/Biopython/sc-rs fallbacks)")
         backend_choice = input_with_default("Choose backend (press Enter for 3/tmol):", "3").strip().lower()
         backend_map = {
@@ -264,7 +264,7 @@ def main() -> None:
         print("\nRanking method for final designs:")
         print("1. i_pTM (interface predicted TM-score)")
         print("2. ipSAE (interface predicted Structural Alignment Error)")
-        print("3. mol1 (Mol-1 co-folding interface ipTM + pose-RMSD gate; requires cf-af3 in container)")
+        print("3. mol1 (Mol-1 co-folding: compares all filter-passing variants per backbone and keeps top designs; requires cf-af3 in container)")
         rank_choice = input_with_default("Choose ranking method (press Enter for i_pTM):", "").strip().lower()
         rank_by_metric = {
             '1': 'i_pTM', 'i_ptm': 'i_pTM',
@@ -291,6 +291,8 @@ def main() -> None:
         print(f"Animations: {'On' if animations_on else 'Off'}")
         print(f"Backend: {selected_backend}")
         print(f"Ranking Method: {rank_by_metric}")
+        if rank_by_metric == 'mol1':
+            print("Mol-1 Selection: compare all filter-passing variants per backbone and keep top designs")
 
         if yes_no("Proceed with these settings?", default_yes=True):
             # Materialize target settings JSON

@@ -17,12 +17,17 @@ The legacy CUDA selection flag is accepted for compatibility. Pip installs the p
 For an image build without a visible GPU, `--skip-gpu-check` skips the hardware check.
 Run the full verifier on a GPU host after deployment.
 
-When `nvcc` is present on the host, the Linux installer also compiles the optional native
-CUDA Amber relax helper (`third_party/omm_relax/bin/omm-relax`, used by
-`--relax-backend omm-cuda` and `--trajectory-relax-backend omm-cuda`). If `nvcc` is absent
-during install, the standard `tmol` and OpenMM backends install normally, and FreeBindCraft
-will compile `omm-relax` automatically on first `omm-cuda` use whenever `nvcc` becomes
-available (set `BINDCRAFT_OMM_RELAX_AUTO_BUILD=0` to disable on-demand compilation). The
+When `nvcc` is present on the host, the Linux installer also compiles the native CUDA Amber
+relax helper (`third_party/omm_relax/bin/omm-relax`). Paired with mandatory `FASPR`
+side-chain repacking (`functions/FASPR` + `functions/dun2010bbdep.bin`), `--backend openmm`
+now uses this `omm-cuda` pathway automatically on supported `x86_64` Linux NVIDIA GPUs (with
+`--relax-backend legacy` to force the previous Python OpenMM `ff14SB + OBC2 + FASPR`
+protocol), and it can also be requested explicitly via `--relax-backend omm-cuda` or
+`--trajectory-relax-backend omm-cuda`. A prebuilt `omm-relax` binary works without `nvcc`;
+if neither a compatible `omm-relax` binary (or `nvcc` to build it) nor a host-compatible
+`FASPR` binary is available, `--backend openmm` falls back automatically to legacy Python
+OpenMM, and FreeBindCraft will compile `omm-relax` automatically on first use whenever `nvcc`
+becomes available (set `BINDCRAFT_OMM_RELAX_AUTO_BUILD=0` to disable on-demand compilation). The
 Docker image pre-builds a portable multi-architecture `omm-relax` binary during image build.
 
 ### Kernels and the compilation cache

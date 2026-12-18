@@ -283,38 +283,28 @@ class TestW4ScoringCpuCleanup(unittest.TestCase):
         rmsd_after = bpu.biopython_unaligned_rmsd(str(ref_pdb), str(mov_pdb), "B", "B")
         self.assertLess(rmsd_after, 0.05)
 
-    def test_dssp_binary_identity_caches_digest_and_invalidates_on_replace(self):
+    def test_dssp_binary_identity_uses_stat_key_and_invalidates_on_replace(self):
         fake_bin = self.tmp_path / "mkdssp_fake"
         fake_bin.write_bytes(b"#!/bin/sh\n# v1 payload 0000\nexit 0\n")
         os.chmod(fake_bin, 0o755)
 
         bpu.clear_dssp_cache()
-        real_sha256 = bpu.hashlib.sha256
-        hash_calls = {"count": 0}
+        id1 = bpu._dssp_binary_identity(str(fake_bin))
+        self.assertEqual(len(id1), 6)  # (realpath, dev, ino, size, mtime_ns, ctime_ns)
+        for _ in range(10):
+            self.assertEqual(bpu._dssp_binary_identity(str(fake_bin)), id1)
 
-        def counting_sha256(*args, **kwargs):
-            hash_calls["count"] += 1
-            return real_sha256(*args, **kwargs)
+        # Replace binary with identical size & preserved mtime -> inode/ctime changes -> invalidates!
+        st1 = os.stat(fake_bin)
+        rep = self.tmp_path / "mkdssp_fake.new"
+        rep.write_bytes(b"#!/bin/sh\n# v2 payload 1111\nexit 0\n")
+        self.assertEqual(rep.stat().st_size, st1.st_size)
+        os.chmod(rep, 0o755)
+        os.utime(rep, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+        os.replace(rep, fake_bin)
 
-        with patch.object(bpu.hashlib, "sha256", side_effect=counting_sha256):
-            id1 = bpu._dssp_binary_identity(str(fake_bin))
-            for _ in range(10):
-                self.assertEqual(bpu._dssp_binary_identity(str(fake_bin)), id1)
-            # Executable must only be hashed ONCE across 11 calls!
-            self.assertEqual(hash_calls["count"], 1)
-
-            # Replace binary with identical size & preserved mtime -> inode/ctime changes -> must re-hash!
-            st1 = os.stat(fake_bin)
-            rep = self.tmp_path / "mkdssp_fake.new"
-            rep.write_bytes(b"#!/bin/sh\n# v2 payload 1111\nexit 0\n")
-            self.assertEqual(rep.stat().st_size, st1.st_size)
-            os.chmod(rep, 0o755)
-            os.utime(rep, ns=(st1.st_atime_ns, st1.st_mtime_ns))
-            os.replace(rep, fake_bin)
-
-            id2 = bpu._dssp_binary_identity(str(fake_bin))
-            self.assertNotEqual(id1, id2)
-            self.assertEqual(hash_calls["count"], 2)
+        id2 = bpu._dssp_binary_identity(str(fake_bin))
+        self.assertNotEqual(id1, id2)
 
     def test_fast_dssp_map_and_version_caching_skip_pdbparser(self):
         c1 = _make_complex_from_ubq(self.tmp_path / "dssp_fast.pdb", shift=(5.0, 0.0, 0.0), binder_len=5)

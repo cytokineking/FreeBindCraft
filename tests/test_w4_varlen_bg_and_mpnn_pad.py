@@ -361,7 +361,7 @@ class TestW4MpnnAutoPaddingAndBgPrecompile(unittest.TestCase):
 
             # 3) Single-pass precompile_af_model_fn also lowers strictly with ShapeDtypeStruct args
             ok = runtime_lifecycle.precompile_af_model_fn(
-                fake_val_model, role="fn", blocking=True, record_marker=False, cdu_mod=cdu
+                fake_val_model, role="fn", blocking=True, cdu_mod=cdu
             )
             self.assertTrue(ok)
             self.assertEqual(len(lower_received), 1)

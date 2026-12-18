@@ -133,7 +133,7 @@ def _reference_compute_atomic_sasa(
         dist2 = np.sum(d_vec * d_vec, axis=-1)
         reach = rq + occ_radii_p
         nbrs = (dist2 > 1e-10) & (dist2 < (reach * reach))
-        full_area = 4.0 * np.pi * rq * rq
+        full_area = 4.0 * np.pi * (rq ** 2)
         if not np.any(nbrs):
             out[idx] = full_area
             continue
@@ -231,37 +231,37 @@ class VectorizedSasaAndBatchScoringParityTests(unittest.TestCase):
 
         tmol_worker = _load_tmol_worker()
 
-        # Verify dead duplicate helper was eliminated in favor of a single canonical SASA engine.
+        # Verify dead scalar/duplicate helpers were eliminated in favor of the vectorized SASA engine.
         self.assertFalse(hasattr(tmol_worker, "_sphere_area_from_patches"))
+        self.assertFalse(hasattr(tmol_worker, "_sphere_area"))
 
-        # 1. Adversarial exact-radius boundary test: place a neighbor so specific sphere points
+        # 1. Adversarial exact-radius boundary test: place neighbors so specific sphere points
         # sit at exact Euclidean distance == nr (testing <=1e-10 exact boundary disambiguation).
         rng = np.random.default_rng(12345)
         q_mat, _ = np.linalg.qr(rng.normal(size=(3, 3)))
         if np.linalg.det(q_mat) < 0:
             q_mat[:, 0] = -q_mat[:, 0]
         qc = np.array([12.34, -5.67, 8.91], dtype=np.float64)
+        probe = 1.1
         rq = 2.65
         nr = 2.80
-        full_area = 4.0 * np.pi * rq * rq
-        for sphere in (tmol_worker._SASA_SPHERE_COARSE, tmol_worker._SASA_SPHERE_FINE):
-            pts = qc + rq * (sphere @ q_mat.T)
-            nc_list = []
-            for p_idx in (0, 17, 73, sphere.shape[0] - 1):
-                dir_v = rng.normal(size=3)
-                dir_v /= np.linalg.norm(dir_v)
-                nc_list.append(pts[p_idx] + nr * dir_v)
-            for _ in range(8):
-                dir_v = rng.normal(size=3)
-                dir_v /= np.linalg.norm(dir_v)
-                nc_list.append(qc + rng.uniform(2.0, 4.2) * dir_v)
-            nc = np.asarray(nc_list, dtype=np.float64)
-            nr2 = np.full(nc.shape[0], nr * nr, dtype=np.float64)
-            order = np.argsort(np.sum((nc - qc) ** 2, axis=-1))
-
-            ref = _reference_sphere_area(qc, rq, q_mat, sphere, nc, nr2, order, full_area)
-            vec = tmol_worker._sphere_area(qc, rq, q_mat, sphere, nc, nr2, order, full_area)
-            self.assertEqual(vec, ref, f"sphere n={sphere.shape[0]}: vec={vec} ref={ref}")
+        sphere = tmol_worker._SASA_SPHERE_FINE
+        pts = qc + rq * (sphere @ q_mat.T)
+        nc_list = []
+        for p_idx in (0, 17, 73, sphere.shape[0] - 1):
+            dir_v = rng.normal(size=3)
+            dir_v /= np.linalg.norm(dir_v)
+            nc_list.append(pts[p_idx] + nr * dir_v)
+        for _ in range(8):
+            dir_v = rng.normal(size=3)
+            dir_v /= np.linalg.norm(dir_v)
+            nc_list.append(qc + rng.uniform(2.0, 4.2) * dir_v)
+        coords_b = np.vstack([qc[None, :], np.asarray(nc_list, dtype=np.float64)])
+        radii_b = np.concatenate([[rq - probe], np.full(len(nc_list), nr - probe, dtype=np.float64)])
+        frames_b = np.broadcast_to(q_mat, (coords_b.shape[0], 3, 3)).copy()
+        ref_b = _reference_compute_atomic_sasa([0], coords_b, radii_b, probe_radius=probe, frames=frames_b)[0]
+        vec_b = tmol_worker._compute_atomic_sasa([0], coords_b, radii_b, probe_radius=probe, frames=frames_b)[0]
+        self.assertEqual(vec_b, ref_b, f"exact boundary mismatch: vec={vec_b} ref={ref_b}")
 
         # 2. Real PDL1 complex: verify every polar atom SASA matches reference bit-for-bit,
         # including under tiny scratch budget that forces adaptive pair-count sub-chunking.
@@ -378,16 +378,11 @@ class VectorizedSasaAndBatchScoringParityTests(unittest.TestCase):
 
         coords = np.array([[0.0, 0.0, 0.0], nc], dtype=np.float64)
         radii = np.array([rq - probe, r0_occ], dtype=np.float64)
-        full_area = 4.0 * np.pi * rq * rq
+        full_area = 4.0 * np.pi * (rq ** 2)
 
         ref = _reference_compute_atomic_sasa([0], coords, radii, probe_radius=probe)[0]
         got_batch = tmol_worker._compute_atomic_sasa([0], coords, radii, probe_radius=probe)[0]
-        got_sphere = tmol_worker._sphere_area(
-            coords[0], rq, np.eye(3, dtype=np.float64), sphere,
-            coords[1:2], np.array([nr2], dtype=np.float64), np.array([0]), full_area,
-        )
         self.assertEqual(got_batch, ref)
-        self.assertEqual(got_sphere, ref)
         self.assertAlmostEqual(ref, full_area / 8192.0, places=12)
         self.assertLess(got_batch, 0.01)
 

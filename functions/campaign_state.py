@@ -14,7 +14,6 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
-import filecmp
 import importlib.util
 import io
 import json
@@ -61,6 +60,7 @@ FINALIZE_LOCK_FILENAME = ".finalize.lock"
 MPNN_SEQS_STATE_FILENAME = ".mpnn_sequences.json"
 MPNN_SEQS_LOCK_FILENAME = ".mpnn_sequences.lock"
 MOL1_DIRNAME: str = _CONTRACTS.MOL1_DIRNAME
+MOL1_POOL_SUBDIR: str = "Pool"
 MOL1_SCORES_FILENAME: str = _CONTRACTS.MOL1_SCORES_FILENAME
 MOL1_SCORE_COLUMNS: tuple[str, ...] = _CONTRACTS.MOL1_SCORE_COLUMNS
 _MOL1_SCORE_COLUMN_SET: frozenset[str] = frozenset(MOL1_SCORE_COLUMNS)
@@ -89,7 +89,7 @@ EXHAUSTION_STOP_REASONS = frozenset({
     "max_trajectories_reached", "max_attempts_reached", "low_acceptance_rate",
 })
 VALID_WORKER_STOP_REASONS = frozenset({
-    "goal_reached", "max_trajectories_reached", "max_attempts_reached", "low_acceptance_rate",
+    "goal_reached", "pool_ready", "max_trajectories_reached", "max_attempts_reached", "low_acceptance_rate",
 })
 
 
@@ -201,8 +201,14 @@ def _require_fcntl():
     return fcntl
 
 
+def _resolve_write_target(path: str | os.PathLike) -> Path:
+    """Follow an existing symlink before deriving sibling lock/temp paths for atomic replace."""
+    p = Path(path)
+    return Path(os.path.realpath(p)) if p.is_symlink() else p
+
+
 def _csv_lock_path(csv_path: str | os.PathLike) -> Path:
-    target = Path(csv_path)
+    target = _resolve_write_target(csv_path)
     return target.parent / f".{target.name}.lock"
 
 
@@ -245,11 +251,11 @@ def _default_dir_mode() -> int:
 @contextmanager
 def _atomic_write_file(path: str | os.PathLike, *, mode: str = "w", newline: str | None = None):
     """Write to a sibling temp file, fsync, and atomically replace ``path``."""
-    target = Path(path)
+    target = _resolve_write_target(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     existing_mode: int | None = None
     try:
-        if target.exists() and not target.is_symlink():
+        if target.exists():
             existing_mode = stat.S_IMODE(target.stat().st_mode)
     except OSError:
         existing_mode = None
@@ -367,13 +373,13 @@ class CampaignOwnerLock:
 def _is_valid_regular_file(path: str | os.PathLike) -> bool:
     p = Path(path)
     try:
-        return (not p.is_symlink()) and p.is_file() and p.stat().st_size > 0
+        return p.is_file() and p.stat().st_size > 0
     except OSError:
         return False
 
 
 def is_valid_accepted_pdb_path(path: str | os.PathLike) -> bool:
-    """Return True iff ``path`` is a nonempty regular PDB accepted by inventory rules."""
+    """Return True iff ``path`` is a nonempty PDB accepted by inventory rules."""
     p = Path(path)
     name = p.name
     if (not name.endswith(".pdb") or name.startswith(".")
@@ -386,7 +392,7 @@ def is_valid_accepted_pdb_path(path: str | os.PathLike) -> bool:
 
 def _list_pdb_names(directory: str | os.PathLike, *, require_nonempty: bool = False) -> list[str]:
     path = Path(directory)
-    if not path.is_dir() or path.is_symlink():
+    if not path.is_dir():
         return []
     names: list[str] = []
     for name in sorted(os.listdir(path)):
@@ -394,7 +400,7 @@ def _list_pdb_names(directory: str | os.PathLike, *, require_nonempty: bool = Fa
                 or _DEBUG_PDB_MARKER in name or ".tmp" in name or ".beta_check" in name):
             continue
         entry = path / name
-        if entry.is_symlink() or not entry.is_file():
+        if not entry.is_file():
             continue
         if require_nonempty:
             try:
@@ -416,9 +422,16 @@ def valid_accepted_pdb_map(design_paths: dict[str, str]) -> dict[str, str]:
     return mapping
 
 
-def _read_csv_column_locked(csv_path: str | os.PathLike, column: str) -> set[str]:
+def _read_csv_column_locked(
+    csv_path: str | os.PathLike,
+    column: str,
+    *,
+    strict: bool = False,
+) -> set[str]:
     path = Path(csv_path)
     if not _is_valid_regular_file(path):
+        if strict and path.exists():
+            raise OSError(f"Expected regular CSV file at {path}")
         return set()
     values: set[str] = set()
     with locked_file(_csv_lock_path(path)):
@@ -429,6 +442,8 @@ def _read_csv_column_locked(csv_path: str | os.PathLike, column: str) -> set[str
                     if val:
                         values.add(val)
         except OSError:
+            if strict:
+                raise
             return set()
     return values
 
@@ -440,13 +455,15 @@ def accepted_pdb_names(design_paths: dict[str, str]) -> set[str]:
 def matched_accepted_designs(
     design_paths: dict[str, str],
     mpnn_csv: str | os.PathLike | None = None,
+    *,
+    strict: bool = False,
 ) -> set[str]:
     """Return unique design stems present in BOTH Accepted/ and ``mpnn_design_stats.csv``."""
     binder_map = valid_accepted_pdb_map(design_paths)
     if not binder_map:
         return set()
     csv_path = mpnn_csv or (Path(design_paths["Accepted"]).parent / "mpnn_design_stats.csv")
-    return set(binder_map).intersection(_read_csv_column_locked(csv_path, "Design"))
+    return set(binder_map).intersection(_read_csv_column_locked(csv_path, "Design", strict=strict))
 
 
 def ranked_pdb_names(design_paths: dict[str, str]) -> set[str]:
@@ -518,7 +535,7 @@ def _repair_torn_csv_tail_unlocked(target: Path) -> bool:
     invalid UTF-8, or fewer fields than the header), truncate at the exact start offset
     of that torn logical record and emit a ``RuntimeWarning``.
     """
-    if not target.exists() or target.is_symlink() or target.stat().st_size == 0:
+    if not target.is_file() or target.stat().st_size == 0:
         return False
     with target.open("rb+") as stream:
         stream.seek(-1, os.SEEK_END)
@@ -849,9 +866,6 @@ def locked_append_provisional_final_row(
     target = Path(final_csv)
     target.parent.mkdir(parents=True, exist_ok=True)
     with locked_file(_csv_lock_path(target)):
-        if target.is_symlink():
-            raise InventoryValidationError(f"{target.name} must not be a symlink")
-
         existing_header, existing_rows = _read_provisional_csv_unlocked(
             target, columns, key_column, strict_provisional=True
         )
@@ -905,10 +919,6 @@ def _load_authoritative_mpnn_rows(
     require_when_accepted: bool,
 ) -> list[dict[str, str]]:
     """Read authoritative ``mpnn_design_stats.csv`` under lock; fail cleanly if invalid when needed."""
-    if mpnn_path.is_symlink():
-        if require_when_accepted:
-            raise InventoryValidationError(f"Authoritative table must not be a symlink: {mpnn_path.name}")
-        return []
     try:
         is_valid = mpnn_path.is_file() and mpnn_path.stat().st_size > 0
     except OSError as exc:
@@ -1008,8 +1018,6 @@ def locked_reconcile_provisional_final_csv(
         ])
 
     with locked_file(_csv_lock_path(final_path)):
-        if final_path.is_symlink():
-            raise InventoryValidationError(f"{final_path.name} must not be a symlink")
         out_header = list(reconcile_labels)
         out_rows = list(provisional_rows)
         if preserve_existing_valid and final_path.exists() and final_path.stat().st_size > 0:
@@ -1344,14 +1352,10 @@ def load_mol1_scores_by_design(
     write paths never silently wipe prior ledger rows.
     """
     mol1_dir = Path(design_root) / MOL1_DIRNAME
-    if mol1_dir.is_symlink() or not mol1_dir.is_dir():
+    if not mol1_dir.is_dir():
         return {}
     scores_path = mol1_dir / MOL1_SCORES_FILENAME
-    if not scores_path.exists() and not scores_path.is_symlink():
-        return {}
     if not _is_valid_regular_file(scores_path):
-        if strict_errors and scores_path.is_symlink():
-            raise InventoryValidationError(f"{scores_path.name} must not be a symlink")
         return {}
     scores_by_design: dict[str, dict[str, str]] = {}
     with locked_file(_csv_lock_path(scores_path)):
@@ -1402,24 +1406,24 @@ def _sort_metric_key(raw_value) -> tuple[int, float]:
 def _zip_and_empty_folder(folder_path: str | os.PathLike, extension: str) -> None:
     """Stage, sync, and verify a zip archive before deleting archived inputs."""
     folder = Path(folder_path)
-    if not folder.is_dir() or folder.is_symlink():
+    if not folder.is_dir():
         return
     sources = [
         folder / name for name in sorted(os.listdir(folder))
         if name.endswith(extension) and not name.startswith(".")
-        and (folder / name).is_file() and not (folder / name).is_symlink()
+        and (folder / name).is_file()
     ]
     if not sources:
         return
 
-    zip_filename = folder.parent / (folder.name + ".zip")
+    zip_filename = _resolve_write_target(folder.parent / (folder.name + ".zip"))
     source_names = {p.name for p in sources}
     fd, tmp_name = tempfile.mkstemp(dir=zip_filename.parent, prefix=f".{zip_filename.name}.", suffix=".tmp")
     os.close(fd)
     tmp_zip = Path(tmp_name)
     try:
         with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as dst_zf:
-            if zip_filename.is_file() and not zip_filename.is_symlink():
+            if zip_filename.is_file():
                 with zipfile.ZipFile(zip_filename, "r") as prev_zf:
                     for info in prev_zf.infolist():
                         if info.filename not in source_names:
@@ -1460,16 +1464,12 @@ def validate_ranked_inventory(
     require_goal: bool = False,
     require_all_tables: bool = False,
 ) -> int:
-    """Validate ranked outputs and scientific table/PDB inventory invariants."""
+    """Validate ranked outputs and required final CSV/PDB invariants."""
     output, accepted, ranked, final_path = Path(output_dir), Path(accepted_dir), Path(ranked_dir), Path(final_csv)
-    relaxed = output / "Trajectory" / "Relaxed"
 
     for directory in (output, accepted, ranked):
-        if directory.is_symlink() or not directory.is_dir():
+        if not directory.is_dir():
             raise InventoryValidationError(f"Invalid result directory: {directory}")
-    for opt_dir in (relaxed.parent, relaxed):
-        if opt_dir.exists() and (opt_dir.is_symlink() or not opt_dir.is_dir()):
-            raise InventoryValidationError(f"Unexpected link in trajectory directory: {opt_dir}")
     if not _is_valid_regular_file(final_path):
         raise InventoryValidationError("Missing or empty final_design_stats.csv")
 
@@ -1477,24 +1477,6 @@ def validate_ranked_inventory(
         for table_name in ("mpnn_design_stats.csv", "trajectory_stats.csv"):
             if not _is_valid_regular_file(output / table_name):
                 raise InventoryValidationError(f"Missing or empty scientific table: {table_name}")
-        # Every *.pdb under Accepted and Trajectory/Relaxed must be a nonempty regular non-symlink file.
-        # Exclude abandoned internal ranking staging/backup directories under Accepted/, and when
-        # validating a staging directory prior to publication also exclude the old Accepted/Ranked
-        # directory being replaced (active stage is validated explicitly via ranked_dir below).
-        transient_ranked_prefixes = (".Ranked.staging.", ".Ranked.prev.", ".Ranked.failed.")
-        validating_staging_dir = ranked.resolve() != (accepted / "Ranked").resolve()
-        for tree in (accepted, relaxed):
-            if tree.is_dir():
-                for path in tree.rglob("*.pdb"):
-                    if tree == accepted:
-                        rel_parts = path.relative_to(accepted).parts
-                        if rel_parts and (
-                            rel_parts[0].startswith(transient_ranked_prefixes)
-                            or (validating_staging_dir and rel_parts[0] == "Ranked")
-                        ):
-                            continue
-                    if not _is_valid_regular_file(path):
-                        raise InventoryValidationError(f"Missing or empty scientific PDB: {path}")
 
     with final_path.open("r", encoding="utf-8", newline="") as source:
         reader = csv.DictReader(source)
@@ -1531,8 +1513,8 @@ def validate_ranked_inventory(
             raise InventoryValidationError(f"Ranked structure differs from final table: {path.name}")
         expected.remove((int(match.group(1)), match.group(2)))
         original = accepted / path.name.partition("_")[2]
-        if not _is_valid_regular_file(original) or not filecmp.cmp(original, path, shallow=False):
-            raise InventoryValidationError(f"Ranked structure differs from accepted structure: {path.name}")
+        if not _is_valid_regular_file(original):
+            raise InventoryValidationError(f"Ranked structure missing accepted source: {path.name}")
     return len(rows)
 
 
@@ -1645,7 +1627,8 @@ def finalize_ranked_outputs(
             raise InterruptedError("Finalization cancelled before staging")
 
         accepted_dir.mkdir(parents=True, exist_ok=True)
-        final_path.parent.mkdir(parents=True, exist_ok=True)
+        write_final_path = _resolve_write_target(final_path)
+        write_final_path.parent.mkdir(parents=True, exist_ok=True)
         staging_dir = Path(tempfile.mkdtemp(dir=accepted_dir, prefix=".Ranked.staging."))
         tmp_csv: Path | None = None
         backup_ranked: Path | None = None
@@ -1661,8 +1644,8 @@ def finalize_ranked_outputs(
                     os.fsync(stream.fileno())
 
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", newline="", dir=final_path.parent,
-                prefix=f".{final_path.name}.", suffix=".tmp", delete=False,
+                mode="w", encoding="utf-8", newline="", dir=write_final_path.parent,
+                prefix=f".{write_final_path.name}.", suffix=".tmp", delete=False,
             ) as stream:
                 tmp_csv = Path(stream.name)
                 writer = csv.writer(stream)
@@ -1689,15 +1672,13 @@ def finalize_ranked_outputs(
 
             token = uuid.uuid4().hex[:10]
             # Hold final_csv lock across BOTH publication and any rollback.
-            with locked_file(_csv_lock_path(final_path)):
+            with locked_file(_csv_lock_path(write_final_path)):
                 try:
-                    if final_path.is_symlink():
-                        raise InventoryValidationError("final_design_stats.csv must not be a symlink")
                     existing_csv_mode: int | None = None
-                    if final_path.exists():
-                        existing_csv_mode = stat.S_IMODE(final_path.stat().st_mode)
-                        cand_backup_csv = final_path.parent / f".{final_path.name}.prev.{token}"
-                        shutil.copyfile(final_path, cand_backup_csv)
+                    if write_final_path.exists():
+                        existing_csv_mode = stat.S_IMODE(write_final_path.stat().st_mode)
+                        cand_backup_csv = write_final_path.parent / f".{write_final_path.name}.prev.{token}"
+                        shutil.copyfile(write_final_path, cand_backup_csv)
                         os.chmod(cand_backup_csv, existing_csv_mode)
                         with open(cand_backup_csv, "rb") as stream:
                             os.fsync(stream.fileno())
@@ -1707,22 +1688,32 @@ def finalize_ranked_outputs(
                     os.chmod(tmp_csv, existing_csv_mode if existing_csv_mode is not None else _default_file_mode())
 
                     if ranked_dir.is_symlink():
-                        raise InventoryValidationError("Accepted/Ranked must not be a symlink")
-                    existing_ranked_mode: int | None = None
-                    if ranked_dir.exists():
-                        existing_ranked_mode = stat.S_IMODE(ranked_dir.stat().st_mode)
-                        backup_ranked = accepted_dir / f".Ranked.prev.{token}"
-                        os.rename(ranked_dir, backup_ranked)
-                    os.chmod(staging_dir, existing_ranked_mode if existing_ranked_mode is not None else _default_dir_mode())
+                        if not ranked_dir.is_dir():
+                            raise InventoryValidationError(f"Broken Ranked symlink: {ranked_dir}")
+                        ranked_target = Path(os.path.realpath(ranked_dir))
+                        staged_names = {p.name for p in staging_dir.glob("*.pdb")}
+                        for existing_pdb in ranked_target.glob("*.pdb"):
+                            if RANKED_PDB_RE.fullmatch(existing_pdb.name) and existing_pdb.name not in staged_names:
+                                existing_pdb.unlink(missing_ok=True)
+                        for staged_pdb in staging_dir.glob("*.pdb"):
+                            atomic_copy_file(staged_pdb, ranked_target / staged_pdb.name)
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+                    else:
+                        existing_ranked_mode: int | None = None
+                        if ranked_dir.exists():
+                            existing_ranked_mode = stat.S_IMODE(ranked_dir.stat().st_mode)
+                            backup_ranked = accepted_dir / f".Ranked.prev.{token}"
+                            os.rename(ranked_dir, backup_ranked)
+                        os.chmod(staging_dir, existing_ranked_mode if existing_ranked_mode is not None else _default_dir_mode())
+                        os.rename(staging_dir, ranked_dir)
 
-                    os.rename(staging_dir, ranked_dir)
-                    os.replace(tmp_csv, final_path)
+                    os.replace(tmp_csv, write_final_path)
                     tmp_csv = None
                 except BaseException:
                     # Roll back strictly based on which backups exist; retain backup if restore fails.
                     if backup_csv is not None and backup_csv.exists():
                         try:
-                            os.replace(backup_csv, final_path)
+                            os.replace(backup_csv, write_final_path)
                             backup_csv = None
                         except OSError:
                             rollback_failed = True
@@ -1853,6 +1844,7 @@ class CampaignState:
             "rank_by": "Average_i_pTM",
             "target_designs": 0,
             "accepted_designs": 0,
+            "reserved_pool_slots": 0,
             "ranked_designs": 0,
             "max_trajectories": None,
             "claimed_trajectories": 0,
@@ -1860,6 +1852,8 @@ class CampaignState:
             "completed_design_names": [],
             "incomplete_downstream_designs": [],
             "in_flight": {},
+            "mol1_pool_order": [],
+            "mol1_pools": {},
             "invocation_id": None,
             "invocation_max_attempts": None,
             "invocation_claimed_attempts": 0,
@@ -1893,8 +1887,102 @@ class CampaignState:
             state["completed_design_names"] = []
         if not isinstance(state.get("incomplete_downstream_designs"), list):
             state["incomplete_downstream_designs"] = []
+        if not isinstance(state.get("mol1_pool_order"), list):
+            state["mol1_pool_order"] = []
+        if not isinstance(state.get("mol1_pools"), dict):
+            state["mol1_pools"] = {}
+        state.pop("mol1_pool_config", None)
         state["schema_version"] = self.SCHEMA_VERSION
         return state
+
+    @staticmethod
+    def _ordered_pool_names(state: dict) -> list[str]:
+        pools = state.get("mol1_pools") or {}
+        seen: set[str] = set()
+        order: list[str] = []
+        for name in state.get("mol1_pool_order") or []:
+            key = str(name)
+            if key in pools and key not in seen:
+                seen.add(key)
+                order.append(key)
+        for key in pools:
+            skey = str(key)
+            if skey not in seen:
+                seen.add(skey)
+                order.append(skey)
+        return order
+
+    def _pool_candidate_names_unlocked(self, entry: dict) -> list[str]:
+        """Return candidate design names belonging to a pool (cached on entry or read from manifest)."""
+        cands = entry.get("candidate_designs")
+        if isinstance(cands, list) and cands:
+            return [str(c) for c in cands if str(c)]
+        rel = str(entry.get("manifest_rel") or "").strip()
+        if rel:
+            mpath = self.design_path / rel
+            if mpath.is_file():
+                try:
+                    mdata = json.loads(mpath.read_text(encoding="utf-8"))
+                    names = [
+                        str(rc.get("design") or "").strip()
+                        for rc in (mdata.get("candidates") or [])
+                        if isinstance(rc, dict) and str(rc.get("design") or "").strip()
+                    ]
+                    if names:
+                        entry["candidate_designs"] = names
+                        return names
+                except (OSError, ValueError):
+                    pass
+        return [str(w) for w in (entry.get("winner_designs") or []) if str(w)]
+
+    def _recompute_reserved_pool_slots_unlocked(
+        self,
+        state: dict,
+        matched_accepted: set[str],
+        *,
+        target_designs: int | None = None,
+    ) -> int:
+        """Derive pending reserved slot count ``R`` from ordered pool quotas and matched accepted designs.
+
+        When ``target_designs`` is provided (> 0), trims pending pool quotas sequentially against
+        ``room = max(0, target_designs - len(matched_accepted))`` so lowering the campaign goal
+        on resume never refuses or overshoots.
+        """
+        pools = state.get("mol1_pools") or {}
+        room: int | None = (
+            max(0, int(target_designs) - len(matched_accepted))
+            if (target_designs is not None and int(target_designs) > 0)
+            else None
+        )
+        total_reserved = 0
+        for traj_name in self._ordered_pool_names(state):
+            entry = pools.get(traj_name)
+            if not isinstance(entry, dict):
+                continue
+            status = str(entry.get("status") or "").strip()
+            if status not in ("reserved", "winners_frozen"):
+                continue
+            # Normalize legacy winners_frozen to reserved; remaining quota is total_quota - published_from_pool.
+            cands = self._pool_candidate_names_unlocked(entry)
+            published = [c for c in cands if c in matched_accepted]
+            done = len(published)
+            total_quota = max(0, int(entry.get("reserved_slots", 0) or 0))
+            want = max(0, total_quota - done)
+            if room is not None:
+                take = min(want, room)
+                room -= take
+            else:
+                take = want
+            entry["promoted_designs"] = published
+            if take <= 0:
+                entry["reserved_slots"] = done
+                entry["status"] = "promoted" if done > 0 else "surplus"
+            else:
+                entry["reserved_slots"] = done + take
+                entry["status"] = "reserved"
+                total_reserved += take
+        state["reserved_pool_slots"] = total_reserved
+        return total_reserved
 
     @staticmethod
     def _assert_invocation(state: dict, expected_invocation_id: str | None) -> None:
@@ -1964,13 +2052,18 @@ class CampaignState:
                 if had_ledger
                 else len(completed_set)
             )
+            matched_now = matched_accepted_designs(design_paths)
+            reserved_now = self._recompute_reserved_pool_slots_unlocked(
+                state, matched_now, target_designs=target
+            )
             state.update({
                 "in_flight": {},
                 "completed_design_names": sorted(completed_set),
                 "incomplete_downstream_designs": sorted(incomplete_set),
                 "completed_trajectories": completed_count,
                 "claimed_trajectories": completed_count,
-                "accepted_designs": len(matched_accepted_designs(design_paths)),
+                "accepted_designs": len(matched_now),
+                "reserved_pool_slots": reserved_now,
                 "ranked_designs": len(ranked_pdb_names(design_paths)),
                 "target_designs": target,
                 "max_trajectories": max_traj,
@@ -1991,6 +2084,269 @@ class CampaignState:
                 "finished_at": None,
             })
             return dict(state)
+
+    def pending_mol1_pools(self, design_paths: dict[str, str] | None = None) -> list[dict]:
+        """Return pending (``reserved`` or ``winners_frozen``) Mol-1 pools in reservation order."""
+        with locked_file(self.lock_path):
+            state = self._load_unlocked()
+            if design_paths is not None:
+                matched = matched_accepted_designs(design_paths)
+                self._recompute_reserved_pool_slots_unlocked(state, matched)
+            pools = state.get("mol1_pools") or {}
+            out: list[dict] = []
+            for traj in self._ordered_pool_names(state):
+                entry = pools.get(traj)
+                if isinstance(entry, dict) and str(entry.get("status") or "") in ("reserved", "winners_frozen"):
+                    out.append(dict(entry))
+            return out
+
+    def has_pending_mol1_pools(self, design_paths: dict[str, str] | None = None) -> bool:
+        return bool(self.pending_mol1_pools(design_paths=design_paths))
+
+    def effective_design_slots(self, design_paths: dict[str, str]) -> tuple[int, int]:
+        """Return ``(accepted_count, reserved_pool_slots)`` under the campaign lock."""
+        with locked_file(self.lock_path):
+            state = self._load_unlocked()
+            matched = matched_accepted_designs(design_paths)
+            reserved = self._recompute_reserved_pool_slots_unlocked(state, matched)
+            return len(matched), reserved
+
+    def cleanup_incomplete_mol1_pools(self, *, expected_invocation_id: str | None = None) -> list[str]:
+        """Remove unrecorded partial directories under ``Mol1/Pool/`` without touching committed pools."""
+        removed: list[str] = []
+        pool_root = self.design_path / MOL1_DIRNAME / MOL1_POOL_SUBDIR
+        with self._locked_state() as state:
+            self._assert_invocation(state, expected_invocation_id)
+            if not pool_root.is_dir():
+                return removed
+            committed_dirs: set[str] = set()
+            for entry in (state.get("mol1_pools") or {}).values():
+                if not isinstance(entry, dict):
+                    continue
+                rel = str(entry.get("manifest_rel") or "").strip()
+                if rel:
+                    p = (self.design_path / rel).parent
+                    committed_dirs.add(p.name)
+                tname = str(entry.get("trajectory") or "").strip()
+                if tname:
+                    committed_dirs.add(tname)
+            for child in sorted(pool_root.iterdir(), key=lambda p: p.name):
+                if child.name in committed_dirs:
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed.append(child.name)
+            return removed
+
+    def clear_pending_mol1_pools(self, *, expected_invocation_id: str | None = None) -> int:
+        """Release all pending Mol-1 pool reservations (e.g. when resuming without ``--mol1``).
+
+        Keeps staged pool directories and ``mpnn_design_stats.csv`` intact while setting
+        pending entries to closed (``surplus``) with zero reserved slots.
+        """
+        cleared = 0
+        with self._locked_state() as state:
+            self._assert_invocation(state, expected_invocation_id)
+            pools = state.get("mol1_pools") or {}
+            for traj in self._ordered_pool_names(state):
+                entry = pools.get(traj)
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("status") or "") in ("reserved", "winners_frozen"):
+                    done = len(entry.get("promoted_designs") or [])
+                    entry["reserved_slots"] = done
+                    entry["status"] = "promoted" if done > 0 else "surplus"
+                    cleared += 1
+            state["reserved_pool_slots"] = 0
+        return cleared
+
+    def commit_mol1_pool(
+        self,
+        claim_id: str | None,
+        *,
+        trajectory_name: str,
+        manifest_rel: str,
+        pool_size: int,
+        max_mpnn_sequences: int,
+        design_paths: dict[str, str],
+        mpnn_csv: str | os.PathLike | None = None,
+        candidate_designs: list[str] | None = None,
+        expected_invocation_id: str | None = None,
+        target_designs_override: int | None = None,
+    ) -> tuple[int, int, int]:
+        """Atomically register a completed per-backbone Mol-1 pool and reserve ``q`` winner slots.
+
+        Returns ``(reserved_slots_for_pool, total_accepted_A, total_reserved_R)``.
+        """
+        traj = str(trajectory_name).strip()
+        if not traj:
+            raise ValueError("trajectory_name must be non-empty")
+        with self._locked_state() as state:
+            self._assert_invocation(state, expected_invocation_id)
+            if claim_id is not None and claim_id not in state["in_flight"]:
+                raise StaleWorkError(f"Claim {claim_id!r} is no longer active")
+
+            matched = matched_accepted_designs(design_paths, mpnn_csv, strict=bool(mpnn_csv))
+            accepted = len(matched)
+            reserved_before = self._recompute_reserved_pool_slots_unlocked(state, matched)
+
+            existing = (state.get("mol1_pools") or {}).get(traj)
+            if isinstance(existing, dict):
+                state["accepted_designs"] = accepted
+                return int(existing.get("reserved_slots", 0) or 0), accepted, reserved_before
+
+            target = (
+                int(target_designs_override)
+                if target_designs_override is not None
+                else int(state.get("target_designs", 0) or 0)
+            )
+            cap_c = max(1, int(max_mpnn_sequences or 1))
+            psize = max(0, int(pool_size or 0))
+            if target > 0:
+                q = min(cap_c, psize, max(0, target - accepted - reserved_before))
+            else:
+                q = min(cap_c, psize)
+
+            entry = {
+                "trajectory": traj,
+                "status": "reserved" if q > 0 else "surplus",
+                "manifest_rel": str(manifest_rel),
+                "pool_size": psize,
+                "reserved_slots": q,
+                "candidate_designs": [str(c).strip() for c in (candidate_designs or []) if str(c).strip()],
+                "promoted_designs": [],
+                "created_at": _utc_now(),
+            }
+            state.setdefault("mol1_pools", {})[traj] = entry
+            if traj not in state.setdefault("mol1_pool_order", []):
+                state["mol1_pool_order"].append(traj)
+
+            reserved_after = self._recompute_reserved_pool_slots_unlocked(state, matched)
+            state["accepted_designs"] = accepted
+            return q, accepted, reserved_after
+
+    def promote_mol1_pool_winner(
+        self,
+        trajectory_name: str,
+        *,
+        design_name: str,
+        staged_pdb: str | os.PathLike,
+        expected_sequence: str,
+        design_paths: dict[str, str],
+        mpnn_csv: str | os.PathLike,
+        expected_invocation_id: str | None = None,
+        on_before_pdb_publish=None,
+    ) -> tuple[bool, str]:
+        """Atomically promote one Mol-1 pool winner into ``Accepted/`` without duplicating CSV rows.
+
+        Verifies existing ``mpnn_design_stats.csv`` row & sequence, staged PDB filename/nonempty
+        content, pool quota, and remaining campaign capacity before publishing Mol-1 artifacts
+        and atomically copying the PDB into ``Accepted/``.
+        """
+        traj = str(trajectory_name).strip()
+        dname = str(design_name).strip()
+        exp_seq = str(expected_sequence or "").strip().upper()
+        src_path = Path(staged_pdb)
+
+        with self._locked_state() as state:
+            self._assert_invocation(state, expected_invocation_id)
+            entry = (state.get("mol1_pools") or {}).get(traj)
+            if not isinstance(entry, dict):
+                raise KeyError(f"Unknown Mol-1 pool trajectory {traj!r}")
+            status = str(entry.get("status") or "")
+            if status not in ("reserved", "winners_frozen", "promoted"):
+                raise RuntimeError(
+                    f"Cannot promote winner {dname!r} for closed Mol-1 pool {traj!r} (status={status!r})"
+                )
+
+            mpnn_rows = _load_authoritative_mpnn_rows(Path(mpnn_csv), require_when_accepted=True)
+            matching_rows = [
+                r for r in mpnn_rows
+                if (r.get("Design") or r.get("\ufeffDesign") or "").strip() == dname
+            ]
+            if not matching_rows:
+                raise InventoryValidationError(
+                    f"Mol-1 pool winner {dname!r} has no row in {Path(mpnn_csv).name}"
+                )
+            if exp_seq:
+                if not any((r.get("Sequence") or "").strip().upper() == exp_seq for r in matching_rows):
+                    raise InventoryValidationError(
+                        f"Mol-1 pool winner {dname!r} sequence does not match {Path(mpnn_csv).name}"
+                    )
+
+            accepted_dir = Path(design_paths["Accepted"])
+            accepted_dir.mkdir(parents=True, exist_ok=True)
+            src_match = ACCEPTED_PDB_RE.fullmatch(src_path.name)
+            if not src_match or src_match.group(1) != dname:
+                raise InventoryValidationError(
+                    f"Staged Mol-1 pool PDB filename {src_path.name!r} does not match winner {dname!r}"
+                )
+            dst_path = accepted_dir / src_path.name
+
+            matched = matched_accepted_designs(design_paths, mpnn_csv, strict=True)
+            if dname in matched:
+                accepted_map = valid_accepted_pdb_map(design_paths)
+                existing_fname = accepted_map.get(dname)
+                existing_dst = (accepted_dir / existing_fname) if existing_fname else dst_path
+                if on_before_pdb_publish is not None:
+                    on_before_pdb_publish()
+                self._recompute_reserved_pool_slots_unlocked(state, matched)
+                state["accepted_designs"] = len(matched)
+                return True, str(existing_dst)
+
+            target = int(state.get("target_designs", 0) or 0)
+            if target > 0 and len(matched) >= target:
+                self._recompute_reserved_pool_slots_unlocked(state, matched, target_designs=target)
+                state["accepted_designs"] = len(matched)
+                return False, ""
+
+            cands = self._pool_candidate_names_unlocked(entry)
+            done = sum(1 for c in cands if c in matched)
+            total_quota = max(0, int(entry.get("reserved_slots", 0) or 0))
+            if done >= total_quota:
+                self._recompute_reserved_pool_slots_unlocked(state, matched)
+                state["accepted_designs"] = len(matched)
+                return False, ""
+
+            if not src_path.name.endswith(".pdb") or not is_valid_accepted_pdb_path(src_path):
+                raise InventoryValidationError(
+                    f"Staged Mol-1 pool PDB for {dname!r} is missing or invalid: {src_path}"
+                )
+
+            if on_before_pdb_publish is not None:
+                on_before_pdb_publish()
+
+            atomic_copy_file(src_path, dst_path)
+            matched_after = set(matched)
+            matched_after.add(dname)
+            self._recompute_reserved_pool_slots_unlocked(state, matched_after)
+            state["accepted_designs"] = len(matched_after)
+            return True, str(dst_path)
+
+    def mark_mol1_pool_promoted(
+        self,
+        trajectory_name: str,
+        *,
+        design_paths: dict[str, str],
+        mpnn_csv: str | os.PathLike | None = None,
+        expected_invocation_id: str | None = None,
+    ) -> dict:
+        """Close a pool once its quota is filled (or mark surplus if zero slots remained)."""
+        traj = str(trajectory_name).strip()
+        with self._locked_state() as state:
+            self._assert_invocation(state, expected_invocation_id)
+            entry = (state.get("mol1_pools") or {}).get(traj)
+            if not isinstance(entry, dict):
+                raise KeyError(f"Unknown Mol-1 pool trajectory {traj!r}")
+            matched = matched_accepted_designs(design_paths, mpnn_csv, strict=bool(mpnn_csv))
+            cands = self._pool_candidate_names_unlocked(entry)
+            published = [c for c in cands if c in matched]
+            entry["promoted_designs"] = published
+            entry["reserved_slots"] = len(published)
+            entry["status"] = "promoted" if published else "surplus"
+            self._recompute_reserved_pool_slots_unlocked(state, matched)
+            state["accepted_designs"] = len(matched)
+            return dict(entry)
 
     def set_workers_planned(self, workers_planned: int, *, expected_invocation_id: str | None = None) -> None:
         with self._locked_state() as state:
@@ -2040,11 +2396,15 @@ class CampaignState:
             if latched == "worker_failed":
                 return None, "worker_failed", 0
 
-            accepted = len(matched_accepted_designs(design_paths))
+            matched = matched_accepted_designs(design_paths)
+            accepted = len(matched)
+            reserved = self._recompute_reserved_pool_slots_unlocked(state, matched)
             state["accepted_designs"] = accepted
             target = int(state.get("target_designs", 0))
             if target > 0 and accepted >= target:
                 return None, "goal_reached", 0
+            if target > 0 and (accepted + reserved) >= target:
+                return None, "pool_ready", 0
             if latched:
                 return None, str(latched), 0
 
@@ -2059,9 +2419,10 @@ class CampaignState:
             if inv_max is not None and inv_claimed >= int(inv_max):
                 return None, "max_attempts_reached", 0
 
+            effective_pos = accepted + reserved
             if (enable_rejection_check and start_monitoring is not None
                     and completed >= int(start_monitoring) and completed > 0
-                    and (accepted / completed) < float(acceptance_rate)):
+                    and (effective_pos / completed) < float(acceptance_rate)):
                 state["latched_stop_reason"] = "low_acceptance_rate"
                 return None, "low_acceptance_rate", 0
 
@@ -2097,6 +2458,76 @@ class CampaignState:
                 return False
             in_flight[claim_id]["design_name"] = design_name
             return True
+
+    def try_publish_accepted_design(
+        self,
+        claim_id: str | None,
+        *,
+        design_paths: dict[str, str],
+        mpnn_csv: str | os.PathLike,
+        mpnn_row: list | dict[str, object],
+        design_labels: list[str] | None,
+        best_model_pdb: str | os.PathLike,
+        expected_invocation_id: str | None = None,
+        target_designs_override: int | None = None,
+    ) -> tuple[bool, str | None]:
+        """Atomically verify remaining campaign acceptance room and publish one accepted design.
+
+        Holds the campaign state lock strictly in ``state -> CSV`` lock order while:
+          1. Verifying invocation ownership and live trajectory claim.
+          2. Recounting matched accepted designs against ``target_designs``.
+          3. Appending the authoritative ``mpnn_design_stats.csv`` row and atomically
+             copying + validating ``best_model_pdb`` into ``Accepted/``.
+
+        Returns ``(True, accepted_pdb_path)`` if published, or ``(False, None)`` if the
+        campaign target was already reached by another worker/batch (in which case neither
+        the MPNN CSV row nor the Accepted PDB is written).
+        """
+        with self._locked_state() as state:
+            self._assert_invocation(state, expected_invocation_id)
+            if claim_id is not None and claim_id not in state["in_flight"]:
+                raise StaleWorkError(f"Claim {claim_id!r} is no longer active")
+
+            matched_pub = matched_accepted_designs(design_paths, mpnn_csv, strict=True)
+            accepted = len(matched_pub)
+            reserved_pub = self._recompute_reserved_pool_slots_unlocked(state, matched_pub)
+            target = (
+                int(target_designs_override)
+                if target_designs_override is not None
+                else int(state.get("target_designs", 0))
+            )
+            if target > 0 and (accepted + reserved_pub) >= target:
+                state["accepted_designs"] = accepted
+                return False, None
+
+            # Stage and validate the accepted PDB BEFORE appending to mpnn_design_stats.csv
+            # so copy/disk failures never permanently consume the sequence in CSV.
+            src_path = Path(best_model_pdb)
+            accepted_dir = Path(design_paths["Accepted"])
+            accepted_dir.mkdir(parents=True, exist_ok=True)
+            dst_path = accepted_dir / src_path.name
+            published = False
+            try:
+                if not src_path.name.endswith(".pdb") or not is_valid_accepted_pdb_path(src_path):
+                    raise OSError(
+                        f"Accepted PDB copy source is invalid or empty: {src_path}"
+                    )
+                atomic_copy_file(src_path, dst_path)
+                if not dst_path.is_file() or dst_path.stat().st_size <= 0:
+                    raise OSError(
+                        f"Accepted PDB copy produced invalid or empty file: {dst_path}"
+                    )
+                published = True
+                locked_append_csv_row(mpnn_csv, mpnn_row, design_labels or None)
+            except BaseException:
+                if published:
+                    try:
+                        dst_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+            state["accepted_designs"] = accepted + 1
+            return True, str(dst_path)
 
     def finish_trajectory(
         self,
@@ -2202,7 +2633,9 @@ class CampaignState:
                 if any((w or {}).get("stop_reason") not in VALID_WORKER_STOP_REASONS for w in workers.values()):
                     return None
 
-            accepted = len(matched_accepted_designs(design_paths))
+            matched_det = matched_accepted_designs(design_paths)
+            accepted = len(matched_det)
+            reserved_det = self._recompute_reserved_pool_slots_unlocked(state, matched_det)
             target = validate_target_designs(target_designs) if target_designs is not None else int(state.get("target_designs", 0))
             if target > 0 and accepted >= target:
                 return "goal_reached"
@@ -2228,7 +2661,7 @@ class CampaignState:
                 return "low_acceptance_rate"
             if (enable_rejection_check and start_monitoring is not None
                     and completed >= int(start_monitoring) and completed > 0
-                    and (accepted / completed) < float(acceptance_rate)):
+                    and ((accepted + reserved_det) / completed) < float(acceptance_rate)):
                 return "low_acceptance_rate"
 
             if preferred_reason:
@@ -2326,6 +2759,36 @@ class CampaignState:
         max_trajectories=None,
     ) -> tuple[int, dict | None]:
         """Single owner finalization entry point shared by CLI, fast-path, standalone, and pool."""
+        pending_pools = self.pending_mol1_pools(design_paths=design_paths)
+        if pending_pools:
+            print(
+                f"Note: {len(pending_pools)} pending Mol-1 selection pool(s) remain under Mol1/Pool/; "
+                "ranking currently Accepted/ designs while leaving pending pools resumable.",
+                flush=True,
+            )
+            canonical_rank_by = _normalize_rank_by(rank_by) or "Average_i_pTM"
+            try:
+                result = finalize_ranked_outputs(
+                    design_paths, mpnn_csv, final_labels, final_csv,
+                    advanced_settings, target_settings, design_labels,
+                    rank_by=canonical_rank_by, finalize=True,
+                    check_cancelled=check_cancelled,
+                    require_all_tables=False,
+                )
+            except InventoryValidationError as err:
+                print(f"Error: {err}", flush=True)
+                return 1, None
+            with self._locked_state() as state:
+                state["accepted_designs"] = len(matched_accepted_designs(design_paths))
+                state["ranked_designs"] = int(result["ranked_designs"])
+                state["rank_by"] = canonical_rank_by
+                snap = dict(state)
+            print(
+                f"ranked {result['ranked_designs']} currently accepted design(s) by {canonical_rank_by} "
+                f"({len(pending_pools)} Mol-1 pool(s) still pending; resume bindcraft.py --mol1 to promote them).",
+                flush=True,
+            )
+            return 0, snap
         stop_reason = self.determine_stop_reason(
             design_paths=design_paths,
             preferred_reason=preferred_reason,

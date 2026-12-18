@@ -1781,6 +1781,18 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                         save_best=save_best,
                         verbose=verbose,
                     )
+                    ee_hook = getattr(self, "_fbc_early_exit_hook", None)
+                    if ee_hook is not None:
+                        next_step = len(self._tmp.get("log", ())) + (
+                            1 if (pipe is not None and pipe["pending"] is not None) else 0
+                        )
+                        if ee_hook.wants_checkpoint(next_step):
+                            if pipe is not None and pipe["pending"] is not None:
+                                _finalize_pipelined_step(
+                                    self, pipe["pending"], cdu, to_float, set_as_current=True
+                                )
+                                pipe["pending"] = None
+                            ee_hook.check_step(self, len(self._tmp.get("log", ())))
             except BaseException:
                 failed = True
                 raise

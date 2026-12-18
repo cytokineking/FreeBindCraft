@@ -98,7 +98,7 @@ def _max_directional_ipsae(sub_pae, valid_mask):
     return best
 
 
-def calculate_ipsae(pae_matrix, target_len, binder_len, pae_cutoff=10.0):
+def calculate_ipsae(pae_matrix, target_len, binder_len, pae_cutoff=10.0, *, return_raw=False):
     """
     Calculate ipSAE score from ColabDesign PAE matrix.
     
@@ -151,10 +151,13 @@ def calculate_ipsae(pae_matrix, target_len, binder_len, pae_cutoff=10.0):
     # Take max of both directions (as in original ipSAE paper)
     ipsae = max(ipsae_binder_max, ipsae_target_max)
     
-    return {
+    res = {
         'ipSAE': round(ipsae, 4),
         'ipSAE_binder': round(ipsae_binder_max, 4),
         'ipSAE_target': round(ipsae_target_max, 4),
         'n0dom': n0dom,
     }
+    if return_raw:
+        res['ipSAE_raw'] = float(ipsae)
+    return res
 

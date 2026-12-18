@@ -25,6 +25,7 @@ import logging
 import math
 import os
 import pathlib
+import platform as _platform
 import re
 import selectors
 import shutil
@@ -36,8 +37,8 @@ import time
 import uuid
 from typing import Any, Callable, Iterable
 
-VALID_RELAX_BACKENDS: tuple[str, ...] = ("auto", "backend", "omm-cuda")
-VALID_TRAJECTORY_RELAX_BACKENDS: tuple[str, ...] = ("backend", "omm-cuda")
+VALID_RELAX_BACKENDS: tuple[str, ...] = ("auto", "backend", "legacy", "omm-cuda")
+VALID_TRAJECTORY_RELAX_BACKENDS: tuple[str, ...] = ("backend", "legacy", "omm-cuda")
 
 DEFAULT_OMM_MAX_OUTER: int = 3
 DEFAULT_OMM_MAX_ITERATIONS: int = 0
@@ -45,6 +46,7 @@ DEFAULT_OMM_TOLERANCE: float = 9.99976  # 2.39 * 4.184 kJ/mol/nm (AF2 AmberRelax
 DEFAULT_OMM_SEED: int = 0
 DEFAULT_OMM_TIMEOUT_SECONDS: float = 600.0
 DEFAULT_OMM_BUILD_TIMEOUT_SECONDS: float = 300.0
+FASPR_ROTAMER_LIBRARY: str = "dun2010bbdep.bin"
 
 _TRUTHY = ("1", "true", "yes", "on")
 _FALSY = ("0", "false", "f", "no", "n", "off")
@@ -66,6 +68,16 @@ _OMM_RELAX_SOURCE_FILES: tuple[str, ...] = (
 )
 
 _OMM_BUILD_THREAD_LOCK = threading.Lock()
+_RESOLVED_BIN_CACHE_LOCK = threading.Lock()
+_RESOLVED_OMM_BIN_CACHE: dict[tuple[str, str, str, str], str] = {}
+_RESOLVED_FASPR_BIN_CACHE: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+
+
+def clear_relax_binary_caches() -> None:
+    """Clear process-local resolved ``omm-relax`` / ``FASPR`` binary caches."""
+    with _RESOLVED_BIN_CACHE_LOCK:
+        _RESOLVED_OMM_BIN_CACHE.clear()
+        _RESOLVED_FASPR_BIN_CACHE.clear()
 
 
 class OmmRelaxUnavailableError(RuntimeError):
@@ -391,9 +403,148 @@ def resolve_omm_relax_binary(explicit_path: str | None = None) -> str | None:
     return None
 
 
-def is_omm_relax_available(explicit_path: str | None = None) -> bool:
-    """Return True if an executable ``omm-relax`` binary is discoverable."""
-    return resolve_omm_relax_binary(explicit_path=explicit_path) is not None
+def _is_bundled_faspr_host(
+    *,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> bool:
+    """Return True only on Linux x86_64 hosts where the checked-in ``functions/FASPR`` ELF runs."""
+    plat = (sys.platform if sys_platform is None else str(sys_platform)).strip().lower()
+    mach = (_platform.machine() if machine is None else str(machine)).strip().lower()
+    return plat.startswith("linux") and mach in ("x86_64", "amd64")
+
+
+def _resolve_faspr_rotamer_dir(bin_path: str) -> str | None:
+    """Return directory containing colocated ``dun2010bbdep.bin`` for ``bin_path``, or ``None``."""
+    seen: set[str] = set()
+    for cand_dir in (
+        os.path.dirname(os.path.realpath(bin_path)),
+        os.path.dirname(os.path.abspath(bin_path)),
+    ):
+        if not cand_dir or cand_dir in seen:
+            continue
+        seen.add(cand_dir)
+        if os.path.isfile(os.path.join(cand_dir, FASPR_ROTAMER_LIBRARY)):
+            return cand_dir
+    return None
+
+
+def find_faspr_binary(
+    explicit_path: str | None = None,
+    *,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Locate a host-runnable ``FASPR`` binary and its colocated rotamer-library directory.
+
+    Search order:
+    1. ``explicit_path`` argument (strict; no fallthrough if invalid).
+    2. ``FASPR_BIN`` environment variable (strict; no fallthrough if invalid).
+    3. Bundled ``<repo_root>/functions/FASPR`` (Linux x86_64 only).
+    4. ``FASPR`` on ``PATH`` (skipping aliases to the bundled x86_64 ELF on other hosts).
+
+    Returns ``(binary_path, rotamer_dir, error_reason)``.
+    """
+    bundled = os.path.join(_repo_root(), "functions", "FASPR")
+    bundled_real = os.path.realpath(bundled) if os.path.exists(bundled) else None
+    bundled_ok_for_host = _is_bundled_faspr_host(sys_platform=sys_platform, machine=machine)
+
+    def _validate_candidate(
+        cand: str, label: str, *, allow_bundled_mismatch: bool = False
+    ) -> tuple[str | None, str | None, str | None]:
+        abs_cand = os.path.abspath(os.path.expanduser(cand))
+        if os.path.isfile(abs_cand) and not os.access(abs_cand, os.X_OK):
+            try:
+                os.chmod(abs_cand, os.stat(abs_cand).st_mode | 0o755)
+            except OSError:
+                pass
+        if not _is_executable_file(abs_cand):
+            return None, None, f"{label} ({abs_cand!r}) is not an executable file"
+        if (
+            not allow_bundled_mismatch
+            and not bundled_ok_for_host
+            and bundled_real is not None
+            and os.path.realpath(abs_cand) == bundled_real
+        ):
+            plat = sys.platform if sys_platform is None else str(sys_platform)
+            mach = _platform.machine() if machine is None else str(machine)
+            return None, None, f"{label} ({abs_cand!r}) is bundled Linux x86_64 ELF, unusable on {plat}/{mach}"
+        rot_dir = _resolve_faspr_rotamer_dir(abs_cand)
+        if rot_dir is None:
+            return (
+                None,
+                None,
+                f"{label} ({abs_cand!r}) is missing colocated {FASPR_ROTAMER_LIBRARY}",
+            )
+        return abs_cand, rot_dir, None
+
+    if explicit_path is not None and str(explicit_path).strip():
+        return _validate_candidate(str(explicit_path).strip(), "explicit FASPR path", allow_bundled_mismatch=True)
+
+    env_bin = os.environ.get("FASPR_BIN", "").strip()
+    if env_bin:
+        return _validate_candidate(env_bin, "FASPR_BIN", allow_bundled_mismatch=True)
+
+    reasons: list[str] = []
+    if bundled_ok_for_host:
+        if os.path.exists(bundled):
+            f_bin, f_dir, f_err = _validate_candidate(bundled, "bundled functions/FASPR")
+            if f_bin is not None:
+                return f_bin, f_dir, None
+            if f_err:
+                reasons.append(f_err)
+        else:
+            reasons.append(f"bundled functions/FASPR ({bundled!r}) not found")
+    elif os.path.exists(bundled):
+        plat = sys.platform if sys_platform is None else str(sys_platform)
+        mach = _platform.machine() if machine is None else str(machine)
+        reasons.append(f"bundled functions/FASPR is Linux x86_64 only (host={plat}/{mach})")
+
+    which_faspr = shutil.which("FASPR")
+    if which_faspr:
+        f_bin, f_dir, f_err = _validate_candidate(which_faspr, "PATH FASPR")
+        if f_bin is not None:
+            return f_bin, f_dir, None
+        if f_err:
+            reasons.append(f_err)
+
+    return None, None, "; ".join(reasons) or "FASPR binary not found"
+
+
+def require_faspr_binary(
+    explicit_path: str | None = None,
+    *,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> tuple[str, str]:
+    """Return ``(faspr_bin, faspr_dir)`` required for ``omm-cuda`` side-chain repacking, or fail fast."""
+    strict_note = " (BINDCRAFT_STRICT_BACKEND=1)" if strict_backend_enabled() else ""
+    faspr_bin, faspr_dir, reason = find_faspr_binary(
+        explicit_path=explicit_path,
+        sys_platform=sys_platform,
+        machine=machine,
+    )
+    if faspr_bin is not None and faspr_dir is not None:
+        return faspr_bin, faspr_dir
+    raise OmmRelaxUnavailableError(
+        f"Relax backend 'omm-cuda' requires FASPR side-chain repacking{strict_note}, "
+        f"but no compatible FASPR binary + {FASPR_ROTAMER_LIBRARY} was found ({reason}). "
+        "Ensure functions/FASPR and functions/dun2010bbdep.bin are present and runnable "
+        "for this architecture (or set FASPR_BIN). FreeBindCraft will not skip FASPR or "
+        "silently substitute tmol/openmm/pyrosetta."
+    )
+
+
+def is_omm_relax_available(
+    explicit_path: str | None = None,
+    *,
+    faspr_path: str | None = None,
+) -> bool:
+    """Return True if both an executable ``omm-relax`` binary and compatible ``FASPR`` are discoverable."""
+    if resolve_omm_relax_binary(explicit_path=explicit_path) is None:
+        return False
+    faspr_bin, faspr_dir, _err = find_faspr_binary(explicit_path=faspr_path)
+    return faspr_bin is not None and faspr_dir is not None
 
 
 def ensure_omm_relax_binary(
@@ -608,10 +759,82 @@ def require_omm_relax_binary(
     return ensure_omm_relax_binary(explicit_path=explicit_path, auto_build=auto_build)
 
 
-def resolve_relax_backend(
+_ORIG_REQUIRE_OMM_RELAX_BINARY = require_omm_relax_binary
+_ORIG_REQUIRE_FASPR_BINARY = require_faspr_binary
+
+
+def _resolve_cached_omm_relax_binary(explicit_path: str | None = None) -> str:
+    """Reuse startup-verified ``omm-relax`` binary per worker without re-hashing or re-probing nvidia-smi."""
+    if require_omm_relax_binary is not _ORIG_REQUIRE_OMM_RELAX_BINARY:
+        return require_omm_relax_binary(explicit_path)
+    exp = str(explicit_path or "").strip()
+    env_bin = os.environ.get("BINDCRAFT_OMM_RELAX_BIN", "").strip()
+    if exp or env_bin:
+        return require_omm_relax_binary(explicit_path)
+    key = (
+        default_omm_relax_binary_path(),
+        os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+        os.environ.get("BINDCRAFT_OMM_RELAX_AUTO_BUILD", ""),
+        os.environ.get("OMM_RELAX_NVCC", ""),
+    )
+    with _RESOLVED_BIN_CACHE_LOCK:
+        cached = _RESOLVED_OMM_BIN_CACHE.get(key)
+    if cached and _is_executable_file(cached):
+        return cached
+    resolved = require_omm_relax_binary(None)
+    with _RESOLVED_BIN_CACHE_LOCK:
+        _RESOLVED_OMM_BIN_CACHE[key] = resolved
+    return resolved
+
+
+def _resolve_cached_faspr_binary(explicit_path: str | None = None) -> tuple[str, str]:
+    """Reuse startup-verified ``(faspr_bin, faspr_dir)`` per worker."""
+    if require_faspr_binary is not _ORIG_REQUIRE_FASPR_BINARY:
+        return require_faspr_binary(explicit_path)
+    exp = str(explicit_path or "").strip()
+    if exp:
+        return require_faspr_binary(explicit_path)
+    key = (
+        _repo_root(),
+        os.environ.get("FASPR_BIN", "").strip(),
+        os.environ.get("PATH", ""),
+        f"{sys.platform}:{_platform.machine()}",
+    )
+    with _RESOLVED_BIN_CACHE_LOCK:
+        cached = _RESOLVED_FASPR_BIN_CACHE.get(key)
+    if cached and _is_executable_file(cached[0]) and os.path.isfile(os.path.join(cached[1], FASPR_ROTAMER_LIBRARY)):
+        return cached
+    resolved = require_faspr_binary(None)
+    with _RESOLVED_BIN_CACHE_LOCK:
+        _RESOLVED_FASPR_BIN_CACHE[key] = resolved
+    return resolved
+
+
+def is_auto_omm_cuda_host(*, platform: str | None = None) -> bool:
+    """Return True on Linux hosts eligible to prefer ``omm-cuda`` for ``--backend openmm``."""
+    plat = sys.platform if platform is None else str(platform)
+    return plat.startswith("linux")
+
+
+def _raw_relax_choice(
     relax_backend: str | None = None,
     *,
     env_var: str = "BINDCRAFT_RELAX_BACKEND",
+) -> str:
+    raw = relax_backend
+    if raw is None or not str(raw).strip():
+        raw = os.environ.get(env_var, "").strip()
+    if (not raw) and env_var == "BINDCRAFT_RELAX_BACKEND":
+        raw = os.environ.get("FREEBINDCRAFT_RELAX_BACKEND", "").strip()
+    return str(raw or "").strip().lower()
+
+
+def resolve_relax_backend(
+    relax_backend: str | None = None,
+    *,
+    scoring_backend: str | None = None,
+    env_var: str = "BINDCRAFT_RELAX_BACKEND",
+    platform: str | None = None,
 ) -> str:
     """Resolve the active relaxation engine name (``'backend'`` or ``'omm-cuda'``).
 
@@ -619,22 +842,22 @@ def resolve_relax_backend(
     1. Explicit ``relax_backend`` argument.
     2. ``env_var`` (default ``BINDCRAFT_RELAX_BACKEND``).
     3. Legacy ``FREEBINDCRAFT_RELAX_BACKEND`` when ``env_var`` is the default.
-    4. Default ``'backend'`` (``'auto'`` also resolves to ``'backend'`` to preserve
-       force-field parity unless ``'omm-cuda'`` is explicitly requested).
+    4. Default ``'auto'``: prefers ``'omm-cuda'`` on Linux NVIDIA hosts when
+       ``scoring_backend == 'openmm'``, and ``'backend'`` for Rosetta scoring
+       backends (``pyrosetta`` / ``tmol``) or non-Linux hosts. ``'legacy'`` is
+       an explicit alias for ``'backend'`` (Python OpenMM + FASPR on ``openmm``).
     """
-    raw = relax_backend
-    if raw is None or not str(raw).strip():
-        raw = os.environ.get(env_var, "").strip()
-    if (not raw) and env_var == "BINDCRAFT_RELAX_BACKEND":
-        raw = os.environ.get("FREEBINDCRAFT_RELAX_BACKEND", "").strip()
-    if not raw:
-        return "backend"
-    normalized = str(raw).strip().lower()
-    if normalized not in VALID_RELAX_BACKENDS:
+    normalized = _raw_relax_choice(relax_backend, env_var=env_var)
+    if normalized and normalized not in VALID_RELAX_BACKENDS:
         raise ValueError(
-            f"Unknown relax backend {raw!r}; expected one of {VALID_RELAX_BACKENDS}"
+            f"Unknown relax backend {relax_backend or normalized!r}; expected one of {VALID_RELAX_BACKENDS}"
         )
-    if normalized == "auto":
+    if normalized in ("", "auto"):
+        sb = str(scoring_backend or "").strip().lower()
+        if sb == "openmm" and is_auto_omm_cuda_host(platform=platform):
+            return "omm-cuda"
+        return "backend"
+    if normalized == "legacy":
         return "backend"
     return normalized
 
@@ -643,7 +866,10 @@ def resolve_trajectory_relax_backend(
     trajectory_relax_backend: str | None = None,
     *,
     relax_backend: str | None = None,
+    resolved_relax_backend: str | None = None,
+    scoring_backend: str | None = None,
     env_var: str = "BINDCRAFT_TRAJECTORY_RELAX_BACKEND",
+    platform: str | None = None,
 ) -> str:
     """Resolve the pre-MPNN trajectory relaxation engine (``'backend'`` or ``'omm-cuda'``).
 
@@ -651,7 +877,7 @@ def resolve_trajectory_relax_backend(
     1. Explicit ``trajectory_relax_backend`` argument.
     2. ``env_var`` (default ``BINDCRAFT_TRAJECTORY_RELAX_BACKEND``).
     3. Legacy ``FREEBINDCRAFT_TRAJECTORY_RELAX_BACKEND`` when ``env_var`` is the default.
-    4. Inherits ``resolve_relax_backend(relax_backend)``.
+    4. Inherits ``resolved_relax_backend`` (or ``resolve_relax_backend(relax_backend, ...)``).
     """
     raw = trajectory_relax_backend
     if raw is None or not str(raw).strip():
@@ -659,14 +885,104 @@ def resolve_trajectory_relax_backend(
     if (not raw) and env_var == "BINDCRAFT_TRAJECTORY_RELAX_BACKEND":
         raw = os.environ.get("FREEBINDCRAFT_TRAJECTORY_RELAX_BACKEND", "").strip()
     if not raw:
-        return resolve_relax_backend(relax_backend)
+        if resolved_relax_backend is not None:
+            return "backend" if str(resolved_relax_backend).strip().lower() == "legacy" else str(resolved_relax_backend).strip().lower()
+        return resolve_relax_backend(
+            relax_backend,
+            scoring_backend=scoring_backend,
+            platform=platform,
+        )
     normalized = str(raw).strip().lower()
     if normalized not in VALID_TRAJECTORY_RELAX_BACKENDS:
         raise ValueError(
             f"Unknown trajectory relax backend {raw!r}; "
             f"expected one of {VALID_TRAJECTORY_RELAX_BACKENDS}"
         )
+    if normalized == "legacy":
+        return "backend"
     return normalized
+
+
+def resolve_runtime_relax_backends(
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
+    *,
+    scoring_backend: str | None = None,
+    platform: str | None = None,
+    require_bin_fn: Callable[[], str] | None = None,
+    require_faspr_fn: Callable[[], tuple[str, str]] | None = None,
+) -> tuple[str, str, str | None, str | None]:
+    """Resolve runtime ``(relax_backend, trajectory_relax_backend, omm_bin, fallback_notice)``.
+
+    Explicit ``omm-cuda`` requests remain strict fail-fast. When ``omm-cuda`` was
+    chosen automatically for ``--backend openmm`` (``--relax-backend auto`` / unset)
+    and ``FASPR`` or ``omm-relax`` is unavailable or cannot be compiled, falls back
+    cleanly once to legacy Python OpenMM (``'backend'``) and returns a human-readable
+    notice.
+    """
+    raw_relax = _raw_relax_choice(relax_backend)
+    raw_traj = (
+        str(trajectory_relax_backend).strip().lower()
+        if trajectory_relax_backend is not None and str(trajectory_relax_backend).strip()
+        else (
+            os.environ.get("BINDCRAFT_TRAJECTORY_RELAX_BACKEND", "").strip().lower()
+            or os.environ.get("FREEBINDCRAFT_TRAJECTORY_RELAX_BACKEND", "").strip().lower()
+        )
+    )
+    eff_relax = resolve_relax_backend(
+        relax_backend,
+        scoring_backend=scoring_backend,
+        platform=platform,
+    )
+    eff_traj = resolve_trajectory_relax_backend(
+        trajectory_relax_backend,
+        relax_backend=relax_backend,
+        resolved_relax_backend=eff_relax,
+        scoring_backend=scoring_backend,
+        platform=platform,
+    )
+    if eff_relax != "omm-cuda" and eff_traj != "omm-cuda":
+        return eff_relax, eff_traj, None, None
+
+    explicit_omm = (raw_relax == "omm-cuda") or (raw_traj == "omm-cuda")
+    req_fn = require_bin_fn or require_omm_relax_binary
+    req_faspr = require_faspr_fn or (
+        (lambda: require_faspr_binary(sys_platform=platform))
+        if platform is not None
+        else require_faspr_binary
+    )
+    try:
+        # Check FASPR first (instant) before attempting an nvcc build of omm-relax.
+        faspr_res = req_faspr()
+        omm_bin = req_fn()
+        if (
+            require_bin_fn is None
+            and require_faspr_fn is None
+            and platform is None
+            and not os.environ.get("BINDCRAFT_OMM_RELAX_BIN", "").strip()
+        ):
+            with _RESOLVED_BIN_CACHE_LOCK:
+                _RESOLVED_OMM_BIN_CACHE[(
+                    default_omm_relax_binary_path(),
+                    os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+                    os.environ.get("BINDCRAFT_OMM_RELAX_AUTO_BUILD", ""),
+                    os.environ.get("OMM_RELAX_NVCC", ""),
+                )] = omm_bin
+                _RESOLVED_FASPR_BIN_CACHE[(
+                    _repo_root(),
+                    os.environ.get("FASPR_BIN", "").strip(),
+                    os.environ.get("PATH", ""),
+                    f"{sys.platform}:{_platform.machine()}",
+                )] = faspr_res
+        return eff_relax, eff_traj, omm_bin, None
+    except OmmRelaxUnavailableError as exc:
+        if explicit_omm:
+            raise
+        notice = (
+            f"Note: omm-cuda GPU relaxation is unavailable for --backend openmm ({exc}); "
+            "falling back to legacy Python OpenMM relaxation."
+        )
+        return "backend", "backend", None, notice
 
 
 def _resolve_omm_persistent(persistent: bool | None = None) -> bool:
@@ -826,14 +1142,6 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def _clean_pdb_file(pdb_path: str) -> None:
-    """Filter PDB records in place without importing JAX-bearing ``generic_utils``."""
-    with open(pdb_path, "r", encoding="utf-8", errors="replace") as f_in:
-        kept = [line for line in f_in if line.startswith(_CLEAN_PDB_PREFIXES)]
-    with open(pdb_path, "w", encoding="utf-8") as f_out:
-        f_out.writelines(kept)
-
-
 def _is_finite_number(val: Any) -> bool:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return False
@@ -846,25 +1154,17 @@ def _validate_omm_result_meta(
     require_ok: bool = True,
     context: str,
 ) -> dict[str, Any]:
-    """Validate ``omm-relax`` JSON result metadata strictly before accepting output."""
+    """Validate ``omm-relax`` JSON result metadata before accepting output."""
     if not isinstance(meta, dict) or not meta:
         raise RuntimeError(f"omm-relax ({context}) returned empty or non-object metadata: {meta!r}")
-    if require_ok and meta.get("ok") is not True:
+    if (require_ok and meta.get("ok") is not True) or meta.get("ok") is False:
         err_msg = str(meta.get("error") or f"missing/false 'ok' field in response: {meta!r}")
-        raise RuntimeError(f"omm-relax ({context}) failed: {err_msg}")
-    if "ok" in meta and meta.get("ok") is False:
-        err_msg = str(meta.get("error") or "unknown omm-relax error")
         raise RuntimeError(f"omm-relax ({context}) failed: {err_msg}")
 
     for req_key in ("initial_energy", "final_energy"):
         if req_key not in meta or not _is_finite_number(meta[req_key]):
             raise RuntimeError(
                 f"omm-relax ({context}) returned missing or non-finite {req_key}: {meta.get(req_key)!r}"
-            )
-    for opt_num in ("rmsd", "seconds"):
-        if opt_num in meta and not _is_finite_number(meta[opt_num]):
-            raise RuntimeError(
-                f"omm-relax ({context}) returned non-finite {opt_num}: {meta.get(opt_num)!r}"
             )
 
     passes = meta.get("passes")
@@ -914,14 +1214,14 @@ def _capture_source_reference(
 ) -> tuple[
     dict[tuple[str, Any], float],
     dict[tuple[str, Any], Any],
-    dict[tuple[str, Any, str, str], tuple[float, float, float]],
+    dict[tuple[str, Any], frozenset[str]],
 ]:
-    """Parse ``pdb_file_path`` once to capture residue B-factors, keyed CA atoms, and altloc-keyed heavy coords."""
+    """Parse ``pdb_file_path`` once to capture residue B-factors, keyed CA atoms, and per-residue heavy atom names."""
     from Bio.PDB import PDBParser, Polypeptide
 
     bfactors: dict[tuple[str, Any], float] = {}
     ref_ca_by_key: dict[tuple[str, Any], Any] = {}
-    ref_heavy_coords: dict[tuple[str, Any, str, str], tuple[float, float, float]] = {}
+    ref_heavy_atoms: dict[tuple[str, Any], frozenset[str]] = {}
     parser = PDBParser(QUIET=True)
     structure = parser.get_structure("original", pdb_file_path)
     for model in structure:
@@ -938,57 +1238,15 @@ def _capture_source_reference(
                     atom = next(residue.get_atoms(), None)
                     if atom is not None:
                         bfactors[res_key] = float(atom.get_bfactor())
+                heavy_names: set[str] = set()
                 for atom in residue.get_unpacked_list():
                     elem = (getattr(atom, "element", "") or "").strip().upper()
                     aname = atom.get_name().strip().upper()
                     if elem in ("H", "D") or (not elem and aname.startswith("H")):
                         continue
-                    altloc = atom.get_altloc() or " "
-                    c = atom.coord
-                    ref_heavy_coords[(chain.id, residue.id, atom.get_name(), altloc)] = (
-                        float(c[0]),
-                        float(c[1]),
-                        float(c[2]),
-                    )
-    return bfactors, ref_ca_by_key, ref_heavy_coords
-
-
-def _capture_residue_bfactors(pdb_file_path: str) -> dict[tuple[str, Any], float]:
-    """Lazily record original per-residue CA B-factors keyed by ``(chain_id, residue_id)``."""
-    try:
-        bfactors, _ref_ca, _ref_heavy = _capture_source_reference(pdb_file_path)
-        return bfactors
-    except Exception:
-        return {}
-
-
-def _restore_residue_bfactors(pdb_file_path: str, bfactors: dict[tuple[str, Any], float]) -> None:
-    """Lazily restore saved per-residue B-factors onto all atoms of matching residues."""
-    if not bfactors:
-        return
-    try:
-        from Bio.PDB import PDBIO, PDBParser
-    except Exception:
-        return
-
-    parser = PDBParser(QUIET=True)
-    try:
-        structure = parser.get_structure("relaxed", pdb_file_path)
-        changed = False
-        for model in structure:
-            for chain in model:
-                for residue in chain:
-                    val = bfactors.get((chain.id, residue.id))
-                    if val is not None:
-                        for atom in residue:
-                            atom.set_bfactor(val)
-                        changed = True
-        if changed:
-            pdb_io = PDBIO()
-            pdb_io.set_structure(structure)
-            pdb_io.save(pdb_file_path)
-    except Exception:
-        pass
+                    heavy_names.add(atom.get_name().strip())
+                ref_heavy_atoms[res_key] = frozenset(heavy_names)
+    return bfactors, ref_ca_by_key, ref_heavy_atoms
 
 
 def _count_standard_aa_by_chain(pdb_path: str) -> dict[str, int]:
@@ -1123,15 +1381,13 @@ def _prepare_omm_relax_item(
 ) -> dict[str, Any]:
     dst_dir = os.path.dirname(dst_pdb) or "."
     os.makedirs(dst_dir, exist_ok=True)
-    original_bfactors, ref_ca_by_key, ref_heavy_coords = _capture_source_reference(src_pdb)
+    original_bfactors, ref_ca_by_key, ref_heavy_atoms = _capture_source_reference(src_pdb)
     if not ref_ca_by_key:
         raise RuntimeError(
             f"omm-relax input PDB contains no standard amino acid CA atoms: {os.path.basename(src_pdb)}"
         )
     deconcat_in, deconcat_tmp, reconcat_spec = _prepare_deconcat_pdb(src_pdb)
     work_in, heavy_tmp = _strip_hydrogens_if_present(deconcat_in)
-    src_sha256 = _sha256_file(src_pdb)
-    work_in_sha256 = src_sha256 if work_in == src_pdb else _sha256_file(work_in)
     with tempfile.NamedTemporaryFile(
         dir=dst_dir, prefix=".omm_relax_", suffix=".pdb", delete=False
     ) as tf_out:
@@ -1143,12 +1399,11 @@ def _prepare_omm_relax_item(
         "basename": os.path.basename(src_pdb),
         "original_bfactors": original_bfactors,
         "ref_ca_by_key": ref_ca_by_key,
-        "ref_heavy_coords": ref_heavy_coords,
-        "src_sha256": src_sha256,
-        "work_in_sha256": work_in_sha256,
+        "ref_heavy_atoms": ref_heavy_atoms,
         "work_in": work_in,
         "deconcat_tmp": deconcat_tmp,
         "heavy_tmp": heavy_tmp,
+        "faspr_tmp": None,
         "reconcat_spec": reconcat_spec,
         "work_out": work_out,
         "abort_token": abort_token,
@@ -1160,10 +1415,9 @@ def _align_restore_and_clean_single_pass(
     ref_ca_by_key: dict[tuple[str, Any], Any],
     bfactors: dict[tuple[str, Any], float],
     *,
-    ref_heavy_coords: dict[tuple[str, Any, str, str], tuple[float, float, float]] | None = None,
-    require_displacement: bool = True,
+    ref_heavy_atoms: dict[tuple[str, Any], frozenset[str]] | None = None,
 ) -> None:
-    """Validate all atoms/altlocs, canonicalize N-term H->H1, align by residue ID, verify post-alignment displacement, and clean."""
+    """Validate finite coordinates & residue/atom completeness, canonicalize N-term H->H1, align CA, restore B-factors, and clean."""
     from Bio.PDB import PDBIO, PDBParser, Polypeptide, Superimposer
 
     if not ref_ca_by_key:
@@ -1173,7 +1427,7 @@ def _align_restore_and_clean_single_pass(
     _canonicalize_nterm_hydrogens_in_structure(structure)
 
     align_ca_by_key: dict[tuple[str, Any], Any] = {}
-    actual_heavy_keys: set[tuple[str, Any, str, str]] = set()
+    actual_heavy_by_res: dict[tuple[str, Any], set[str]] = {}
     all_unpacked_atoms: list[Any] = []
 
     for model in structure:
@@ -1182,6 +1436,7 @@ def _align_restore_and_clean_single_pass(
                 res_key = (chain.id, residue.id)
                 is_std_aa = Polypeptide.is_aa(residue, standard=True)
                 res_atoms = residue.get_unpacked_list()
+                heavy_names = actual_heavy_by_res.setdefault(res_key, set()) if is_std_aa else None
                 for atom in res_atoms:
                     all_unpacked_atoms.append(atom)
                     c = atom.coord
@@ -1191,12 +1446,11 @@ def _align_restore_and_clean_single_pass(
                             f"omm-relax produced non-finite coordinate on {chain.id}:{residue.id[1]}:{atom.get_name()} "
                             f"(altloc={atom.get_altloc()!r})"
                         )
-                    if is_std_aa:
+                    if heavy_names is not None:
                         elem = (getattr(atom, "element", "") or "").strip().upper()
                         aname = atom.get_name().strip().upper()
                         if not (elem in ("H", "D") or (not elem and aname.startswith("H"))):
-                            altloc = atom.get_altloc() or " "
-                            actual_heavy_keys.add((chain.id, residue.id, atom.get_name(), altloc))
+                            heavy_names.add(atom.get_name().strip())
                 if is_std_aa and "CA" in residue:
                     align_ca_by_key[res_key] = residue["CA"]
                 if bfactors:
@@ -1218,14 +1472,16 @@ def _align_restore_and_clean_single_pass(
             f"vs expected {len(ref_ca_by_key)} (missing={missing}, extra={extra})"
         )
 
-    if ref_heavy_coords is not None:
-        expected_heavy_keys = set(ref_heavy_coords.keys())
-        missing_heavy = expected_heavy_keys - actual_heavy_keys
+    if ref_heavy_atoms is not None:
+        missing_heavy: list[tuple[str, Any, str]] = []
+        for res_key, expected_names in ref_heavy_atoms.items():
+            missing_names = expected_names - actual_heavy_by_res.get(res_key, set())
+            for aname in sorted(missing_names):
+                missing_heavy.append((res_key[0], res_key[1], aname))
         if missing_heavy:
-            sample_missing = sorted(missing_heavy)[:5]
             raise RuntimeError(
-                f"omm-relax output missing {len(missing_heavy)}/{len(expected_heavy_keys)} "
-                f"source heavy atoms (e.g. {sample_missing})"
+                f"omm-relax output missing {len(missing_heavy)} source heavy atom(s) "
+                f"(e.g. {missing_heavy[:5]})"
             )
 
     matched_ref_ca = [ref_ca_by_key[k] for k in ref_ca_by_key]
@@ -1243,53 +1499,8 @@ def _align_restore_and_clean_single_pass(
         for line in buf.getvalue().splitlines(keepends=True)
         if line.startswith(_CLEAN_PDB_PREFIXES)
     ]
-
-    atom_line_count = 0
-    matched_published_heavy: set[tuple[str, Any, str, str]] = set()
-    max_published_heavy_disp_sq = 0.0
-    for line in cleaned_lines:
-        if not line.startswith(("ATOM  ", "HETATM")):
-            continue
-        atom_line_count += 1
-        if len(line) < 54:
-            raise RuntimeError(f"omm-relax cleaned PDB contains truncated coordinate line: {line!r}")
-        try:
-            px = float(line[30:38])
-            py = float(line[38:46])
-            pz = float(line[46:54])
-        except ValueError as exc:
-            raise RuntimeError(f"omm-relax cleaned PDB contains unparseable coordinates: {line!r}") from exc
-        if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
-            raise RuntimeError(f"omm-relax cleaned PDB contains non-finite coordinates: {line!r}")
-        if ref_heavy_coords is not None and line.startswith("ATOM  "):
-            ch = line[21:22]
-            try:
-                resseq = int(line[22:26])
-            except ValueError:
-                continue
-            icode = line[26:27]
-            aname = line[12:16].strip()
-            altloc = line[16:17]
-            atom_key = (ch, (" ", resseq, icode), aname, altloc)
-            ref_xyz = ref_heavy_coords.get(atom_key)
-            if ref_xyz is not None:
-                matched_published_heavy.add(atom_key)
-                dx = px - round(ref_xyz[0], 3)
-                dy = py - round(ref_xyz[1], 3)
-                dz = pz - round(ref_xyz[2], 3)
-                d2 = dx * dx + dy * dy + dz * dz
-                if d2 > max_published_heavy_disp_sq:
-                    max_published_heavy_disp_sq = d2
-
-    if atom_line_count == 0:
+    if not any(line.startswith(("ATOM  ", "HETATM")) for line in cleaned_lines):
         raise RuntimeError("omm-relax cleaned output contains no ATOM/HETATM records")
-
-    if require_displacement and ref_heavy_coords is not None:
-        if len(matched_published_heavy) < len(ref_heavy_coords) or max_published_heavy_disp_sq <= 1e-12:
-            raise RuntimeError(
-                "omm-relax output had zero post-alignment heavy-atom coordinate displacement on published PDB "
-                "(possible rigid-body shift or unrelaxed copy-through)"
-            )
 
     with open(work_out, "w", encoding="utf-8") as fh:
         fh.writelines(cleaned_lines)
@@ -1305,12 +1516,6 @@ def _finalize_omm_relax_item(
     if not work_out or not os.path.isfile(work_out) or os.path.getsize(work_out) == 0:
         raise RuntimeError(f"omm-relax produced empty output for {item['basename']}")
 
-    work_out_sha256 = _sha256_file(work_out)
-    if work_out_sha256 == item["work_in_sha256"] or work_out_sha256 == item["src_sha256"]:
-        raise RuntimeError(
-            f"omm-relax produced byte-identical copy-through output for {item['basename']}"
-        )
-
     reconcat_spec = item["reconcat_spec"]
     if reconcat_spec is not None:
         from .biopython_utils import merge_chains_into_single
@@ -1325,8 +1530,7 @@ def _finalize_omm_relax_item(
         work_out,
         item["ref_ca_by_key"],
         item.get("original_bfactors") or {},
-        ref_heavy_coords=item.get("ref_heavy_coords"),
-        require_displacement=True,
+        ref_heavy_atoms=item.get("ref_heavy_atoms"),
     )
 
     def _do_publish() -> None:
@@ -1356,7 +1560,7 @@ def _cleanup_omm_relax_item(item: dict[str, Any] | None) -> None:
     if not item:
         return
     _unregister_staged_work_out(item.get("abort_token"), item.get("work_out"))
-    for key in ("heavy_tmp", "deconcat_tmp", "work_out"):
+    for key in ("faspr_tmp", "heavy_tmp", "deconcat_tmp", "work_out"):
         tmp_file = item.get(key)
         if tmp_file and os.path.isfile(tmp_file):
             try:
@@ -1406,6 +1610,75 @@ def _terminate_and_reap_proc(proc: subprocess.Popen[Any]) -> None:
                     stream.close()
                 except Exception:
                     pass
+
+
+def _run_faspr_repack(
+    in_pdb: str,
+    out_pdb: str,
+    *,
+    faspr_bin: str,
+    faspr_dir: str,
+    omm_binary_path: str,
+    timeout: float,
+    abort_check: Callable[[], bool] | None = None,
+    abort_token: str | None = None,
+) -> float:
+    """Run mandatory ``FASPR`` side-chain repacking before ``omm-relax`` GPU minimization."""
+    if abort_check is not None and abort_check():
+        raise _OmmWorkerAbortedError("FASPR repack aborted before launch")
+
+    t0 = time.monotonic()
+    bin_key = os.path.abspath(omm_binary_path)
+    owner_key = abort_token or f"faspr:{uuid.uuid4().hex}"
+    cmd = [faspr_bin, "-i", os.path.abspath(in_pdb), "-o", os.path.abspath(out_pdb)]
+    proc = subprocess.Popen(
+        cmd,
+        cwd=faspr_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    with _ACTIVE_ONESHOT_LOCK:
+        entry = _ACTIVE_ONESHOT_PROCS.get(owner_key)
+        if entry is None:
+            _ACTIVE_ONESHOT_PROCS[owner_key] = (bin_key, {proc})
+        else:
+            entry[1].add(proc)
+    try:
+        if abort_check is not None and abort_check():
+            _terminate_and_reap_proc(proc)
+            raise _OmmWorkerAbortedError("FASPR repack aborted during launch")
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_and_reap_proc(proc)
+            raise TimeoutError(
+                f"FASPR side-chain repacking timed out after {timeout}s on {os.path.basename(in_pdb)}"
+            ) from exc
+    finally:
+        with _ACTIVE_ONESHOT_LOCK:
+            entry = _ACTIVE_ONESHOT_PROCS.get(owner_key)
+            if entry is not None:
+                entry[1].discard(proc)
+                if not entry[1]:
+                    _ACTIVE_ONESHOT_PROCS.pop(owner_key, None)
+        _terminate_and_reap_proc(proc)
+
+    if abort_check is not None and abort_check():
+        raise _OmmWorkerAbortedError("FASPR repack aborted")
+    if proc.returncode != 0:
+        detail = (stderr_text or stdout_text or "").strip()
+        if len(detail) > 600:
+            detail = detail[-600:]
+        raise RuntimeError(
+            f"FASPR ({faspr_bin}) exited with code {proc.returncode} on "
+            f"{os.path.basename(in_pdb)}: {detail or 'no output'}"
+        )
+    if not os.path.isfile(out_pdb) or os.path.getsize(out_pdb) == 0:
+        raise RuntimeError(
+            f"FASPR ({faspr_bin}) produced empty output for {os.path.basename(in_pdb)}"
+        )
+    return time.monotonic() - t0
 
 
 def _run_omm_relax_oneshot(
@@ -1928,6 +2201,7 @@ def omm_relax_single(
     relaxed_pdb_path: str,
     *,
     binary_path: str | None = None,
+    faspr_path: str | None = None,
     persistent: bool | None = None,
     timeout: float | None = None,
     max_outer: int | None = None,
@@ -1939,13 +2213,15 @@ def omm_relax_single(
     _abort_token: str | None = None,
     _publish_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
-    """Relax a single PDB structure using the CUDA ``omm-relax`` binary.
+    """Relax a single PDB structure using ``FASPR`` side-chain repacking + CUDA ``omm-relax``.
 
-    Never falls back to ``tmol``, ``openmm``, or ``pyrosetta``.
+    ``FASPR`` side-chain repacking is an essential stage of the ``omm-cuda`` pathway;
+    never skips ``FASPR`` and never falls back to ``tmol``, ``openmm``, or ``pyrosetta``.
     """
     if _abort_check is not None and _abort_check():
         raise _OmmWorkerAbortedError("omm-relax aborted before start")
-    resolved_bin = require_omm_relax_binary(binary_path)
+    resolved_faspr_bin, resolved_faspr_dir = _resolve_cached_faspr_binary(faspr_path)
+    resolved_bin = _resolve_cached_omm_relax_binary(binary_path)
     src_pdb = os.path.abspath(pdb_file)
     dst_pdb = os.path.abspath(relaxed_pdb_path)
     if not os.path.isfile(src_pdb):
@@ -1962,6 +2238,7 @@ def omm_relax_single(
                 p_in,
                 p_out,
                 binary_path=resolved_bin,
+                faspr_path=resolved_faspr_bin,
                 persistent=persistent,
                 timeout=timeout,
                 max_outer=max_outer,
@@ -1998,6 +2275,28 @@ def omm_relax_single(
             raise _OmmWorkerAbortedError("omm-relax aborted before prepare")
         item = _prepare_omm_relax_item(src_pdb, dst_pdb, abort_token=_abort_token)
         if _abort_check is not None and _abort_check():
+            raise _OmmWorkerAbortedError("omm-relax aborted before FASPR repack")
+
+        dst_dir = os.path.dirname(dst_pdb) or "."
+        with tempfile.NamedTemporaryFile(
+            dir=dst_dir, prefix=".omm_faspr_", suffix=".pdb", delete=False
+        ) as tf_faspr:
+            faspr_tmp = tf_faspr.name
+        item["faspr_tmp"] = faspr_tmp
+
+        faspr_seconds = _run_faspr_repack(
+            item["work_in"],
+            faspr_tmp,
+            faspr_bin=resolved_faspr_bin,
+            faspr_dir=resolved_faspr_dir,
+            omm_binary_path=resolved_bin,
+            timeout=resolved_timeout,
+            abort_check=_abort_check,
+            abort_token=_abort_token,
+        )
+        item["work_in"] = faspr_tmp
+
+        if _abort_check is not None and _abort_check():
             raise _OmmWorkerAbortedError("omm-relax aborted before execution")
         if use_persistent:
             worker = _get_omm_worker(resolved_bin)
@@ -2024,13 +2323,15 @@ def omm_relax_single(
             abort_check=_abort_check,
             publish_lock=_publish_lock,
         )
+        meta["faspr_seconds"] = round(faspr_seconds, 6)
+        meta["faspr_binary"] = resolved_faspr_bin
         meta["total_seconds"] = round(time.monotonic() - t0, 6)
         meta["binary_path"] = resolved_bin
         if isinstance(perf_report, dict):
             perf_report.update(meta)
         _vprint(
             f"[omm-cuda-Relax] Relaxed {item['basename']} in {meta['total_seconds']:.3f}s "
-            f"(mode={meta.get('mode')})"
+            f"(faspr={faspr_seconds:.3f}s, mode={meta.get('mode')})"
         )
         return meta
     finally:
@@ -2041,6 +2342,7 @@ def omm_relax_batch(
     pdb_pairs: Iterable[tuple[str, str]],
     *,
     binary_path: str | None = None,
+    faspr_path: str | None = None,
     persistent: bool | None = None,
     timeout: float | None = None,
     max_outer: int | None = None,
@@ -2051,19 +2353,20 @@ def omm_relax_batch(
     _abort_token: str | None = None,
     _publish_lock: threading.Lock | None = None,
 ) -> list[dict[str, Any]] | dict[str, Any]:
-    """Relax a batch of ``(input_pdb, output_pdb)`` structures over one warm ``omm-relax`` daemon.
+    """Relax a batch of ``(input_pdb, output_pdb)`` structures with ``FASPR`` + warm ``omm-relax`` daemon.
 
     When called inside an active ``AsyncTmolRelaxScope``, dispatches ``omm-cuda``
     relaxation (followed by optional batched ``tmol`` scoring) asynchronously so
-    monomer AF2 validation overlaps in parallel. Never falls back to ``tmol``,
-    ``openmm``, or ``pyrosetta``.
+    monomer AF2 validation overlaps in parallel. Never skips ``FASPR`` and never
+    falls back to ``tmol``, ``openmm``, or ``pyrosetta``.
     """
     pairs = [(os.path.abspath(src), os.path.abspath(dst)) for src, dst in pdb_pairs]
     if not pairs:
         return []
     if _abort_check is not None and _abort_check():
         raise _OmmWorkerAbortedError("omm-relax batch aborted before start")
-    resolved_bin = require_omm_relax_binary(binary_path)
+    resolved_faspr_bin, _resolved_faspr_dir = _resolve_cached_faspr_binary(faspr_path)
+    resolved_bin = _resolve_cached_omm_relax_binary(binary_path)
     for src_pdb, _dst_pdb in pairs:
         if not os.path.isfile(src_pdb):
             raise FileNotFoundError(f"omm-relax input PDB not found: {src_pdb}")
@@ -2077,6 +2380,7 @@ def omm_relax_batch(
             return omm_relax_batch(
                 norm_pairs,
                 binary_path=resolved_bin,
+                faspr_path=resolved_faspr_bin,
                 persistent=persistent,
                 timeout=timeout,
                 max_outer=max_outer,
@@ -2106,6 +2410,7 @@ def omm_relax_batch(
                 pdb_file,
                 relaxed_pdb_path,
                 binary_path=resolved_bin,
+                faspr_path=resolved_faspr_bin,
                 persistent=persistent,
                 timeout=timeout,
                 max_outer=max_outer,

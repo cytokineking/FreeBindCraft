@@ -23,7 +23,6 @@ from functions import (
     colabdesign_utils,
     contracts,
     cuda_policy,
-    cuda_stream_runner,
     cuda_utils,
     design_loop,
     mpnn_patches,
@@ -553,8 +552,6 @@ class TestOrthogonalSeamsAndInvariants(unittest.TestCase):
         self.assertEqual(af2_padding.select_padded_length(217), 217)
         self.assertEqual(af2_kernels_pallas.enable_pallas_validation_kernels(require_cuda=False), {})
         self.assertIsNone(af2_kernels_pallas.select_validation_attention_kernel(compute_capability=(12, 0), validation_only=True))
-        self.assertFalse(cuda_stream_runner.is_multi_stream_enabled())
-        self.assertEqual(cuda_stream_runner.run_monomer_predictions(lambda x: x * 2, [1, 2, 3]), [2, 4, 6])
 
         loc = len((ROOT / "functions" / "af2_graph_patches.py").read_text(encoding="utf-8").splitlines())
         self.assertLessEqual(loc, 350)
@@ -575,7 +572,6 @@ class TestOrthogonalSeamsAndInvariants(unittest.TestCase):
             "functions/af2_kernels_pallas.py",
             "functions/val_scan.py",
             "functions/relax_backends.py",
-            "functions/cuda_stream_runner.py",
         }
         self.assertTrue(expected_seams.issubset(set(lint_repo.SEAM_LAZY_RUNTIME_MODULES)))
 

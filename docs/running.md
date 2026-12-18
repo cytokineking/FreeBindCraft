@@ -63,6 +63,8 @@ The advanced preset's `max_trajectories` applies across the campaign.
 Binder lengths are sampled uniformly from the configured target range on every trajectory, while resident AlphaFold2 design/validation runtimes and shared parameter, optimizer, and ProteinMPNN caches stay active automatically.
 When exploring a range of binder lengths (for example, `65–150` residues), adaptive length padding (`FREEBINDCRAFT_PAD_DESIGN=auto`, `FREEBINDCRAFT_PAD_VALIDATION=auto`) groups nearby lengths into a small set of shared padded shapes on CUDA and Apple Silicon Metal (`4stage`, `3stage`, `2stage`, and `greedy` protocols) to avoid repeated recompilation while writing saved structures with the exact requested residue counts.
 On eligible Apple Silicon hosts and single-worker NVIDIA GPUs with `≥ 40 GiB` total VRAM (and `≥ 3 GiB` free headroom, without an active NVIDIA MPS daemon), `tmol` relaxation and interface scoring run in the background alongside validation and the start of the next trajectory.
+On Linux with `--backend pyrosetta`, FreeBindCraft automatically runs PyRosetta relaxation and scoring across a parallel CPU worker pool (`--pyrosetta-workers auto`, scaling with available CPUs/cgroup quota and RAM; pass `--pyrosetta-workers 0` to run sequentially), launching parallel waves in stock ProteinMPNN order so selection matches sequential BindCraft without AF2 proxy bias. On Linux NVIDIA GPUs with `--backend openmm`, relaxation defaults to `FASPR` side-chain repacking followed by native CUDA Amber99SB minimization (`omm-cuda`) when available and falls back automatically to legacy Python OpenMM otherwise (pass `--relax-backend legacy` to force legacy `ff14SB + OBC2 + FASPR`).
+Empirical trajectory early exit (`--early-exit safe` by default) stops near-zero-probability trajectories at Step 75 while protecting β-sheet-flagged 4-stage trajectories and automatically stepping down or disabling itself on flexible, 4-stage interface-redesign, β-sheet, peptide-MPNN, and filterless presets; pass `--early-exit balanced` for faster 5-checkpoint pruning, `--early-exit shadow` to audit decisions in `early_exit_shadow.jsonl`, or `--early-exit off` to disable it ([early-exit methodology and guardrails](early_exit.md)).
 Run `--warmup-only` once with persistent disk caching enabled to pre-compile configured design, validation, and base target-fixed ProteinMPNN shapes before launching workers (when `mpnn_fix_interface=true` without static-mask MPNN, trajectories with distinct interface-residue counts still compile lazily).
 
 ## Interpret the filters and rank
@@ -79,9 +81,17 @@ unsatisfied H-bond metrics. With OpenMM, some fields are missing and five fixed 
 can satisfy thresholds without measuring the intended property.
 Read the exact values before comparing pass rates across engines. [Metric contract](reference.md#backend-metrics)
 
-By default final designs are ranked by `Average_i_pTM`. Pass `--rank-by ipSAE` to sort by
-`Average_ipSAE`, or `--mol1` / `--rank-by mol1` to validate accepted complexes with Mol-1
-and rank by `Mol1_Interface_ipTM` ([Optional Mol-1 validation and ranking](#optional-mol-1-validation-and-ranking)).
+By default (when `--mol1` is off), final designs are ranked by `Average_i_pTM` and each backbone stops once `max_mpnn_sequences` (default `2`) pass filters in ProteinMPNN order. Pass `--screen-all-mpnn` on any backend to screen all ProteinMPNN variants with AF2 first and relax in descending `--rank-by` order (`Average_i_pTM` with `ipSAE` tie-break, or `Average_ipSAE` when `--rank-by ipSAE` is set) until `max_mpnn_sequences` pass filters.
+
+**Choosing `--screen-all-mpnn` (time vs. quality trade-offs):**
+
+| Workflow | Default | Time impact | Design-quality trade-off |
+| --- | --- | --- | --- |
+| **Stock order** *(no `--mol1`)* | Default | Baseline | Stops at the first `max_mpnn_sequences` filter-passing clones in ProteinMPNN order without biasing toward AF2-only `i_pTM`. |
+| **`--screen-all-mpnn`** *(no `--mol1`)* | Opt-in | Small overhead (`~0.32 s` per extra AF2 screen on RTX PRO 6000; observed `−3.5%` wall on `openmm` and `+4.6%` on `tmol` in a 20-attempt PD-L1 run; `pyrosetta` not yet measured head-to-head; see [MPNN/Mol-1 benchmarks](../performance_data/README.md#full-pool-mpnn-screening---screen-all-mpnn-and-per-backbone-mol-1-selection)) | Lifts accepted AF2 `i_pTM` (`+0.04–0.05`) and `ipSAE` (`+0.05–0.08`) by relaxing the strongest AF2 variants per backbone first. Does **not** improve orthogonal Mol-1 pose agreement on its own. |
+| **`--mol1`** *(pool selection)* | `--screen-all-mpnn` **on** | Relaxes/filters all AF2-passing variants + `~3.1 s/design` batched Mol-1 (`RTX PRO 6000`) | Compares every filter-passing variant per backbone with Mol-1 (`≤ 2.5 Å`, clash-free first, then `Mol1_Interface_ipTM`); lifted pose-consistent hits from `9/20` (stock) and `6/20` (AF2 `i_pTM`) to `15/20` across 10 multi-passer backbones (cross-model agreement, not wet-lab binding). Pass `--no-screen-all-mpnn` for fast validate-only scoring of kept stock designs. |
+
+Pass `--rank-by ipSAE` to sort by `Average_ipSAE`, or `--mol1` / `--rank-by mol1` to compare all filter-passing variants per backbone with Mol-1 and rank by `Mol1_Interface_ipTM` ([Optional Mol-1 selection, validation and ranking](#optional-mol-1-validation-and-ranking)).
 The fork records trajectory ipSAE, per-model ipSAE and the model average.
 When opening older CSVs it migrates headers and preserves existing data.
 A newly added column can be empty for a historical row.
@@ -93,11 +103,12 @@ A newly added column can be empty for a historical row.
 | `Trajectory/` | Designed backbones, relaxed structures, clashing and low-confidence trajectories, optional plots, animations and pickles. |
 | `MPNN/` | Sequence variants, binder predictions and relaxed complexes. |
 | `Accepted/`, `Accepted/Ranked/` | Passing complexes and final rank-prefixed PDBs. |
-| `Mol1/` | Optional Mol-1 validation outputs (`mol1_scores.csv`, `predictions/`, `target_manifest.json`, `templates/`, `msas/`). |
+| `Mol1/` | Optional Mol-1 outputs (`mol1_scores.csv`, `predictions/`, `Pool/` per-backbone staging, `target_manifest.json`, `templates/`, `msas/`). |
 | `Rejected/` | Rejected structures retained by the run. |
 | `trajectory_stats.csv`, `mpnn_design_stats.csv` | Trajectory and sequence/model measurements. |
 | `final_design_stats.csv` | Accepted designs updated incrementally during the run (blank `Rank` until finalization rewrites it sorted with `Rank` `1..N` matching `Accepted/Ranked/`; includes 13 left-joined `Mol1_*` columns when `Mol1/mol1_scores.csv` exists; check `.campaign_state.json` `finalized` for completion). |
 | `failure_csv.csv`, `rejected_mpnn_full_stats.csv` | Failure counts and rejected-sequence statistics. |
+| `early_exit_shadow.jsonl` | Read-only early-exit audit log written when running `--early-exit shadow`. |
 
 ## Resume or finalize
 
@@ -110,7 +121,7 @@ For CPU-only ranking of an existing run, invoke (or use `./run_apple_silicon.sh`
 python bindcraft.py --settings settings_target/my_target.json --finalize-only --rank-by ipSAE
 ```
 
-`--finalize-only` (including `--finalize-only --rank-by mol1`) is **strictly CPU-only and network-free**: it only re-gates and ranks existing `Mol1/mol1_scores.csv` rows and never calls `cf-af3` or the MSA server. Use `python3 extras/rescore_accepted_with_mol1.py` to generate or replace Mol-1 predictions.
+`--finalize-only` (including `--finalize-only --rank-by mol1`) is **strictly CPU-only and network-free**: it only re-gates and ranks existing `Mol1/mol1_scores.csv` rows and never calls `cf-af3` or the MSA server (if a `--mol1` run stopped with pending per-backbone pools, `--finalize-only` warns, ranks currently accepted designs, and leaves the pending pools resumable). Use `python3 extras/rescore_accepted_with_mol1.py` to generate or replace Mol-1 predictions on accepted designs.
 
 Sidecar telemetry is on by default for active campaign runs (`--finalize-only` exits before
 recorder initialization). Active invocations write process and device events to
@@ -142,12 +153,16 @@ in `--bin-dir`.
 
 ### Run a campaign with Mol-1
 
-Enable Mol-1 co-folding with `--mol1` (which also defaults `--rank-by` to `mol1` unless
-another metric is explicitly chosen; use `./run_apple_silicon.sh` on Apple Silicon):
+Enable Mol-1 orthogonal selection and validation with `--mol1` (which also defaults `--rank-by` to `mol1` and `--screen-all-mpnn` on; use `./run_apple_silicon.sh` on Apple Silicon):
 
 ```bash
 python bindcraft.py -s settings_target/my_target.json --mol1
 ```
+
+On filtered campaigns (`num_seqs > max_mpnn_sequences`), `--mol1` evaluates all AF2-passing variants on each backbone through relaxation and filters, stages filter-passing variants privately under `Mol1/Pool/<trajectory>/`, and reserves up to `max_mpnn_sequences` (default `2`) campaign slots per productive backbone. Because `Accepted/` is populated once design workers exit and the single post-worker `cf-af3 --model=mol1 --batch` pass promotes the best Mol-1 winners per backbone (100% free GPU VRAM across CUDA, MPS, multi-GPU, and Apple Silicon), `Accepted/` stays empty while pools are accumulating and live logs report reserved slots toward `number_of_final_designs`.
+
+- **Faster validate-only mode (`--mol1 --no-screen-all-mpnn`):** Keeps stock stop-at-`max_mpnn_sequences` selection and runs Mol-1 only on the kept designs (also used automatically when filters are inactive or `max_mpnn_sequences >= num_seqs`). On very large targets where you want a bounded per-backbone Mol-1 comparison budget, see `--mol1-pool` in [Campaign CLI](reference.md#campaign-cli).
+- Check the pose status as well as the score: a high `Mol1_Interface_ipTM` can accompany a shifted pose (`> 2.5 Å`), which is strictly demoted to Tier 1. Use `--rank-by ipSAE` alongside `--mol1` to select winners per backbone with Mol-1 and sort the final shortlist by AF2 `ipSAE`.
 
 Use `--mol1-bin PATH` (or `CF_AF3_BIN` / `BINDCRAFT_MOL1_BIN`) to point to an explicit
 `cf-af3` binary, `--mol1-weights-dir DIR` (or `LOCALFOLD_WEIGHTS_DIR`) to select the
@@ -204,22 +219,13 @@ python bindcraft.py -s settings_target/my_target.json --finalize-only --rank-by 
 python bindcraft.py -s settings_target/my_target.json --finalize-only --rank-by mol1 --mol1-max-rmsd 3.0
 ```
 
-### Inline scoring, catch-up, and post-hoc rescoring
+### Pool selection, inline validation, and crash recovery
 
-During design runs, opportunistic **inline** Mol-1 scoring runs immediately after a design
-is accepted when memory headroom is sufficient (VRAM-gated and fail-open on high-VRAM
-single-worker non-MPS NVIDIA GPUs and `>= 64 GiB` Apple Silicon hosts; override via
-`BINDCRAFT_MOL1_INLINE=auto|0|1`). If a worker defers inline scoring—including under
-multi-worker GPU packing or active NVIDIA MPS—guaranteed **post-worker catch-up** scores
-all remaining accepted designs once design workers exit and release GPU memory.
-Budget-exhausted incomplete campaigns (`max_attempts`, `max_trajectories`,
-`low_acceptance_rate`) run post-worker Mol-1 catch-up automatically. Runs aborted via
-`Ctrl-C` / `SIGINT` / SLURM `SIGTERM` or a worker crash preserve any already-completed
-inline scores in `Mol1/mol1_scores.csv` and can be finished anytime with
-`python3 extras/rescore_accepted_with_mol1.py`.
+- **Default `--mol1` (per-backbone pool selection):** Design workers never run inline Mol-1; after workers exit and release GPU memory, the coordinator runs one batched `cf-af3 --model=mol1 --batch` pass per distinct GPU (retrying any unfinished item individually at unchanged depth) and promotes the top `max_mpnn_sequences` winners per backbone atomically into `Accepted/` and `Mol1/mol1_scores.csv`. If a run is interrupted (`Ctrl-C` / `SIGINT` / SLURM `SIGTERM`) or a prediction fails, completed pool predictions stay cached under `Mol1/Pool/`. You can resume cleanly with the same command, tweak Mol-1 settings (`--mol1-samples`, `--mol1-max-rmsd`, etc.), lower `number_of_final_designs`, move the campaign folder, or resume without `--mol1` (which warns and releases pending reservations while keeping staged files intact).
+- **Validate-only mode (`--mol1 --no-screen-all-mpnn`):** Opportunistic **inline** Mol-1 scoring runs immediately after a design is accepted when memory headroom is sufficient (VRAM-gated and fail-open on high-VRAM single-worker non-MPS NVIDIA GPUs and `>= 48 GiB` total / `>= 16 GiB` available Apple Silicon hosts; override via `BINDCRAFT_MOL1_INLINE=auto|0|1`). If a worker defers inline scoring—including under multi-worker GPU packing or active NVIDIA MPS—post-worker catch-up scores remaining accepted designs once workers exit and release GPU memory.
 
-To score or re-score accepted designs from an already-completed or interrupted campaign,
-run `python3 extras/rescore_accepted_with_mol1.py` ([Utilities](reference.md#utilities)).
+To score or re-score accepted designs from an existing campaign,
+run `python3 extras/rescore_accepted_with_mol1.py` ([Utilities](reference.md#utilities)) — if pending pools remain, it warns, scores and ranks currently `Accepted/` designs, and leaves the pending pools resumable.
 
 ## Inspect campaign outcomes
 

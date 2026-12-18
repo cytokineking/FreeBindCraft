@@ -10,7 +10,7 @@ or load heavy scientific runtimes.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass
@@ -65,6 +65,15 @@ MOL1_MANIFEST_FILENAME: str = "target_manifest.json"
 MOL1_TEMPLATE_RELPATH: str = "templates/target_template.pdb"
 MOL1_MSAS_SUBDIR: str = "msas"
 MOL1_PREDICTIONS_SUBDIR: str = "predictions"
+MOL1_POOL_SUBDIR: str = "Pool"
+MOL1_POOL_MANIFEST_FILENAME: str = "pool.json"
+MOL1_POOL_SCORES_FILENAME: str = "pool_scores.json"
+
+_BATCH_SUPPORT_CACHE: dict[tuple[str, float | None], bool] = {}
+
+
+class Mol1PoolSelectionError(RuntimeError):
+    """Raised when Mol-1 per-backbone pool scoring or promotion fails resumably."""
 
 MOL1_SCORE_COLUMNS: tuple[str, ...] = _contracts.MOL1_SCORE_COLUMNS
 is_mol1_rank_by = _contracts.is_mol1_rank_by
@@ -81,7 +90,7 @@ MOL1_LEDGER_COLUMNS: tuple[str, ...] = (
     "Mol1_Template",
     "Mol1_Max_RMSD",
     "Mol1_Prediction_Hash",
-    "Mol1_Accepted_SHA256",
+    "Mol1_Accepted_Stat",
     "Mol1_Runtime_s",
     "Mol1_CIF",
     "Mol1_Accepted_PDB",
@@ -231,6 +240,57 @@ def _effective_timeout(env_var: str, default_s: float, env: Mapping[str, str] | 
 # Binary discovery, preflight, and config resolution
 # ---------------------------------------------------------------------------
 
+def _abs_path(p: str | os.PathLike) -> Path:
+    """Return an absolute Path without rewriting platform symlinks (e.g. macOS /var -> /private/var)."""
+    return Path(os.path.abspath(os.path.expanduser(str(p))))
+
+
+def _abs_bin_arg(bin_path: str) -> str:
+    raw = str(bin_path).strip()
+    if not raw:
+        return raw
+    if os.sep in raw or (os.altsep and os.altsep in raw) or raw.startswith("~"):
+        return str(_abs_path(raw))
+    return raw
+
+
+def _file_stat_token(path: str | os.PathLike) -> str:
+    """Cheap file-stat token (size:mtime_ns) to detect reference PDB changes without hashing."""
+    try:
+        st = os.stat(path)
+        return f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return ""
+
+
+def _resolve_template_spec(design_path: str | os.PathLike, manifest: Mapping[str, object]) -> str:
+    """Resolve template PDB paths in ``template_spec`` against the current campaign root."""
+    raw_spec = str(manifest.get("template_spec") or "").strip()
+    root = _abs_path(design_path)
+    mol1_dir = root / MOL1_DIRNAME
+    default_tmpl = mol1_dir / MOL1_TEMPLATE_RELPATH
+    if not raw_spec:
+        if default_tmpl.is_file():
+            cids = list(manifest.get("template_chain_ids") or manifest.get("target_chains") or [])
+            if cids:
+                return "+".join(f"{default_tmpl}:{cid}@{idx}" for idx, cid in enumerate(cids))
+        return ""
+    resolved_parts: list[str] = []
+    for part in raw_spec.split("+"):
+        if ":" in part:
+            path_str, chain_tok = part.rsplit(":", 1)
+            cand = Path(os.path.expanduser(path_str))
+            if default_tmpl.is_file() and (cand.name == default_tmpl.name or not cand.is_file()):
+                cand = default_tmpl
+            elif not cand.is_absolute():
+                abs_cwd = _abs_path(cand)
+                cand = abs_cwd if abs_cwd.is_file() else (default_tmpl if default_tmpl.is_file() else abs_cwd)
+            resolved_parts.append(f"{cand}:{chain_tok}")
+        else:
+            resolved_parts.append(part)
+    return "+".join(resolved_parts)
+
+
 def resolve_cf_af3_binary(
     explicit_bin: str | None = None,
     *,
@@ -242,7 +302,7 @@ def resolve_cf_af3_binary(
     root = Path(repo_root).resolve() if repo_root is not None else _REPO_ROOT
 
     def _is_exec(p: Path) -> str | None:
-        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+        return str(_abs_path(p)) if p.is_file() and os.access(p, os.X_OK) else None
 
     if explicit_bin is not None and str(explicit_bin).strip():
         cand = Path(os.path.expanduser(str(explicit_bin).strip()))
@@ -267,19 +327,6 @@ def resolve_cf_af3_binary(
     if which_bin:
         return _is_exec(Path(which_bin))
     return None
-
-
-def cf_af3_binary_fingerprint(cf_af3_bin: str | os.PathLike | None) -> str:
-    """Short SHA-256 fingerprint of the resolved ``cf-af3`` executable for cache provenance."""
-    if not cf_af3_bin:
-        return ""
-    try:
-        resolved = Path(cf_af3_bin).resolve()
-        if resolved.is_file():
-            return _sha256_file(resolved)[:16]
-    except OSError:
-        pass
-    return ""
 
 
 def _arg_attr(args: object | None, *names: str, default: object = None) -> object:
@@ -787,11 +834,10 @@ def _extract_requested_target_chains(
     return [by_id[cid] for cid in requested]
 
 
-def _write_clean_target_template_pdb(
+def _format_clean_target_template_pdb(
     chains_data: Sequence[_ChainData],
-    dest_path: Path,
-) -> list[str]:
-    """Write normalized single-model heavy-atom template PDB with canonical 1-char chain IDs."""
+) -> tuple[list[str], str]:
+    """Format normalized single-model heavy-atom template PDB with canonical 1-char chain IDs."""
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
     used: set[str] = set()
     template_chain_ids: list[str] = []
@@ -820,11 +866,19 @@ def _write_clean_target_template_pdb(
         lines.append(f"TER   {serial % 100000:5d}      {ch.residues[-1].resname:>3s} {out_cid:1s}\n")
         serial += 1
     lines.append("END\n")
+    return template_chain_ids, "".join(lines)
 
+
+def _write_clean_target_template_pdb(
+    chains_data: Sequence[_ChainData],
+    dest_path: Path,
+) -> tuple[list[str], str]:
+    """Write normalized single-model heavy-atom template PDB and return ``(chain_ids, sha256_16)``."""
+    template_chain_ids, text = _format_clean_target_template_pdb(chains_data)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     with _campaign_state._atomic_write_file(dest_path, newline="") as stream:
-        stream.writelines(lines)
-    return template_chain_ids
+        stream.write(text)
+    return template_chain_ids, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 # ---------------------------------------------------------------------------
@@ -1093,9 +1147,43 @@ def compute_mol1_prediction_hash(
     target_seqs: Sequence[str],
     config: Mol1Config,
     template_sha256: str = "",
+    template_chain_ids: Sequence[str] = (),
+    msa_sha256: Sequence[str] = (),
+) -> str:
+    """Portable fold cache key (schema v3: independent of local paths, GPU, or binary build)."""
+    target_content = {
+        "template_chain_ids": list(template_chain_ids) if config.use_template else [],
+        "template_sha256": template_sha256 if config.use_template else "",
+        "msa_sha256": list(msa_sha256) if config.use_msa else [],
+    }
+    target_digest = hashlib.sha256(
+        json.dumps(target_content, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+    payload = {
+        "schema": 3,
+        "model": "mol1",
+        "target_seqs": list(target_seqs),
+        "use_template": bool(config.use_template),
+        "use_msa": bool(config.use_msa),
+        "target_content_digest": target_digest,
+        "recycles": int(config.recycles),
+        "samples": int(config.samples),
+        "steps": int(config.steps),
+        "seed": int(config.seed),
+        "no_fp8": bool(config.no_fp8),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _compute_legacy_v2_prediction_hash(
+    *,
+    target_seqs: Sequence[str],
+    config: Mol1Config,
+    template_sha256: str = "",
     msa_sha256: Sequence[str] = (),
     cf_af3_fingerprint: str = "",
 ) -> str:
+    """Reconstruct v2.4-v2.6 cache key from a prior manifest's ``cf_af3_fingerprint``."""
     payload = {
         "schema": 2,
         "target_seqs": list(target_seqs),
@@ -1127,19 +1215,30 @@ def prepare_mol1_target(
 ) -> dict:
     """Prepare normalized target template, cached target-only MSAs, and ``target_manifest.json``.
 
-    Never mutates disk when ``fetch_msa=False`` and a matching cached manifest already exists.
-    When fetching MSAs for multiple chains, stages new A3M files and commits the manifest
-    atomically only after every eligible target chain succeeds.
+    Never mutates disk when ``allow_write=False``. When ``allow_write=True``, always refreshes
+    the template and manifest from current inputs (fetching MSAs only when ``fetch_msa=True``
+    and cached A3Ms are missing or invalid).
     """
-    mol1_dir = Path(design_path) / MOL1_DIRNAME
+    del cf_af3_bin  # Fold cache identity is portable across cf-af3 builds.
+    root = _abs_path(design_path)
+    mol1_dir = root / MOL1_DIRNAME
     manifest_path = mol1_dir / MOL1_MANIFEST_FILENAME
     template_path = mol1_dir / MOL1_TEMPLATE_RELPATH
     msas_dir = mol1_dir / MOL1_MSAS_SUBDIR
-    fp = cf_af3_binary_fingerprint(cf_af3_bin)
     requested_chains = _parse_requested_chains(chains)
     server_display = sanitize_url_for_display(config.msa_server)
 
-    existing = load_mol1_manifest(design_path)
+    existing = load_mol1_manifest(root)
+    old_v2_fp = (
+        str(existing.get("cf_af3_fingerprint") or existing.get("legacy_cf_af3_fingerprint") or "")
+        if isinstance(existing, dict)
+        and (
+            existing.get("schema_version") == 2
+            or "cf_af3_fingerprint" in existing
+            or "legacy_cf_af3_fingerprint" in existing
+        )
+        else None
+    )
 
     # Parse target structure if available; otherwise reuse cached manifest if chains match.
     chains_data: list[_ChainData] | None = None
@@ -1162,7 +1261,6 @@ def prepare_mol1_target(
             f"and no cached manifest exists at {manifest_path}."
         )
 
-    # Check if cached manifest + files are already valid so fetch_msa=False stays read-only.
     existing_msa_files = list((existing or {}).get("msa_files") or [])
     existing_server = str((existing or {}).get("msa_server_display") or "")
     existing_seqs = list((existing or {}).get("target_seqs") or [])
@@ -1179,38 +1277,62 @@ def prepare_mol1_target(
         )
     )
 
-    def _ro_manifest() -> dict:
-        tmpl_sha = _sha256_file(template_path)[:16] if (config.use_template and template_path.is_file()) else ""
-        rels = existing_msa_files if len(existing_msa_files) == len(target_seqs) else [""] * len(target_seqs)
-        shas = [
-            (_sha256_file(mol1_dir / rel)[:16] if (config.use_msa and rel and (mol1_dir / rel).is_file()) else "")
-            for rel in rels
-        ]
+    def _legacy_hash_if_applicable(tmpl_sha: str, msa_shas_list: Sequence[str]) -> str:
+        if old_v2_fp is None:
+            return ""
+        return _compute_legacy_v2_prediction_hash(
+            target_seqs=target_seqs,
+            config=config,
+            template_sha256=tmpl_sha,
+            msa_sha256=msa_shas_list,
+            cf_af3_fingerprint=old_v2_fp,
+        )
+
+    if not allow_write:
+        if chains_data is not None:
+            ro_chain_ids, ro_text = _format_clean_target_template_pdb(chains_data)
+            tmpl_sha = hashlib.sha256(ro_text.encode("utf-8")).hexdigest()[:16] if config.use_template else ""
+        else:
+            ro_chain_ids = list((existing or {}).get("template_chain_ids") or target_chains)
+            tmpl_sha = _sha256_file(template_path)[:16] if (config.use_template and template_path.is_file()) else ""
+        if config.use_msa:
+            if msa_files_valid:
+                rels = list(existing_msa_files)
+                shas = [_sha256_file(mol1_dir / rel)[:16] if rel else "" for rel in rels]
+            else:
+                rels = [""] * len(target_seqs)
+                shas = ["__missing_msa__"] * len(target_seqs)
+        else:
+            rels = [""] * len(target_seqs)
+            shas = []
         out = dict(existing or {})
-        out.setdefault("target_chains", target_chains)
-        out.setdefault("target_seqs", target_seqs)
+        out["target_chains"] = target_chains
+        out["template_chain_ids"] = ro_chain_ids
+        out["target_seqs"] = target_seqs
+        out["msa_files"] = rels
+        if config.use_template:
+            resolved_spec = _resolve_template_spec(root, out)
+            if resolved_spec:
+                out["template_spec"] = resolved_spec
         out["prediction_hash"] = compute_mol1_prediction_hash(
             target_seqs=target_seqs,
             config=config,
             template_sha256=tmpl_sha,
+            template_chain_ids=ro_chain_ids,
             msa_sha256=shas,
-            cf_af3_fingerprint=fp or str((existing or {}).get("cf_af3_fingerprint") or ""),
         )
+        legacy_h = _legacy_hash_if_applicable(tmpl_sha, shas)
+        if legacy_h:
+            out["legacy_v2_prediction_hash"] = legacy_h
         return out
-
-    if not allow_write or (
-        not fetch_msa and existing is not None and template_path.is_file()
-        and existing_seqs == target_seqs and ((not config.use_msa) or msa_files_valid)
-    ):
-        return _ro_manifest()
 
     # Write or keep normalized template PDB.
     mol1_dir.mkdir(parents=True, exist_ok=True)
     if chains_data is not None:
-        template_chain_ids = _write_clean_target_template_pdb(chains_data, template_path)
+        template_chain_ids, template_sha = _write_clean_target_template_pdb(chains_data, template_path)
     else:
         template_chain_ids = list((existing or {}).get("template_chain_ids") or target_chains)
-    template_sha = _sha256_file(template_path)[:16] if template_path.is_file() else ""
+        template_sha = _sha256_file(template_path)[:16] if template_path.is_file() else ""
 
     template_spec = "+".join(
         f"{template_path}:{cid}@{idx}" for idx, cid in enumerate(template_chain_ids)
@@ -1287,12 +1409,13 @@ def prepare_mol1_target(
         target_seqs=target_seqs,
         config=config,
         template_sha256=template_sha,
+        template_chain_ids=template_chain_ids,
         msa_sha256=msa_shas,
-        cf_af3_fingerprint=fp,
     )
+    legacy_h = _legacy_hash_if_applicable(template_sha, msa_shas)
 
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
         "updated_at": _utc_now(),
         "starting_pdb": str(starting_pdb) if starting_pdb is not None else (existing or {}).get("starting_pdb"),
         "target_chains": target_chains,
@@ -1312,10 +1435,13 @@ def prepare_mol1_target(
         "seed": int(config.seed),
         "no_fp8": bool(config.no_fp8),
         "max_rmsd": float(config.max_rmsd),
-        "cf_af3_fingerprint": fp,
         "prediction_hash": pred_hash,
     }
+    if old_v2_fp is not None:
+        manifest["legacy_cf_af3_fingerprint"] = old_v2_fp
     _campaign_state.atomic_write_json(manifest_path, manifest)
+    if legacy_h:
+        manifest["legacy_v2_prediction_hash"] = legacy_h
     return manifest
 
 
@@ -1854,10 +1980,6 @@ def upsert_mol1_score_row(
 
 
 def _read_ledger_unlocked(scores_path: Path) -> dict[str, dict[str, str]]:
-    if not scores_path.exists() and not scores_path.is_symlink():
-        return {}
-    if scores_path.is_symlink():
-        raise _campaign_state.InventoryValidationError(f"{scores_path.name} must not be a symlink")
     if not scores_path.is_file() or scores_path.stat().st_size == 0:
         return {}
     rows: dict[str, dict[str, str]] = {}
@@ -1884,6 +2006,7 @@ def regate_mol1_scores_offline(
     *,
     max_rmsd: float | None = None,
     active_designs: set[str] | None = None,
+    expected_prediction_hash: str | None = None,
 ) -> dict[str, int]:
     """Strictly CPU-only, network-free re-gating of existing ``Mol1/mol1_scores.csv`` rows.
 
@@ -1906,6 +2029,15 @@ def regate_mol1_scores_offline(
             stale = [k for k in rows if k not in active_designs]
             if stale:
                 for k in stale:
+                    del rows[k]
+                changed = True
+        if expected_prediction_hash:
+            incompat = [
+                k for k, r in rows.items()
+                if (r.get("Mol1_Prediction_Hash") or "").strip() not in ("", expected_prediction_hash)
+            ]
+            if incompat:
+                for k in incompat:
                     del rows[k]
                 changed = True
         for dname, row in rows.items():
@@ -2000,6 +2132,13 @@ def _run_subprocess_bounded(
                 return int(proc.returncode or 0), stdout or "", stderr or ""
             except subprocess.TimeoutExpired:
                 continue
+    except KeyboardInterrupt:
+        _terminate_group()
+        raise InterruptedError("cf-af3 subprocess interrupted")
+    except BaseException:
+        if proc.poll() is None:
+            _terminate_group()
+        raise
     finally:
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
@@ -2044,43 +2183,46 @@ def _build_cf_af3_command(
     staged_binder_a3m: Path,
     memory_gb: int | None = None,
 ) -> list[str]:
-    mol1_dir = design_path / MOL1_DIRNAME
+    root = _abs_path(design_path)
+    mol1_dir = root / MOL1_DIRNAME
+    abs_staged_cif = _abs_path(staged_cif)
+    abs_staged_binder_a3m = _abs_path(staged_binder_a3m)
     target_seqs = list(manifest["target_seqs"])
     seq_arg = ":".join([*target_seqs, binder_seq])
 
     cmd = [
-        cf_af3_bin,
+        _abs_bin_arg(cf_af3_bin),
         "--model=mol1",
         f"--sequence={seq_arg}",
         f"--recycles={int(config.recycles)}",
         f"--steps={int(config.steps)}",
         f"--samples={int(config.samples)}",
         f"--seed={int(config.seed)}",
-        f"--out={staged_cif}",
+        f"--out={abs_staged_cif}",
     ]
     if config.use_template:
-        tmpl_spec = str(manifest.get("template_spec") or "")
+        tmpl_spec = _resolve_template_spec(root, manifest)
         if tmpl_spec:
             cmd.append(f"--template={tmpl_spec}")
     if config.use_msa:
         msa_rels = list(manifest.get("msa_files") or [])
         if any(bool(r) for r in msa_rels):
             # Single-sequence dummy A3M for short target chains & de novo binder (NEVER searched).
-            staged_binder_a3m.write_text(f">query\n{binder_seq}\n", encoding="utf-8")
+            abs_staged_binder_a3m.write_text(f">query\n{binder_seq}\n", encoding="utf-8")
             a3m_parts: list[str] = []
             for idx, (seq, rel) in enumerate(zip(target_seqs, msa_rels)):
                 if rel and (mol1_dir / rel).is_file():
-                    a3m_parts.append(str(mol1_dir / rel))
+                    a3m_parts.append(str(_abs_path(mol1_dir / rel)))
                 else:
-                    short_a3m = staged_cif.parent / f"target_short_{idx}.a3m"
+                    short_a3m = abs_staged_cif.parent / f"target_short_{idx}.a3m"
                     short_a3m.write_text(f">query\n{seq}\n", encoding="utf-8")
-                    a3m_parts.append(str(short_a3m))
-            a3m_parts.append(str(staged_binder_a3m))
+                    a3m_parts.append(str(_abs_path(short_a3m)))
+            a3m_parts.append(str(abs_staged_binder_a3m))
             cmd.append(f"--a3m={','.join(a3m_parts)}")
     if config.no_fp8:
         cmd.append("--no-fp8")
     if config.weights_dir:
-        cmd.append(f"--weights-dir={config.weights_dir}")
+        cmd.append(f"--weights-dir={_abs_path(config.weights_dir)}")
     if memory_gb is not None and int(memory_gb) > 0:
         cmd.append(f"--memory={int(memory_gb)}")
     return cmd
@@ -2114,7 +2256,7 @@ def score_design_mol1(
     Preserves any previously valid prediction outputs on disk if a replacement attempt fails.
     """
     t0 = time.monotonic()
-    root = Path(design_path)
+    root = _abs_path(design_path)
     mol1_dir = root / MOL1_DIRNAME
     pred_dir = mol1_dir / MOL1_PREDICTIONS_SUBDIR
     pred_dir.mkdir(parents=True, exist_ok=True)
@@ -2123,8 +2265,8 @@ def score_design_mol1(
     pub_cif = pred_dir / f"{safe_stem}.cif"
     binder_seq = sequence.strip().upper()
     target_seqs = list(manifest["target_seqs"])
-    acc_path = Path(accepted_pdb)
-    acc_sha = _sha256_file(acc_path)[:16] if acc_path.is_file() else ""
+    acc_path = _abs_path(accepted_pdb)
+    acc_stat = _file_stat_token(acc_path) if acc_path.is_file() else ""
 
     stage_dir = Path(tempfile.mkdtemp(dir=pred_dir, prefix=f".tmp_{safe_stem}_"))
     staged_cif = stage_dir / f"{safe_stem}.cif"
@@ -2141,7 +2283,7 @@ def score_design_mol1(
             "Mol1_Template": "1" if config.use_template else "0",
             "Mol1_Max_RMSD": _fmt_exact_float(config.max_rmsd),
             "Mol1_Prediction_Hash": str(manifest.get("prediction_hash") or ""),
-            "Mol1_Accepted_SHA256": acc_sha,
+            "Mol1_Accepted_Stat": acc_stat,
             "Mol1_Runtime_s": f"{time.monotonic() - t0:.2f}",
             "Mol1_CIF": cif_rel,
             "Mol1_Accepted_PDB": str(acc_path.name),
@@ -2279,10 +2421,12 @@ def maybe_score_design_inline(
 
         manifest = inline_state.get("manifest")
         if manifest is None:
-            manifest = load_mol1_manifest(design_path)
-            if manifest is None:
+            manifest = prepare_mol1_target(
+                design_path, starting_pdb, chains, config, fetch_msa=False, allow_write=False
+            )
+            if not (Path(design_path) / MOL1_DIRNAME / MOL1_MANIFEST_FILENAME).is_file():
                 manifest = prepare_mol1_target(
-                    design_path, starting_pdb, chains, config, fetch_msa=False
+                    design_path, starting_pdb, chains, config, fetch_msa=False, allow_write=True
                 )
             inline_state["manifest"] = manifest
 
@@ -2390,16 +2534,17 @@ def _load_mpnn_rows_by_design(mpnn_csv: str | os.PathLike | None) -> dict[str, d
     return out
 
 
-def _is_valid_cache_entry(
+def _is_valid_mol1_cache_entry(
     row: Mapping[str, str] | None,
     *,
-    design_path: Path,
+    cif_path: Path,
     sequence: str,
-    accepted_sha: str,
     prediction_hash: str,
     n_samples: int,
     seed: int | None = None,
+    legacy_prediction_hash: str = "",
 ) -> bool:
+    """Unified fold-cache validity check for both public ledger and private pool rows."""
     if not row:
         return False
     status = (row.get("Mol1_Status") or "").strip()
@@ -2407,15 +2552,12 @@ def _is_valid_cache_entry(
         return False
     if (row.get("Sequence") or "").strip().upper() != sequence.strip().upper():
         return False
-    if (row.get("Mol1_Prediction_Hash") or "").strip() != prediction_hash:
+    row_hash = (row.get("Mol1_Prediction_Hash") or "").strip()
+    valid_hashes = {prediction_hash} if prediction_hash else set()
+    if legacy_prediction_hash:
+        valid_hashes.add(legacy_prediction_hash)
+    if not row_hash or row_hash not in valid_hashes:
         return False
-    stored_sha = (row.get("Mol1_Accepted_SHA256") or "").strip()
-    if accepted_sha and stored_sha and stored_sha != accepted_sha:
-        return False
-    cif_rel = (row.get("Mol1_CIF") or "").strip()
-    if not cif_rel:
-        return False
-    cif_path = design_path / MOL1_DIRNAME / cif_rel
     if not cif_path.is_file() or cif_path.stat().st_size == 0:
         return False
     stem = cif_path.with_suffix("")
@@ -2426,6 +2568,66 @@ def _is_valid_cache_entry(
         if not all(p.is_file() for p in sample_paths):
             return False
     return True
+
+
+def _refresh_cached_pose_row(
+    row: Mapping[str, str],
+    *,
+    cif_path: Path,
+    ref_pdb: Path,
+    target_seqs: Sequence[str],
+    sequence: str,
+    config: Mol1Config,
+    prediction_hash: str,
+) -> tuple[dict[str, str] | None, bool, bool]:
+    """Recompute RMSD locally if the reference PDB changed and reapply current ``max_rmsd`` gate.
+
+    Returns ``(updated_row_or_none, row_changed, gate_or_rmsd_changed)``. Returns ``None`` for
+    the row only if local RMSD alignment fails so the caller can treat the entry as a cache miss.
+    """
+    updated = dict(row)
+    changed = False
+    regated = False
+
+    ref_stat = _file_stat_token(ref_pdb)
+    stored_stat = (updated.get("Mol1_Accepted_Stat") or "").strip()
+    rmsd_val = _parse_finite(updated.get("Mol1_Binder_RMSD"))
+
+    if ref_stat and (stored_stat != ref_stat or rmsd_val is None):
+        new_rmsd = compute_target_aligned_binder_rmsd(ref_pdb, cif_path, target_seqs, sequence)
+        if new_rmsd is None or not math.isfinite(new_rmsd):
+            return None, False, False
+        if rmsd_val is None or not math.isclose(rmsd_val, new_rmsd, rel_tol=0.0, abs_tol=1e-9):
+            updated["Mol1_Binder_RMSD"] = _fmt_exact_float(new_rmsd)
+            changed = True
+            regated = True
+        if stored_stat != ref_stat:
+            updated["Mol1_Accepted_Stat"] = ref_stat
+            changed = True
+        rmsd_val = new_rmsd
+
+    raw_clash = _parse_finite(updated.get("Mol1_has_clash"))
+    clash_val = (1 if raw_clash > 0 else 0) if raw_clash is not None else None
+    new_status, new_pass = _evaluate_mol1_gate(
+        has_clash=clash_val, rmsd=rmsd_val, max_rmsd=config.max_rmsd
+    )
+    new_max_str = _fmt_exact_float(config.max_rmsd)
+    if (
+        (updated.get("Mol1_Status") or "").strip() != new_status
+        or (updated.get("Mol1_Pose_Pass") or "").strip() != new_pass
+        or (updated.get("Mol1_Max_RMSD") or "").strip() != new_max_str
+    ):
+        updated["Mol1_Status"] = new_status
+        updated["Mol1_Pose_Pass"] = new_pass
+        updated["Mol1_Max_RMSD"] = new_max_str
+        changed = True
+        regated = True
+
+    if prediction_hash and (updated.get("Mol1_Prediction_Hash") or "").strip() != prediction_hash:
+        updated["Mol1_Prediction_Hash"] = prediction_hash
+        changed = True
+
+    return updated, changed, regated
 
 
 def run_mol1_catchup(
@@ -2439,6 +2641,7 @@ def run_mol1_catchup(
     cf_af3_bin: str | None = None,
     gpu_ids: Sequence[str] | None = None,
     top_n: int | None = None,
+    skip_force_designs: Collection[str] | None = None,
     check_cancelled: Callable[[], bool] | None = None,
     fetch_msa_fn: Callable[[str, str | None], str] | None = None,
 ) -> dict[str, object]:
@@ -2447,10 +2650,15 @@ def run_mol1_catchup(
         top_n = int(top_n)
         if top_n <= 0:
             raise ValueError(f"--top must be >= 1, got {top_n}")
-    root = Path(design_path)
-    dpaths = design_paths or {"Accepted": str(root / "Accepted")}
+    root = _abs_path(design_path)
+    dpaths = (
+        {k: str(_abs_path(v)) for k, v in design_paths.items()}
+        if design_paths
+        else {"Accepted": str(root / "Accepted")}
+    )
     accepted_dir = Path(dpaths["Accepted"])
     binder_map = _campaign_state.valid_accepted_pdb_map(dpaths)
+    skip_force_set = {str(d).strip() for d in (skip_force_designs or ()) if str(d).strip()}
 
     if not binder_map:
         return {
@@ -2460,7 +2668,7 @@ def run_mol1_catchup(
         }
 
     mpnn_by_design = _load_mpnn_rows_by_design(mpnn_csv or (root / "mpnn_design_stats.csv"))
-    candidates: list[tuple[str, str, Path, dict[str, str] | None, str]] = []
+    candidates: list[tuple[str, str, Path, dict[str, str] | None]] = []
     for dname in sorted(binder_map):
         pdb_path = accepted_dir / binder_map[dname]
         af2_row = mpnn_by_design.get(dname)
@@ -2479,12 +2687,11 @@ def run_mol1_catchup(
         if not seq:
             print(f"Warning: could not determine binder sequence for {dname}; skipping.", file=sys.stderr, flush=True)
             continue
-        acc_sha = _sha256_file(pdb_path)[:16]
-        candidates.append((dname, seq, pdb_path, af2_row, acc_sha))
+        candidates.append((dname, seq, pdb_path, af2_row))
 
     all_active_names = {c[0] for c in candidates}
     if top_n is not None and len(candidates) > top_n:
-        def _af2_sort_key(cand: tuple[str, str, Path, dict[str, str] | None, str]) -> tuple[int, float, str]:
+        def _af2_sort_key(cand: tuple[str, str, Path, dict[str, str] | None]) -> tuple[int, float, str]:
             val = _parse_finite((cand[3] or {}).get("Average_i_pTM"))
             return (0, -val, cand[0]) if val is not None else (1, 0.0, cand[0])
 
@@ -2500,20 +2707,24 @@ def run_mol1_catchup(
     existing_ledger = _campaign_state.load_mol1_scores_by_design(root, strict_errors=True, full_rows=True)
     resolved_bin = cf_af3_bin or resolve_cf_af3_binary(config.bin_path)
 
-    def _partition_cache(pred_hash: str) -> tuple[list[str], list[tuple]]:
+    def _partition_cache(pred_hash: str, legacy_hash: str) -> tuple[list[tuple], list[tuple]]:
         cached, todo = [], []
         for cand in candidates:
-            dname, seq, _pdb, _af2, acc_sha = cand
-            if not config.force and _is_valid_cache_entry(
-                existing_ledger.get(dname),
-                design_path=root,
+            dname, seq, _pdb, _af2 = cand
+            row = existing_ledger.get(dname)
+            cif_rel = (row.get("Mol1_CIF") or "").strip() if row else ""
+            cif_path = (root / MOL1_DIRNAME / cif_rel) if cif_rel else Path()
+            allow_cache = (not config.force) or (dname in skip_force_set)
+            if allow_cache and cif_rel and _is_valid_mol1_cache_entry(
+                row,
+                cif_path=cif_path,
                 sequence=seq,
-                accepted_sha=acc_sha,
                 prediction_hash=pred_hash,
+                legacy_prediction_hash=legacy_hash,
                 n_samples=config.samples,
                 seed=config.seed,
             ):
-                cached.append(dname)
+                cached.append(cand)
             else:
                 todo.append(cand)
         return cached, todo
@@ -2522,9 +2733,12 @@ def run_mol1_catchup(
         root, starting_pdb, chains, config, cf_af3_bin=resolved_bin, fetch_msa=False, allow_write=False
     )
     pred_hash_ro = str(manifest_ro.get("prediction_hash") or "")
-    cached_names, pending = _partition_cache(pred_hash_ro)
+    legacy_hash_ro = str(manifest_ro.get("legacy_v2_prediction_hash") or "")
+    cached_cands, pending = _partition_cache(pred_hash_ro, legacy_hash_ro)
 
     manifest = manifest_ro
+    pred_hash = pred_hash_ro
+    legacy_hash = legacy_hash_ro
     if pending:
         resolved_bin = preflight_mol1(config, starting_pdb=starting_pdb, chains=chains)
         manifest = prepare_mol1_target(
@@ -2538,14 +2752,51 @@ def run_mol1_catchup(
             check_cancelled=check_cancelled,
         )
         pred_hash = str(manifest.get("prediction_hash") or "")
+        legacy_hash = str(manifest.get("legacy_v2_prediction_hash") or "")
         if pred_hash != pred_hash_ro:
-            cached_names, pending = _partition_cache(pred_hash)
+            cached_cands, pending = _partition_cache(pred_hash, legacy_hash)
 
-    # Re-gate cached entries cleanly in case --mol1-max-rmsd changed.
+    # Recompute RMSD locally if reference PDB changed, reapply current max_rmsd gate, and upgrade v2 hashes.
     re_gated_count = 0
-    if cached_names:
-        reg_stats = regate_mol1_scores_offline(root, max_rmsd=config.max_rmsd)
-        re_gated_count = reg_stats["re_gated"]
+    cached_names: list[str] = []
+    target_seqs_cur = list(manifest.get("target_seqs") or [])
+    for cand in cached_cands:
+        dname, seq, pdb_path, _af2 = cand
+        row = existing_ledger.get(dname)
+        cif_path = root / MOL1_DIRNAME / str((row or {}).get("Mol1_CIF") or "")
+        updated_row, changed, regated_flag = _refresh_cached_pose_row(
+            row or {},
+            cif_path=cif_path,
+            ref_pdb=pdb_path,
+            target_seqs=target_seqs_cur,
+            sequence=seq,
+            config=config,
+            prediction_hash=pred_hash,
+        )
+        if updated_row is None:
+            pending.append(cand)
+            continue
+        cached_names.append(dname)
+        if changed:
+            upsert_mol1_score_row(root, updated_row)
+            existing_ledger[dname] = updated_row
+        if regated_flag:
+            re_gated_count += 1
+
+    # If a local RMSD refresh demoted a cached item back to pending, ensure preflight/manifest are ready.
+    if pending and manifest is manifest_ro:
+        resolved_bin = preflight_mol1(config, starting_pdb=starting_pdb, chains=chains)
+        manifest = prepare_mol1_target(
+            root,
+            starting_pdb,
+            chains,
+            config,
+            cf_af3_bin=resolved_bin,
+            fetch_msa=config.use_msa,
+            fetch_msa_fn=fetch_msa_fn,
+            check_cancelled=check_cancelled,
+        )
+        pred_hash = str(manifest.get("prediction_hash") or "")
 
     attempted = len(pending)
     scored_non_failed = 0
@@ -2553,8 +2804,8 @@ def run_mol1_catchup(
     completed_idx = 0
     total_pending = len(pending)
 
-    def _run_one(cand: tuple[str, str, Path, dict[str, str] | None, str], gpu: str | None) -> tuple[str, dict[str, object]]:
-        dname, seq, pdb_path, af2_row, _acc_sha = cand
+    def _run_one(cand: tuple[str, str, Path, dict[str, str] | None], gpu: str | None) -> tuple[str, dict[str, object]]:
+        dname, seq, pdb_path, af2_row = cand
         res = score_design_mol1(
             root,
             design_name=dname,
@@ -2640,8 +2891,14 @@ def run_mol1_catchup(
             if cancelled_err:
                 raise cancelled_err[0]
 
-    # Prune deleted designs from ledger and compute exact final status totals.
-    final_counts = regate_mol1_scores_offline(root, max_rmsd=None, active_designs=all_active_names)
+    # Prune deleted designs and incompatible-hash rows (during active rescoring with new hits/scores).
+    active_hash_filter = pred_hash if (scored_non_failed > 0 or len(cached_names) > 0) else None
+    final_counts = regate_mol1_scores_offline(
+        root,
+        max_rmsd=None,
+        active_designs=all_active_names,
+        expected_prediction_hash=active_hash_filter,
+    )
     return {
         "total": len(candidates),
         "attempted": attempted,
@@ -2692,3 +2949,987 @@ def format_mol1_summary_table(
             f"  {rank_val:<6} {design_val:<34} {status_val:<14} {mol1_iptm:<12} {rmsd_disp:<9} {af2_val:<10}"
         )
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Architecture 2: Private per-backbone Mol-1 pool staging, batched scoring,
+# and crash-safe winner promotion (single post-worker coordinator path)
+# ---------------------------------------------------------------------------
+
+def supports_cf_af3_batch(cf_af3_bin: str) -> bool:
+    """Return True if ``cf-af3 --help`` advertises ``--batch`` support (cached per binary)."""
+    resolved = str(Path(cf_af3_bin).resolve()) if cf_af3_bin else ""
+    mtime: float | None = None
+    try:
+        mtime = Path(resolved).stat().st_mtime
+    except OSError:
+        pass
+    cache_key = (resolved, mtime)
+    if cache_key in _BATCH_SUPPORT_CACHE:
+        return _BATCH_SUPPORT_CACHE[cache_key]
+    try:
+        proc = subprocess.run(
+            [cf_af3_bin, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        supported = "--batch" in combined
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+    _BATCH_SUPPORT_CACHE[cache_key] = supported
+    return supported
+
+
+def _pool_dir_for_trajectory(design_path: str | os.PathLike, trajectory_name: str) -> Path:
+    return Path(design_path) / MOL1_DIRNAME / MOL1_POOL_SUBDIR / _sanitize_token(trajectory_name)
+
+
+def stage_mol1_pool_candidate(
+    design_path: str | os.PathLike,
+    *,
+    trajectory_name: str,
+    design_name: str,
+    sequence: str,
+    ordinal: int,
+    relaxed_pdb: str | os.PathLike,
+    af2_iptm: object = None,
+    af2_ipsae: object = None,
+    best_model_number: int | None = None,
+) -> dict[str, object]:
+    """Atomically copy one filter-passing relaxed AF2 PDB into ``Mol1/Pool/<traj>/``."""
+    root = Path(design_path)
+    src = Path(relaxed_pdb)
+    if not src.name.endswith(".pdb") or not _campaign_state.is_valid_accepted_pdb_path(src):
+        raise OSError(f"Cannot stage invalid or empty relaxed PDB for Mol-1 pool: {src}")
+    pdb_match = _campaign_state.ACCEPTED_PDB_RE.fullmatch(src.name)
+    if not pdb_match or pdb_match.group(1) != str(design_name).strip():
+        raise ValueError(
+            f"Staged relaxed PDB filename {src.name!r} does not match design {design_name!r}"
+        )
+    pdir = _pool_dir_for_trajectory(root, trajectory_name)
+    pdir.mkdir(parents=True, exist_ok=True)
+    dst = pdir / src.name
+    _campaign_state.atomic_copy_file(src, dst)
+    if not dst.is_file() or dst.stat().st_size <= 0:
+        raise OSError(f"Staged Mol-1 pool PDB copy produced invalid or empty file: {dst}")
+
+    rel_pdb = str(dst.relative_to(root))
+    return {
+        "design": str(design_name).strip(),
+        "sequence": str(sequence).strip().upper(),
+        "ordinal": int(ordinal),
+        "pdb_rel": rel_pdb,
+        "af2_iptm": ("" if af2_iptm is None else str(af2_iptm)),
+        "af2_ipsae": ("" if af2_ipsae is None else str(af2_ipsae)),
+        "best_model_number": int(best_model_number) if best_model_number is not None else None,
+    }
+
+
+def write_mol1_pool_manifest(
+    design_path: str | os.PathLike,
+    *,
+    trajectory_name: str,
+    invocation_id: str | None,
+    candidates: Sequence[Mapping[str, object]],
+    complete: bool = True,
+) -> str:
+    """Atomically write ``Mol1/Pool/<traj>/pool.json`` and return its path relative to ``design_path``."""
+    root = Path(design_path)
+    pdir = _pool_dir_for_trajectory(root, trajectory_name)
+    pdir.mkdir(parents=True, exist_ok=True)
+    manifest_path = pdir / MOL1_POOL_MANIFEST_FILENAME
+    payload = {
+        "schema_version": 1,
+        "trajectory": str(trajectory_name).strip(),
+        "invocation_id": invocation_id,
+        "complete": bool(complete),
+        "candidates": [dict(c) for c in candidates],
+    }
+    _campaign_state.atomic_write_json(manifest_path, payload)
+    return str(manifest_path.relative_to(root))
+
+
+def _load_pool_manifest(design_path: Path, pool_entry: Mapping[str, object]) -> tuple[Path, dict[str, object]]:
+    rel = str(pool_entry.get("manifest_rel") or "").strip()
+    if not rel:
+        raise Mol1PoolSelectionError(f"Mol-1 pool {pool_entry.get('trajectory')!r} missing manifest_rel")
+    mpath = _abs_path(design_path) / rel
+    if not mpath.is_file():
+        raise Mol1PoolSelectionError(f"Missing Mol-1 pool manifest: {mpath}")
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Mol1PoolSelectionError(f"Unreadable Mol-1 pool manifest {mpath}: {exc}") from exc
+    if not isinstance(data, dict) or not data.get("complete"):
+        raise Mol1PoolSelectionError(f"Mol-1 pool manifest is incomplete or invalid: {mpath}")
+    cands = data.get("candidates")
+    if not isinstance(cands, list) or not cands:
+        raise Mol1PoolSelectionError(f"Mol-1 pool manifest has no candidates: {mpath}")
+    expected_pool_size = max(0, int(pool_entry.get("pool_size", 0) or 0))
+    expected_reserved = max(0, int(pool_entry.get("reserved_slots", 0) or 0))
+    min_required = max(expected_pool_size, expected_reserved)
+    if min_required > 0 and len(cands) < min_required:
+        raise Mol1PoolSelectionError(
+            f"Mol-1 pool manifest {mpath} truncated: has {len(cands)} candidate(s), "
+            f"expected at least {min_required} (pool_size={expected_pool_size}, reserved_slots={expected_reserved})"
+        )
+    seen_designs: set[str] = set()
+    for raw_c in cands:
+        if not isinstance(raw_c, dict):
+            raise Mol1PoolSelectionError(f"Mol-1 pool manifest {mpath} contains non-dict candidate entry")
+        dn = str(raw_c.get("design") or "").strip()
+        if not dn or dn in seen_designs:
+            raise Mol1PoolSelectionError(
+                f"Mol-1 pool manifest {mpath} has blank or duplicate candidate design {dn!r}"
+            )
+        seen_designs.add(dn)
+    return mpath.parent, data
+
+
+def _load_pool_scores_cache(pool_dir: Path) -> dict[str, dict[str, str]]:
+    cache_path = pool_dir / MOL1_POOL_SCORES_FILENAME
+    if not cache_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for k, v in raw.items():
+        if isinstance(v, dict):
+            out[str(k)] = {str(ck): str(cv) for ck, cv in v.items()}
+    return out
+
+
+def _save_pool_scores_cache(pool_dir: Path, scores: Mapping[str, Mapping[str, str]]) -> None:
+    cache_path = pool_dir / MOL1_POOL_SCORES_FILENAME
+    _campaign_state.atomic_write_json(cache_path, {str(k): dict(v) for k, v in scores.items()})
+
+
+def _build_pool_ledger_row(
+    *,
+    design_name: str,
+    sequence: str,
+    staged_pdb: Path,
+    metrics: Mapping[str, str],
+    manifest: Mapping[str, object],
+    config: Mol1Config,
+    runtime_s: float,
+    af2_iptm: str = "",
+    af2_ipsae: str = "",
+) -> dict[str, str]:
+    safe_stem = _sanitize_token(design_name)
+    row = {col: "" for col in MOL1_LEDGER_COLUMNS}
+    row.update({
+        "Design": design_name,
+        "Sequence": sequence.strip().upper(),
+        "Mol1_Samples": str(config.samples),
+        "Mol1_Recycles": str(config.recycles),
+        "Mol1_MSA_Mode": "target_cached" if config.use_msa else "none",
+        "Mol1_Template": "1" if config.use_template else "0",
+        "Mol1_Max_RMSD": _fmt_exact_float(config.max_rmsd),
+        "Mol1_Prediction_Hash": str(manifest.get("prediction_hash") or ""),
+        "Mol1_Accepted_Stat": _file_stat_token(staged_pdb),
+        "Mol1_Runtime_s": f"{runtime_s:.2f}",
+        "Mol1_CIF": f"{MOL1_PREDICTIONS_SUBDIR}/{safe_stem}.cif",
+        "Mol1_Accepted_PDB": staged_pdb.name,
+        "AF2_Average_i_pTM": str(af2_iptm or ""),
+        "AF2_Average_ipSAE": str(af2_ipsae or ""),
+    })
+    for col in MOL1_SCORE_COLUMNS:
+        if col in metrics:
+            row[col] = str(metrics[col])
+    return row
+
+
+def _commit_staged_prediction_to_dir(stage_dir: Path, dst_pred_dir: Path, safe_stem: str) -> None:
+    dst_pred_dir.mkdir(parents=True, exist_ok=True)
+    _remove_design_files(dst_pred_dir, safe_stem)
+    for item in stage_dir.iterdir():
+        if item.is_file() and _is_design_prediction_file(item.name, safe_stem):
+            os.replace(item, dst_pred_dir / item.name)
+
+
+def _copy_prediction_files_atomic(src_pred_dir: Path, dst_pred_dir: Path, safe_stem: str) -> None:
+    """Atomically copy all Mol-1 prediction files for ``safe_stem`` preserving source files for crash recovery."""
+    dst_pred_dir.mkdir(parents=True, exist_ok=True)
+    src_files = [
+        item for item in sorted(src_pred_dir.iterdir(), key=lambda p: p.name)
+        if item.is_file() and _is_design_prediction_file(item.name, safe_stem)
+    ]
+    if not src_files:
+        raise FileNotFoundError(f"Missing private Mol-1 prediction files for {safe_stem!r} in {src_pred_dir}")
+    for src_item in src_files:
+        _campaign_state.atomic_copy_file(src_item, dst_pred_dir / src_item.name)
+
+
+def _score_pool_item_single(
+    *,
+    design_path: Path,
+    item: Mapping[str, object],
+    manifest: Mapping[str, object],
+    config: Mol1Config,
+    cf_af3_bin: str,
+    gpu_id: str | None = None,
+    check_cancelled: Callable[[], bool] | None = None,
+    timeout_seconds: float | None = None,
+) -> tuple[bool, dict[str, str] | None, str | None]:
+    """Score one private pool candidate via single ``cf-af3 --sequence=...`` invocation."""
+    t0 = time.monotonic()
+    abs_root = _abs_path(design_path)
+    dname = str(item["design"])
+    binder_seq = str(item["sequence"]).strip().upper()
+    staged_pdb = _abs_path(str(item["staged_pdb"]))
+    pool_pred_dir = _abs_path(str(item["pool_pred_dir"]))
+    pool_pred_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = _sanitize_token(dname)
+    target_seqs = list(manifest["target_seqs"])
+
+    stage_dir = _abs_path(tempfile.mkdtemp(dir=pool_pred_dir, prefix=f".tmp_{safe_stem}_"))
+    staged_cif = stage_dir / f"{safe_stem}.cif"
+    staged_binder_a3m = stage_dir / f"{safe_stem}_binder.a3m"
+    try:
+        cmd = _build_cf_af3_command(
+            cf_af3_bin=cf_af3_bin,
+            design_path=abs_root,
+            manifest=manifest,
+            config=config,
+            binder_seq=binder_seq,
+            staged_cif=staged_cif,
+            staged_binder_a3m=staged_binder_a3m,
+        )
+        fold_timeout = (
+            float(timeout_seconds)
+            if timeout_seconds is not None
+            else _effective_timeout("BINDCRAFT_MOL1_FOLD_TIMEOUT_SECONDS", DEFAULT_MOL1_FOLD_TIMEOUT_SECONDS)
+        )
+        try:
+            rc, stdout, stderr = _run_subprocess_bounded(
+                cmd,
+                env=_subprocess_env_for_gpu(gpu_id),
+                cwd=stage_dir,
+                timeout_seconds=fold_timeout,
+                check_cancelled=check_cancelled,
+            )
+        except (TimeoutError, OSError) as exc:
+            return False, None, str(exc)
+
+        if rc != 0 or not staged_cif.is_file():
+            combined = "\n".join(x for x in (stderr.strip(), stdout.strip()) if x).strip()
+            snippet = combined[-500:] if len(combined) > 500 else (combined or f"exit code {rc}")
+            return False, None, snippet
+
+        rmsd, rmsd_reason = compute_target_aligned_binder_rmsd(
+            staged_pdb, staged_cif, target_seqs, binder_seq, return_reason=True
+        )
+        if rmsd is None:
+            return False, None, rmsd_reason or "Target-aligned binder RMSD alignment failed"
+
+        try:
+            metrics = parse_mol1_prediction(
+                staged_cif,
+                num_target_chains=len(target_seqs),
+                n_samples=config.samples,
+                max_rmsd=config.max_rmsd,
+                rmsd=rmsd,
+                seed=config.seed,
+            )
+        except (OSError, ValueError) as exc:
+            return False, None, f"Failed parsing Mol-1 output for {dname}: {exc}"
+
+        _commit_staged_prediction_to_dir(stage_dir, pool_pred_dir, safe_stem)
+        row = _build_pool_ledger_row(
+            design_name=dname,
+            sequence=binder_seq,
+            staged_pdb=staged_pdb,
+            metrics=metrics,
+            manifest=manifest,
+            config=config,
+            runtime_s=time.monotonic() - t0,
+            af2_iptm=str(item.get("af2_iptm") or ""),
+            af2_ipsae=str(item.get("af2_ipsae") or ""),
+        )
+        return True, row, None
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _score_pool_chunk_batched(
+    *,
+    design_path: Path,
+    items: Sequence[Mapping[str, object]],
+    manifest: Mapping[str, object],
+    config: Mol1Config,
+    cf_af3_bin: str,
+    gpu_id: str | None = None,
+    use_batch: bool = True,
+    check_cancelled: Callable[[], bool] | None = None,
+    timeout_seconds: float | None = None,
+    on_item_scored: Callable[[Mapping[str, object], dict[str, str]], None] | None = None,
+) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+    """Score a chunk of private pool candidates on one GPU using ``cf-af3 --batch`` with per-item fallback."""
+    scored: dict[str, dict[str, str]] = {}
+    errors: dict[str, str] = {}
+    if not items:
+        return scored, errors
+
+    abs_root = _abs_path(design_path)
+    mol1_dir = abs_root / MOL1_DIRNAME
+    target_seqs = list(manifest["target_seqs"])
+    tmpl_spec = _resolve_template_spec(abs_root, manifest) if config.use_template else ""
+    msa_rels = list(manifest.get("msa_files") or []) if config.use_msa else []
+    use_msa_arg = bool(config.use_msa and any(bool(r) for r in msa_rels))
+    abs_cf_bin = _abs_bin_arg(cf_af3_bin)
+
+    can_batch = bool(use_batch and len(items) >= 2 and supports_cf_af3_batch(abs_cf_bin))
+    pool_root = mol1_dir / MOL1_POOL_SUBDIR
+    pool_root.mkdir(parents=True, exist_ok=True)
+    batch_root = _abs_path(tempfile.mkdtemp(dir=pool_root, prefix=".tmp_batch_"))
+    try:
+        # Check whitespace safety for --batch token parsing (cf-af3 splits batch lines on whitespace).
+        if can_batch:
+            if any(ch.isspace() for ch in str(batch_root)) or (tmpl_spec and any(ch.isspace() for ch in tmpl_spec)):
+                can_batch = False
+            elif use_msa_arg:
+                for rel in msa_rels:
+                    if rel and any(ch.isspace() for ch in str(_abs_path(mol1_dir / rel))):
+                        can_batch = False
+                        break
+
+        retry_items: list[Mapping[str, object]] = list(items)
+        if can_batch:
+            t_batch0 = time.monotonic()
+            lines: list[str] = []
+            staged_entries: list[tuple[Mapping[str, object], Path, str]] = []
+            short_a3m_paths: dict[int, Path] = {}
+            if use_msa_arg:
+                for idx, (seq, rel) in enumerate(zip(target_seqs, msa_rels)):
+                    if not (rel and (mol1_dir / rel).is_file()):
+                        sp = batch_root / f"target_short_{idx}.a3m"
+                        sp.write_text(f">query\n{seq}\n", encoding="utf-8")
+                        short_a3m_paths[idx] = sp
+
+            for item in items:
+                dname = str(item["design"])
+                binder_seq = str(item["sequence"]).strip().upper()
+                safe_stem = _sanitize_token(dname)
+                out_cif = batch_root / f"{safe_stem}.cif"
+                seq_arg = ":".join([*target_seqs, binder_seq])
+                parts = [str(out_cif), f"--sequence={seq_arg}"]
+                if tmpl_spec:
+                    parts.append(f"--template={tmpl_spec}")
+                if use_msa_arg:
+                    binder_a3m = batch_root / f"{safe_stem}_binder.a3m"
+                    binder_a3m.write_text(f">query\n{binder_seq}\n", encoding="utf-8")
+                    a3m_parts: list[str] = []
+                    for idx, rel in enumerate(msa_rels):
+                        if rel and (mol1_dir / rel).is_file():
+                            a3m_parts.append(str(_abs_path(mol1_dir / rel)))
+                        else:
+                            a3m_parts.append(str(_abs_path(short_a3m_paths[idx])))
+                    a3m_parts.append(str(_abs_path(binder_a3m)))
+                    parts.append(f"--a3m={','.join(a3m_parts)}")
+                lines.append(" ".join(parts))
+                staged_entries.append((item, out_cif, safe_stem))
+
+            batch_file = batch_root / "batch.txt"
+            batch_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            cmd = [
+                abs_cf_bin,
+                "--model=mol1",
+                f"--batch={batch_file}",
+                f"--recycles={int(config.recycles)}",
+                f"--steps={int(config.steps)}",
+                f"--samples={int(config.samples)}",
+                f"--seed={int(config.seed)}",
+            ]
+            if config.no_fp8:
+                cmd.append("--no-fp8")
+            if config.weights_dir:
+                cmd.append(f"--weights-dir={_abs_path(config.weights_dir)}")
+
+            def _harvest_batch_outputs(per_item_rt: float) -> list[Mapping[str, object]]:
+                incomplete: list[Mapping[str, object]] = []
+                for item, out_cif, safe_stem in staged_entries:
+                    dname = str(item["design"])
+                    if dname in scored:
+                        continue
+                    binder_seq = str(item["sequence"]).strip().upper()
+                    staged_pdb = _abs_path(str(item["staged_pdb"]))
+                    pool_pred_dir = _abs_path(str(item["pool_pred_dir"]))
+                    if not out_cif.is_file():
+                        incomplete.append(item)
+                        continue
+                    rmsd, _rmsd_reason = compute_target_aligned_binder_rmsd(
+                        staged_pdb, out_cif, target_seqs, binder_seq, return_reason=True
+                    )
+                    if rmsd is None:
+                        incomplete.append(item)
+                        continue
+                    try:
+                        metrics = parse_mol1_prediction(
+                            out_cif,
+                            num_target_chains=len(target_seqs),
+                            n_samples=config.samples,
+                            max_rmsd=config.max_rmsd,
+                            rmsd=rmsd,
+                            seed=config.seed,
+                        )
+                    except (OSError, ValueError):
+                        incomplete.append(item)
+                        continue
+                    _commit_staged_prediction_to_dir(batch_root, pool_pred_dir, safe_stem)
+                    row = _build_pool_ledger_row(
+                        design_name=dname,
+                        sequence=binder_seq,
+                        staged_pdb=staged_pdb,
+                        metrics=metrics,
+                        manifest=manifest,
+                        config=config,
+                        runtime_s=per_item_rt,
+                        af2_iptm=str(item.get("af2_iptm") or ""),
+                        af2_ipsae=str(item.get("af2_ipsae") or ""),
+                    )
+                    scored[dname] = row
+                    if on_item_scored is not None:
+                        on_item_scored(item, row)
+                return incomplete
+
+            per_item_timeout = (
+                float(timeout_seconds)
+                if timeout_seconds is not None
+                else _effective_timeout("BINDCRAFT_MOL1_FOLD_TIMEOUT_SECONDS", DEFAULT_MOL1_FOLD_TIMEOUT_SECONDS)
+            )
+            batch_timeout = per_item_timeout * max(1, len(items))
+            rc = -1
+            batch_err_txt = ""
+            try:
+                rc, stdout, stderr = _run_subprocess_bounded(
+                    cmd,
+                    env=_subprocess_env_for_gpu(gpu_id),
+                    cwd=batch_root,
+                    timeout_seconds=batch_timeout,
+                    check_cancelled=check_cancelled,
+                )
+                if rc != 0:
+                    combined = "\n".join(x for x in (stderr.strip(), stdout.strip()) if x).strip()
+                    batch_err_txt = combined[-400:] if len(combined) > 400 else (combined or f"exit code {rc}")
+            except InterruptedError:
+                # Preserve any already-completed valid CIFs in private pool cache before propagating cancel.
+                dt_cancel = time.monotonic() - t_batch0
+                _harvest_batch_outputs(dt_cancel / max(1, len(items)))
+                raise
+            except (TimeoutError, OSError) as exc:
+                batch_err_txt = str(exc)
+
+            dt_batch = time.monotonic() - t_batch0
+            retry_items = _harvest_batch_outputs(dt_batch / max(1, len(items)))
+            if retry_items and batch_err_txt:
+                print(
+                    f"Mol-1 batch exited with {len(retry_items)}/{len(items)} incomplete item(s) "
+                    f"({batch_err_txt}); retrying unfinished item(s) individually at unchanged depth.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        # Individual fallback/retry for any item not completed by --batch (or when --batch unsupported).
+        for item in retry_items:
+            if check_cancelled is not None and check_cancelled():
+                raise InterruptedError("Mol-1 pool scoring cancelled")
+            dname = str(item["design"])
+            ok, row, err = _score_pool_item_single(
+                design_path=abs_root,
+                item=item,
+                manifest=manifest,
+                config=config,
+                cf_af3_bin=abs_cf_bin,
+                gpu_id=gpu_id,
+                check_cancelled=check_cancelled,
+                timeout_seconds=timeout_seconds,
+            )
+            if ok and row is not None:
+                scored[dname] = row
+                if on_item_scored is not None:
+                    on_item_scored(item, row)
+            else:
+                errors[dname] = err or "Mol-1 prediction failed"
+    finally:
+        shutil.rmtree(batch_root, ignore_errors=True)
+    return scored, errors
+
+
+def _copy_winner_optional_visuals(
+    design_paths: Mapping[str, str],
+    trajectory_name: str,
+    advanced_settings: Mapping[str, object] | None,
+) -> None:
+    if not isinstance(advanced_settings, Mapping):
+        return
+    if advanced_settings.get("save_design_animations"):
+        src_anim = Path(design_paths.get("Trajectory/Animation", "")) / f"{trajectory_name}.html"
+        dst_anim_dir = design_paths.get("Accepted/Animation")
+        if dst_anim_dir and src_anim.is_file():
+            dst_anim = Path(dst_anim_dir) / f"{trajectory_name}.html"
+            if not dst_anim.exists():
+                Path(dst_anim_dir).mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_anim, dst_anim)
+    if advanced_settings.get("save_design_trajectory_plots", False):
+        src_plot_dir = Path(design_paths.get("Trajectory/Plots", ""))
+        dst_plot_dir = design_paths.get("Accepted/Plots")
+        if dst_plot_dir and src_plot_dir.is_dir():
+            Path(dst_plot_dir).mkdir(parents=True, exist_ok=True)
+            for pf in sorted(src_plot_dir.iterdir(), key=lambda p: p.name):
+                if pf.is_file() and pf.name.startswith(trajectory_name) and pf.name.endswith(".png"):
+                    dst_p = Path(dst_plot_dir) / pf.name
+                    if not dst_p.exists():
+                        shutil.copy2(pf, dst_p)
+
+
+def run_mol1_pool_selection(
+    design_path: str | os.PathLike,
+    *,
+    ledger: object,
+    config: Mol1Config,
+    design_paths: dict[str, str],
+    mpnn_csv: str | os.PathLike,
+    final_labels: list[str],
+    final_csv: str | os.PathLike,
+    design_labels: list[str],
+    rank_by: str,
+    starting_pdb: str | os.PathLike | None = None,
+    chains: str | Sequence[str] | None = None,
+    advanced_settings: Mapping[str, object] | None = None,
+    cf_af3_bin: str | None = None,
+    gpu_ids: Sequence[str] | None = None,
+    expected_invocation_id: str | None = None,
+    check_cancelled: Callable[[], bool] | None = None,
+    fetch_msa_fn: Callable[[str, str | None], str] | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, object]:
+    """Score all pending per-backbone Mol-1 pools in batches and atomically promote winners.
+
+    Resumes cleanly under any updated Mol-1 settings:
+      1. Skips pools with zero remaining quota and already-published candidates.
+      2. Scores all uncached unpublished candidates via ``cf-af3 --model=mol1 --batch``
+         (one process per distinct CUDA GPU, or one Metal process) with per-item retry.
+      3. Re-gates all cached rows against current ``config.max_rmsd`` and reference PDBs
+         before ranking every unpublished candidate in each pool under current settings.
+      4. Atomically publishes Mol-1 artifacts/rows and ``Accepted/`` PDBs without
+         duplicating ``mpnn_design_stats.csv`` rows, respecting remaining campaign capacity.
+      5. Reconciles provisional ``final_design_stats.csv``.
+    """
+    root = _abs_path(design_path)
+    pending_pools = ledger.pending_mol1_pools(design_paths=design_paths)
+    if not pending_pools:
+        return {
+            "pools_processed": 0,
+            "candidates_total": 0,
+            "candidates_scored": 0,
+            "candidates_cached": 0,
+            "winners_promoted": 0,
+            "qualified_winners": 0,
+            "lower_tier_winners": 0,
+            "promoted_designs": [],
+        }
+
+    already_accepted = _campaign_state.matched_accepted_designs(design_paths, mpnn_csv, strict=False)
+
+    # Load only pools that still have remaining quota > 0; close zero-quota pools immediately.
+    loaded_pools: list[dict[str, object]] = []
+    for pentry in pending_pools:
+        traj = str(pentry["trajectory"])
+        pdir, mdata = _load_pool_manifest(root, pentry)
+        raw_cands = list(mdata["candidates"])
+        done_in_pool = sum(1 for rc in raw_cands if str(rc["design"]).strip() in already_accepted)
+        total_quota = max(0, int(pentry.get("reserved_slots", 0) or 0))
+        need = max(0, total_quota - done_in_pool)
+        if need <= 0:
+            ledger.mark_mol1_pool_promoted(
+                traj,
+                design_paths=design_paths,
+                mpnn_csv=mpnn_csv,
+                expected_invocation_id=expected_invocation_id,
+            )
+            continue
+
+        pool_pred_dir = pdir / MOL1_PREDICTIONS_SUBDIR
+        pool_scores = _load_pool_scores_cache(pdir)
+        cands_by_name: dict[str, dict[str, object]] = {}
+        unpublished_cands: list[dict[str, object]] = []
+        for raw_c in raw_cands:
+            dname = str(raw_c["design"]).strip()
+            if dname in already_accepted:
+                continue
+            rel_pdb = str(raw_c["pdb_rel"])
+            staged_pdb = root / rel_pdb
+            if not staged_pdb.is_file() or not _campaign_state.is_valid_accepted_pdb_path(staged_pdb):
+                raise Mol1PoolSelectionError(
+                    f"Staged Mol-1 pool PDB missing or invalid for {dname} ({staged_pdb})"
+                )
+            item = {
+                "trajectory": traj,
+                "design": dname,
+                "sequence": str(raw_c["sequence"]).strip().upper(),
+                "ordinal": int(raw_c.get("ordinal", 0)),
+                "staged_pdb": str(staged_pdb),
+                "af2_iptm": str(raw_c.get("af2_iptm") or ""),
+                "af2_ipsae": str(raw_c.get("af2_ipsae") or ""),
+                "pool_dir": str(pdir),
+                "pool_pred_dir": str(pool_pred_dir),
+            }
+            cands_by_name[dname] = item
+            unpublished_cands.append(item)
+        loaded_pools.append({
+            "entry": dict(pentry),
+            "trajectory": traj,
+            "need": need,
+            "pool_dir": pdir,
+            "pool_pred_dir": pool_pred_dir,
+            "pool_scores": pool_scores,
+            "candidates": unpublished_cands,
+            "cands_by_name": cands_by_name,
+        })
+
+    if not loaded_pools:
+        return {
+            "pools_processed": 0,
+            "candidates_total": 0,
+            "candidates_scored": 0,
+            "candidates_cached": 0,
+            "winners_promoted": 0,
+            "qualified_winners": 0,
+            "lower_tier_winners": 0,
+            "promoted_designs": [],
+        }
+
+    # Determine which unpublished candidates need Mol-1 folding (reusing private cache where valid).
+    resolved_bin = cf_af3_bin or resolve_cf_af3_binary(config.bin_path)
+    manifest_ro = prepare_mol1_target(
+        root, starting_pdb, chains, config, cf_af3_bin=resolved_bin, fetch_msa=False, allow_write=False
+    )
+    pred_hash_ro = str(manifest_ro.get("prediction_hash") or "")
+    legacy_hash_ro = str(manifest_ro.get("legacy_v2_prediction_hash") or "")
+
+    def _collect_work(pred_hash: str, legacy_hash: str) -> tuple[list[dict[str, object]], int]:
+        todo: list[dict[str, object]] = []
+        cached = 0
+        for pinfo in loaded_pools:
+            p_scores: dict[str, dict[str, str]] = pinfo["pool_scores"]
+            p_pred_dir: Path = pinfo["pool_pred_dir"]
+            for item in pinfo["candidates"]:
+                dname = str(item["design"])
+                safe_stem = _sanitize_token(dname)
+                cif_path = p_pred_dir / f"{safe_stem}.cif"
+                if (not config.force) and _is_valid_mol1_cache_entry(
+                    p_scores.get(dname),
+                    cif_path=cif_path,
+                    sequence=str(item["sequence"]),
+                    prediction_hash=pred_hash,
+                    legacy_prediction_hash=legacy_hash,
+                    n_samples=config.samples,
+                    seed=config.seed,
+                ):
+                    cached += 1
+                else:
+                    todo.append(item)
+        return todo, cached
+
+    pending_items, cached_count = _collect_work(pred_hash_ro, legacy_hash_ro)
+    manifest = manifest_ro
+    pred_hash = pred_hash_ro
+    if pending_items:
+        resolved_bin = preflight_mol1(config, starting_pdb=starting_pdb, chains=chains)
+        manifest = prepare_mol1_target(
+            root,
+            starting_pdb,
+            chains,
+            config,
+            cf_af3_bin=resolved_bin,
+            fetch_msa=config.use_msa,
+            fetch_msa_fn=fetch_msa_fn,
+            check_cancelled=check_cancelled,
+        )
+        pred_hash = str(manifest.get("prediction_hash") or "")
+        legacy_hash = str(manifest.get("legacy_v2_prediction_hash") or "")
+        if pred_hash != pred_hash_ro:
+            pending_items, cached_count = _collect_work(pred_hash, legacy_hash)
+
+    total_candidates = len(pending_items) + cached_count
+    scored_count = 0
+    errors_all: dict[str, str] = {}
+    pool_by_traj = {str(p["trajectory"]): p for p in loaded_pools}
+    cache_lock = threading.Lock()
+    progress_idx = [0]
+
+    def _on_scored(item: Mapping[str, object], row: dict[str, str]) -> None:
+        nonlocal scored_count
+        traj = str(item["trajectory"])
+        dname = str(item["design"])
+        pinfo = pool_by_traj[traj]
+        with cache_lock:
+            pinfo["pool_scores"][dname] = row
+            _save_pool_scores_cache(pinfo["pool_dir"], pinfo["pool_scores"])
+            scored_count += 1
+            progress_idx[0] += 1
+            rmsd_val = _parse_finite(row.get("Mol1_Binder_RMSD"))
+            rmsd_disp = f"{rmsd_val:.2f}A" if rmsd_val is not None else "n/a"
+            print(
+                f"[Mol-1 pool {progress_idx[0]}/{len(pending_items)}] {dname}: "
+                f"status={row.get('Mol1_Status')} ipTM={row.get('Mol1_Interface_ipTM') or 'n/a'} "
+                f"RMSD={rmsd_disp} ({row.get('Mol1_Runtime_s') or '0.0'}s)",
+                flush=True,
+            )
+
+    if pending_items:
+        if check_cancelled is not None and check_cancelled():
+            raise InterruptedError("Mol-1 pool scoring cancelled")
+        clean_gpus = list(dict.fromkeys(
+            str(g).strip() for g in (gpu_ids or [])
+            if str(g).strip() and not _design_workers._is_metal_gpu_id(str(g))
+        ))
+        use_batch_flag = supports_cf_af3_batch(str(resolved_bin))
+        print(
+            f"Mol-1 pool selection: folding {len(pending_items)} variant(s) across "
+            f"{len(loaded_pools)} backbone(s) ({cached_count} cached, "
+            f"batch={'on' if use_batch_flag else 'off'}, "
+            f"gpus={','.join(clean_gpus) if clean_gpus else 'default'}).",
+            flush=True,
+        )
+
+        remaining = list(pending_items)
+        # Single-flight first candidate on multi-GPU so weights cache download never races.
+        if len(clean_gpus) > 1 and len(remaining) > 1:
+            first_item = remaining.pop(0)
+            ok0, row0, err0 = _score_pool_item_single(
+                design_path=root,
+                item=first_item,
+                manifest=manifest,
+                config=config,
+                cf_af3_bin=str(resolved_bin),
+                gpu_id=clean_gpus[0],
+                check_cancelled=check_cancelled,
+                timeout_seconds=timeout_seconds,
+            )
+            if ok0 and row0 is not None:
+                _on_scored(first_item, row0)
+            else:
+                err_msg = err0 or "Mol-1 prediction failed"
+                raise Mol1PoolSelectionError(
+                    f"Mol-1 pool single-flight warmup failed for {first_item['design']} ({err_msg}); "
+                    "aborting before multi-GPU fan-out. Resume the campaign to retry."
+                )
+
+        if len(clean_gpus) <= 1 or len(remaining) <= 1:
+            single_gpu = clean_gpus[0] if clean_gpus else None
+            _sc, _errs = _score_pool_chunk_batched(
+                design_path=root,
+                items=remaining,
+                manifest=manifest,
+                config=config,
+                cf_af3_bin=str(resolved_bin),
+                gpu_id=single_gpu,
+                use_batch=use_batch_flag,
+                check_cancelled=check_cancelled,
+                timeout_seconds=timeout_seconds,
+                on_item_scored=_on_scored,
+            )
+            errors_all.update(_errs)
+        else:
+            # Partition remaining items round-robin across distinct physical GPUs (1 batch process/GPU).
+            buckets: list[list[dict[str, object]]] = [[] for _ in clean_gpus]
+            for idx, it in enumerate(remaining):
+                buckets[idx % len(clean_gpus)].append(it)
+            active_pairs = [(g, b) for g, b in zip(clean_gpus, buckets) if b]
+            cancelled_exc: list[BaseException] = []
+
+            def _run_gpu_chunk(g: str, chunk: list[dict[str, object]]) -> dict[str, str]:
+                try:
+                    _sc, _errs = _score_pool_chunk_batched(
+                        design_path=root,
+                        items=chunk,
+                        manifest=manifest,
+                        config=config,
+                        cf_af3_bin=str(resolved_bin),
+                        gpu_id=g,
+                        use_batch=use_batch_flag,
+                        check_cancelled=check_cancelled,
+                        timeout_seconds=timeout_seconds,
+                        on_item_scored=_on_scored,
+                    )
+                    return _errs
+                except InterruptedError as exc:
+                    cancelled_exc.append(exc)
+                    return {}
+
+            with ThreadPoolExecutor(max_workers=len(active_pairs)) as pool:
+                futs = [pool.submit(_run_gpu_chunk, g, b) for g, b in active_pairs]
+                for fut in as_completed(futs):
+                    errors_all.update(fut.result())
+            if cancelled_exc:
+                raise cancelled_exc[0]
+
+    if check_cancelled is not None and check_cancelled():
+        raise InterruptedError("Mol-1 pool selection cancelled before promotion")
+
+    if errors_all:
+        failed_list = ", ".join(f"{k} ({v})" for k, v in sorted(errors_all.items())[:5])
+        raise Mol1PoolSelectionError(
+            f"Mol-1 pool scoring failed for {len(errors_all)} candidate(s) after retry: {failed_list}. "
+            "Completed pool predictions remain cached under Mol1/Pool/; resume the campaign to retry."
+        )
+
+    # Re-gate cached rows against current settings, rank unpublished candidates, and promote directly.
+    winners_promoted_total = 0
+    qualified_total = 0
+    lower_tier_total = 0
+    promoted_designs_all: list[str] = []
+    pub_pred_dir = root / MOL1_DIRNAME / MOL1_PREDICTIONS_SUBDIR
+    target_seqs_cur = list(manifest.get("target_seqs") or [])
+
+    for pinfo in loaded_pools:
+        if check_cancelled is not None and check_cancelled():
+            raise InterruptedError("Mol-1 pool promotion cancelled")
+        traj = str(pinfo["trajectory"])
+        need = int(pinfo["need"])
+        p_scores: dict[str, dict[str, str]] = pinfo["pool_scores"]
+        p_pred_dir: Path = pinfo["pool_pred_dir"]
+        cands_by_name: dict[str, dict[str, object]] = pinfo["cands_by_name"]
+
+        scored_rows: list[dict[str, str]] = []
+        missing_scores: list[str] = []
+        scores_dirty = False
+        for item in pinfo["candidates"]:
+            dname = str(item["design"])
+            srow = p_scores.get(dname)
+            if not srow or (srow.get("Mol1_Status") or "") not in ("ok", "pose_mismatch", "clash"):
+                missing_scores.append(dname)
+                continue
+            safe_stem = _sanitize_token(dname)
+            cif_path = p_pred_dir / f"{safe_stem}.cif"
+            refreshed, changed, _ = _refresh_cached_pose_row(
+                srow,
+                cif_path=cif_path,
+                ref_pdb=Path(str(item["staged_pdb"])),
+                target_seqs=target_seqs_cur,
+                sequence=str(item["sequence"]),
+                config=config,
+                prediction_hash=pred_hash,
+            )
+            if refreshed is None:
+                missing_scores.append(dname)
+                continue
+            if changed:
+                p_scores[dname] = refreshed
+                scores_dirty = True
+            # Enrich with AF2_Average_i_pTM for canonical tie-break in mol1_rank_sort_key.
+            rank_row = dict(refreshed)
+            if not rank_row.get("Average_i_pTM") and item.get("af2_iptm"):
+                rank_row["Average_i_pTM"] = str(item["af2_iptm"])
+            scored_rows.append(rank_row)
+
+        if scores_dirty:
+            _save_pool_scores_cache(pinfo["pool_dir"], p_scores)
+
+        if missing_scores:
+            raise Mol1PoolSelectionError(
+                f"Mol-1 pool {traj} missing complete predictions for {missing_scores}; "
+                "refusing partial selection."
+            )
+        if len(scored_rows) < need:
+            raise Mol1PoolSelectionError(
+                f"Mol-1 pool {traj} has only {len(scored_rows)} scored candidate(s) "
+                f"for {need} remaining slot(s); refusing incomplete selection."
+            )
+
+        scored_rows.sort(key=mol1_rank_sort_key)
+        chosen_rows = scored_rows[:need]
+        winner_names = [str(r["Design"]) for r in chosen_rows]
+        q_ok = 0
+        q_lower = 0
+        actually_promoted: list[str] = []
+
+        for r in chosen_rows:
+            wname = str(r["Design"])
+            item = cands_by_name[wname]
+            srow = p_scores[wname]
+            safe_stem = _sanitize_token(wname)
+            pub_row = dict(srow)
+            pub_row["Design"] = wname
+            pub_row["Sequence"] = str(item["sequence"])
+            pub_row["Mol1_CIF"] = f"{MOL1_PREDICTIONS_SUBDIR}/{safe_stem}.cif"
+            pub_row["Mol1_Accepted_PDB"] = Path(str(item["staged_pdb"])).name
+            pub_row["Mol1_Accepted_Stat"] = _file_stat_token(str(item["staged_pdb"]))
+
+            def _publish_winner_mol1_artifacts(
+                _src_dir=p_pred_dir,
+                _dst_dir=pub_pred_dir,
+                _stem=safe_stem,
+                _row=pub_row,
+            ) -> None:
+                _copy_prediction_files_atomic(_src_dir, _dst_dir, _stem)
+                upsert_mol1_score_row(root, _row)
+
+            promoted, _dst = ledger.promote_mol1_pool_winner(
+                traj,
+                design_name=wname,
+                staged_pdb=str(item["staged_pdb"]),
+                expected_sequence=str(item["sequence"]),
+                design_paths=design_paths,
+                mpnn_csv=mpnn_csv,
+                expected_invocation_id=expected_invocation_id,
+                on_before_pdb_publish=_publish_winner_mol1_artifacts,
+            )
+            if not promoted:
+                break
+            _copy_winner_optional_visuals(design_paths, traj, advanced_settings)
+            winners_promoted_total += 1
+            promoted_designs_all.append(wname)
+            actually_promoted.append(wname)
+            if (srow.get("Mol1_Status") or "") == "ok":
+                q_ok += 1
+            else:
+                q_lower += 1
+
+        tier_note = (
+            f" ({q_lower} lower-tier pose_mismatch/clash fallback)"
+            if q_lower > 0
+            else ""
+        )
+        print(
+            f"Mol-1 pool {traj}: compared {len(scored_rows)} filter-passing variant(s), "
+            f"promoted {len(actually_promoted)} winner(s) [{q_ok} ok{tier_note}]: {', '.join(actually_promoted)}",
+            flush=True,
+        )
+
+        ledger.mark_mol1_pool_promoted(
+            traj,
+            design_paths=design_paths,
+            mpnn_csv=mpnn_csv,
+            expected_invocation_id=expected_invocation_id,
+        )
+        qualified_total += q_ok
+        lower_tier_total += q_lower
+
+    _campaign_state.locked_reconcile_provisional_final_csv(
+        design_paths=design_paths,
+        mpnn_csv=mpnn_csv,
+        final_labels=final_labels,
+        final_csv=final_csv,
+        design_labels=design_labels,
+        rank_by=rank_by,
+    )
+    return {
+        "pools_processed": len(loaded_pools),
+        "candidates_total": total_candidates,
+        "candidates_scored": scored_count,
+        "candidates_cached": cached_count,
+        "winners_promoted": winners_promoted_total,
+        "qualified_winners": qualified_total,
+        "lower_tier_winners": lower_tier_total,
+        "promoted_designs": promoted_designs_all,
+    }

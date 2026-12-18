@@ -465,7 +465,7 @@ class TestW3A1DeadDropoutBypass(unittest.TestCase):
             sk = runtime_lifecycle.build_val_binder_shape_key(4, {"num_recycles_validation": 1}, True, cuda_limit=384)
             self.assertTrue(
                 runtime_lifecycle.precompile_af_model_fn(
-                    m_val, role="fn", shape_key=sk, cache_dir=tmp_dir, blocking=True, record_marker=False
+                    m_val, role="fn", shape_key=sk, cache_dir=tmp_dir, blocking=True
                 )
             )
             scan_cache = m_val._model["_fbc_single_trunk_scan_cache"]
@@ -522,8 +522,8 @@ class TestW3A1DeadDropoutBypass(unittest.TestCase):
             m_des._recycle(m_des._model_params[0], num_recycles=0, backprop=True)
             self.assertEqual(grad_fn._cache_size(), cache_after_true, "Design grad_fn must NOT recompile on dropout True->False")
 
-    def test_policy_signatures_and_disk_markers_track_w3_1a_flags(self):
-        """Validation policy signature, scan cache sig, and disk cache markers track W2-A1 & W2-A2 env toggles."""
+    def test_policy_signatures_track_w3_1a_flags(self):
+        """Validation policy signature and shape keys track W2-A1 & W2-A2 env toggles."""
         base_env = {
             "FREEBINDCRAFT_CUDA_FAST_KERNELS": "1",
             "BINDCRAFT_VAL_SINGLE_TRUNK_SCAN": "1",
@@ -542,20 +542,15 @@ class TestW3A1DeadDropoutBypass(unittest.TestCase):
         self.assertNotEqual(sig_base, sig_no_drop)
         self.assertNotEqual(sig_base, sig_pre_bias)
 
-        with tempfile.TemporaryDirectory(prefix="fbc_w3_marker_") as tmp_dir, \
-             patch.object(jax, "default_backend", return_value="gpu"):
+        with patch.object(jax, "default_backend", return_value="gpu"):
             with patch.dict(os.environ, base_env, clear=False):
                 sk_base = runtime_lifecycle.build_val_binder_shape_key(70, {"num_recycles_validation": 3}, True, cuda_limit=1024)
-                m_base = runtime_lifecycle.disk_cache_shape_marker_path(sk_base, cache_dir=tmp_dir, env=base_env)
             with patch.dict(os.environ, {**base_env, "FREEBINDCRAFT_SKIP_DEAD_DROPOUT": "0"}, clear=False):
                 sk_nd = runtime_lifecycle.build_val_binder_shape_key(70, {"num_recycles_validation": 3}, True, cuda_limit=1024)
-                m_nd = runtime_lifecycle.disk_cache_shape_marker_path(sk_nd, cache_dir=tmp_dir, env={**base_env, "FREEBINDCRAFT_SKIP_DEAD_DROPOUT": "0"})
             with patch.dict(os.environ, {**base_env, "FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS": "0"}, clear=False):
                 sk_pb = runtime_lifecycle.build_val_binder_shape_key(70, {"num_recycles_validation": 3}, True, cuda_limit=1024)
-                m_pb = runtime_lifecycle.disk_cache_shape_marker_path(sk_pb, cache_dir=tmp_dir, env={**base_env, "FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS": "0"})
-            self.assertIsNotNone(m_base)
-            self.assertNotEqual(m_base, m_nd)
-            self.assertNotEqual(m_base, m_pb)
+            self.assertNotEqual(sk_base, sk_nd)
+            self.assertNotEqual(sk_base, sk_pb)
 
 
 class TestW3A2TriMulPostBias(unittest.TestCase):

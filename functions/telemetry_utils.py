@@ -40,6 +40,11 @@ EXIT_GATES = frozenset({
     "S1_50",
     "S2_120",
     "S3_125",
+    "EARLY_EXIT_T35",
+    "EARLY_EXIT_T50",
+    "EARLY_EXIT_T75",
+    "EARLY_EXIT_T90",
+    "EARLY_EXIT_PRE_MPNN",
     "CLASH",
     "FINAL_PLDDT",
     "CONTACTS",
@@ -390,6 +395,7 @@ class TrajectoryTelemetry:
             "mpnn_relax_s": 0.0,
             "mpnn_score_s": 0.0,
             "mpnn_tmol_async_wait_s": 0.0,
+            "mpnn_pyrosetta_async_wait_s": 0.0,
             "val_prep_monomer_s": 0.0,
             "af2_monomer_s": 0.0,
             "monomer_align_rmsd_s": 0.0,
@@ -399,6 +405,8 @@ class TrajectoryTelemetry:
         self.async_work: dict[str, float] = {
             "tmol_relax_bg_s": 0.0,
             "tmol_score_bg_s": 0.0,
+            "pyrosetta_relax_bg_s": 0.0,
+            "pyrosetta_score_bg_s": 0.0,
         }
         # Iteration step summaries (isolating iter_0 compile/deserialization).
         self.step_stats: dict[str, Any] = {
@@ -419,11 +427,14 @@ class TrajectoryTelemetry:
             "n_mpnn_attempted": 0,
             "n_mpnn_m1_passed": 0,
             "n_mpnn_af2_passed": 0,
+            "n_mpnn_relax_submitted": 0,
             "n_mpnn_accepted": 0,
             "n_mpnn_rejected": 0,
             "n_mpnn_nonfinite_skipped": 0,
+            "n_mpnn_skipped_cap": 0,
         }
         self.memory: dict[str, Any] = {}
+        self.early_exit: dict[str, Any] | None = None
 
     def record_design_residency(self, seen_lengths, *, adopted: bool = False, cache_enabled: bool = True):
         """Distinguish a return after eviction from a worker's first compilation of a shape/bucket.
@@ -537,6 +548,7 @@ class TrajectoryTelemetry:
             "counts": dict(self.counts),
             "spans": self.spans,
             "memory": self.memory,
+            **({"early_exit": self.early_exit} if self.early_exit is not None else {}),
         }
 
 

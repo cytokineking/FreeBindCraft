@@ -595,8 +595,8 @@ class TestSingleJitFourStageAndReuse(unittest.TestCase):
             # Warmup precompile BEFORE foreground execution (must share the SAME executable!)
             shape_key = lifecycle.design_compile_key(m, 93, self.settings, cdu)
             self.assertEqual(shape_key[7], ("pad", 208))
-            self.assertTrue(lifecycle.precompile_af_model_fn(m, role="grad_fn", shape_key=shape_key, record_marker=False, cdu_mod=cdu))
-            self.assertTrue(lifecycle.precompile_af_model_fn(m, role="fn", shape_key=shape_key, record_marker=False, cdu_mod=cdu))
+            self.assertTrue(lifecycle.precompile_af_model_fn(m, role="grad_fn", shape_key=shape_key, cdu_mod=cdu))
+            self.assertTrue(lifecycle.precompile_af_model_fn(m, role="fn", shape_key=shape_key, cdu_mod=cdu))
 
             # Shrink/grow sequence inside bucket 208: 93 -> 65 -> 92 -> 93 (totals 208 -> 180 -> 207 -> 208)
             seq_results = {}

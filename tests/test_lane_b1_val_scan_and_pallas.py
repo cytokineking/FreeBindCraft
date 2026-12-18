@@ -1415,7 +1415,6 @@ class TestGate2Iter4Fixes(unittest.TestCase):
                 shape_key=shape_key,
                 cache_dir=tmp_dir,
                 blocking=True,
-                record_marker=False,
             )
             self.assertTrue(ok)
             scan_cache = m._model.get("_fbc_single_trunk_scan_cache")
@@ -1539,29 +1538,6 @@ class TestGate2Iter4Fixes(unittest.TestCase):
             b2 = rt.get_binder_model(60, off_settings, True)
             self.assertTrue(rt.last_binder_fresh)
             self.assertIsNot(b2, b1)
-
-        # Part C: Disk marker invalidation via has_disk_cached_shape across B1 policy env vars
-        with tempfile.TemporaryDirectory(prefix="fbc_b1_p15_") as tmp_dir:
-            (Path(tmp_dir) / "art.xla").write_bytes(b"ok")
-            base_env = {"BINDCRAFT_VAL_SINGLE_TRUNK_SCAN": "1", "BINDCRAFT_CUDA_VAL_KERNEL": "off"}
-            sk = runtime_lifecycle.build_val_complex_shape_key(pdb, "A", 60, base_settings, True, cuda_limit=1024)
-            self.assertIsNotNone(
-                runtime_lifecycle.record_disk_cached_shape(sk, cache_dir=tmp_dir, artifacts=["art.xla"], env=base_env)
-            )
-            self.assertTrue(runtime_lifecycle.has_disk_cached_shape(sk, cache_dir=tmp_dir, env=base_env))
-            for k, v in (
-                ("BINDCRAFT_VAL_SINGLE_TRUNK_SCAN", "0"),
-                ("BINDCRAFT_VAL_DEVICE_SCALARS", "1"),
-                ("BINDCRAFT_CUDA_VAL_KERNEL", "val_cueq"),
-                ("BINDCRAFT_CUDA_VAL_TRIMUL_MIN_N", "128"),
-                ("FREEBINDCRAFT_CUDA_TRI_MUL_MIN_LEN", "256"),
-            ):
-                alt_env = dict(base_env)
-                alt_env[k] = v
-                self.assertFalse(
-                    runtime_lifecycle.has_disk_cached_shape(sk, cache_dir=tmp_dir, env=alt_env),
-                    f"has_disk_cached_shape must invalidate when {k}={v}",
-                )
 
     def test_p2_6_fbc_val_only_decoupled_from_flash_attn_and_tri_mul_reconciled(self):
         """[P2-6] FLASH_ATTN=0 still installs fbc_val_only stamping; TRI_MUL=0 + val_cueq fails closed or warns."""
@@ -1887,7 +1863,7 @@ class TestGate2Iter5Fixes(unittest.TestCase):
             val_scan.install_validation_recycle_hooks()
             sk = ("val_binder", "gpu", 384, 4, False, 1, True, False, None, 64, False)
             ok = runtime_lifecycle.precompile_af_model_fn(
-                m_warm, role="fn", shape_key=sk, cache_dir=tmp_dir, blocking=True, record_marker=False
+                m_warm, role="fn", shape_key=sk, cache_dir=tmp_dir, blocking=True
             )
             self.assertTrue(ok)
             # Caller state must be preserved intact after precompile!
@@ -2051,22 +2027,6 @@ class TestGate2Iter5Fixes(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     m._recycle(params, num_recycles=1, backprop=False)
 
-        # Part C: Disk marker invalidates on BINDCRAFT_STRICT_BACKEND flip
-        with tempfile.TemporaryDirectory(prefix="fbc_b1_i5_3_") as tmp_dir:
-            (Path(tmp_dir) / "art.xla").write_bytes(b"ok")
-            sk = ("val_binder", "gpu", 384, 4, False, 1)
-            self.assertIsNotNone(
-                runtime_lifecycle.record_disk_cached_shape(
-                    sk, cache_dir=tmp_dir, artifacts=["art.xla"], env={"BINDCRAFT_STRICT_BACKEND": "0"}
-                )
-            )
-            self.assertTrue(
-                runtime_lifecycle.has_disk_cached_shape(sk, cache_dir=tmp_dir, env={"BINDCRAFT_STRICT_BACKEND": "0"})
-            )
-            self.assertFalse(
-                runtime_lifecycle.has_disk_cached_shape(sk, cache_dir=tmp_dir, env={"BINDCRAFT_STRICT_BACKEND": "1"})
-            )
-
     def test_iter5_4_foriloop_multimer_use_dgram_falls_back_cleanly(self):
         """[Iter5 #4] FREEBINDCRAFT_VAL_FORILOOP=1 + use_multimer=True, use_dgram=True falls back cleanly."""
         m_ref, params = _build_mini_real_af2_model(
@@ -2156,13 +2116,13 @@ class TestGate2Iter5Fixes(unittest.TestCase):
             with patch.dict(os.environ, {"BINDCRAFT_VAL_DEVICE_SCALARS": "0"}, clear=False):
                 self.assertTrue(
                     runtime_lifecycle.precompile_af_model_fn(
-                        m, role="fn", shape_key=("bA",), cache_dir=tmp_dir, blocking=True, record_marker=False
+                        m, role="fn", shape_key=("bA",), cache_dir=tmp_dir, blocking=True
                     )
                 )
             with patch.dict(os.environ, {"BINDCRAFT_VAL_DEVICE_SCALARS": "1"}, clear=False):
                 self.assertTrue(
                     runtime_lifecycle.precompile_af_model_fn(
-                        m, role="fn", shape_key=("bB",), cache_dir=tmp_dir, blocking=True, record_marker=False
+                        m, role="fn", shape_key=("bB",), cache_dir=tmp_dir, blocking=True
                     )
                 )
             self.assertEqual(len(m._model["_fbc_single_trunk_scan_cache"]), 2)
@@ -2548,7 +2508,7 @@ class TestGate2Iter6Fixes(unittest.TestCase):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     ok = runtime_lifecycle.precompile_af_model_fn(
-                        m_warm, role="fn", shape_key=("warm_fb",), cache_dir=tmp_dir, blocking=True, record_marker=False
+                        m_warm, role="fn", shape_key=("warm_fb",), cache_dir=tmp_dir, blocking=True
                     )
                 self.assertTrue(ok)
                 self.assertIsNone(af2_kernels_pallas.active_validation_tri_mul_backend())
@@ -2614,45 +2574,6 @@ class TestGate2Iter6Fixes(unittest.TestCase):
                 np.testing.assert_array_equal(k_single, k_ref_0)
                 self.assertAlmostEqual(float(aux_single["loss"]), float(aux_ref_0["loss"]), places=5)
 
-    def test_iter6_4_disk_marker_invalidates_on_explicit_strict_backend_override(self):
-        """[Iter6 P2-4] Changing enable_pallas_validation_kernels(strict_backend=False -> True) invalidates disk marker even with unchanged env."""
-        with tempfile.TemporaryDirectory(prefix="fbc_b1_i6_p24_") as tmp_dir:
-            (Path(tmp_dir) / "art.xla").write_bytes(b"ok")
-            sk = ("val_binder", "gpu", 384, 6, True, 3)
-            env_fixed = {}
-
-            af2_kernels_pallas.enable_pallas_validation_kernels(
-                require_cuda=False,
-                compute_capability=(12, 0),
-                requested="val_cueq",
-                strict_backend=False,
-                has_cueq_tri_mul=True,
-                tri_mul_hook_active=True,
-                environ=env_fixed,
-            )
-            self.assertIsNotNone(
-                runtime_lifecycle.record_disk_cached_shape(
-                    sk, cache_dir=tmp_dir, artifacts=["art.xla"], env=env_fixed
-                )
-            )
-            self.assertTrue(
-                runtime_lifecycle.has_disk_cached_shape(sk, cache_dir=tmp_dir, env=env_fixed)
-            )
-
-            # Flip ONLY programmatic strict_backend=True with the EXACT same env={} -> marker MUST invalidate!
-            af2_kernels_pallas.enable_pallas_validation_kernels(
-                require_cuda=False,
-                compute_capability=(12, 0),
-                requested="val_cueq",
-                strict_backend=True,
-                has_cueq_tri_mul=True,
-                tri_mul_hook_active=True,
-                environ=env_fixed,
-            )
-            self.assertFalse(
-                runtime_lifecycle.has_disk_cached_shape(sk, cache_dir=tmp_dir, env=env_fixed)
-            )
-
     def test_iter7_1_strict_zero_recycle_invalidates_pg4_callable_and_raises(self):
         """[Iter7 P1] After permissive 0-recycle PG4 fallback, re-enabling val_cueq strict_backend=True retraces and raises instead of reusing PG4."""
         import jax
@@ -2695,10 +2616,9 @@ class TestGate2Iter6Fixes(unittest.TestCase):
             with self.assertRaises(jax.errors.JaxRuntimeError):
                 m._recycle(params, num_recycles=0, backprop=False)
 
-    def test_iter7_2_disk_cache_hit_enforces_strict_after_runtime_disable(self):
-        """[Iter7 P2-1] Disk-cache marker hit in precompile_af_model_fn and uncached background warmup still enforces strict runtime-disable guard."""
+    def test_iter7_2_precompile_enforces_strict_after_runtime_disable(self):
+        """[Iter7 P2-1] precompile_af_model_fn enforces strict runtime-disable guard."""
         with tempfile.TemporaryDirectory(prefix="fbc_b1_i7_p21_") as tmp_dir:
-            (Path(tmp_dir) / "art.xla").write_bytes(b"ok")
             sk = ("val_binder", "gpu", 384, 6, True, 1)
             m, params = _build_mini_real_af2_model(
                 use_multimer=True, num_recycles=1, use_bfloat16=True, validation_only=True, length=6
@@ -2710,15 +2630,9 @@ class TestGate2Iter6Fixes(unittest.TestCase):
             )
             af2_kernels_pallas.disable_val_cueq_on_runtime_error("simulated_xla_failure")
             with patch.dict(os.environ, {"BINDCRAFT_STRICT_BACKEND": "1"}, clear=False):
-                # Write a verified marker matching current strict env
-                self.assertIsNotNone(
-                    runtime_lifecycle.record_disk_cached_shape(sk, cache_dir=tmp_dir, artifacts=["art.xla"])
-                )
-                self.assertTrue(runtime_lifecycle.has_disk_cached_shape(sk, cache_dir=tmp_dir))
-                # Even with skip_if_disk_cached=True and a live disk marker, strict guard MUST raise!
                 with self.assertRaises(RuntimeError) as ctx:
                     runtime_lifecycle.precompile_af_model_fn(
-                        m, role="fn", shape_key=sk, cache_dir=tmp_dir, skip_if_disk_cached=True
+                        m, role="fn", shape_key=sk, cache_dir=tmp_dir
                     )
                 self.assertIn("previously disabled at runtime", str(ctx.exception))
 
@@ -2794,7 +2708,7 @@ class TestGate2Iter6Fixes(unittest.TestCase):
             )
             with warnings.catch_warnings(record=True):
                 warnings.simplefilter("always")
-                ok_warm = runtime_lifecycle.precompile_af_model_fn(m, role="fn", skip_if_disk_cached=False)
+                ok_warm = runtime_lifecycle.precompile_af_model_fn(m, role="fn")
             self.assertTrue(ok_warm)
             self.assertIsNone(af2_kernels_pallas.active_validation_tri_mul_backend())
             self.assertEqual(m._fbc_single_pass_val_policy[0], None)
@@ -2805,7 +2719,7 @@ class TestGate2Iter6Fixes(unittest.TestCase):
                 strict_backend=True, has_cueq_tri_mul=True, tri_mul_hook_active=True,
             )
             with self.assertRaises(jax.errors.JaxRuntimeError):
-                runtime_lifecycle.precompile_af_model_fn(m, role="fn", skip_if_disk_cached=False)
+                runtime_lifecycle.precompile_af_model_fn(m, role="fn")
             m.key = Key(seed=801).get
             with self.assertRaises(jax.errors.JaxRuntimeError):
                 m._recycle(params, num_recycles=0, backprop=False)
@@ -2829,7 +2743,7 @@ class TestGate2Iter6Fixes(unittest.TestCase):
                 require_cuda=False, compute_capability=(12, 0), requested="val_cueq",
                 strict_backend=False, has_cueq_tri_mul=True, tri_mul_hook_active=True,
             )
-            self.assertTrue(runtime_lifecycle.precompile_af_model_fn(m2, role="fn", skip_if_disk_cached=False))
+            self.assertTrue(runtime_lifecycle.precompile_af_model_fn(m2, role="fn"))
             self.assertTrue(getattr(m2, "_fbc_single_staged_val_cueq", False))
 
             # Inject an execution-time JaxRuntimeError on the cached fn (0 new traces!) -> MUST recover cleanly to PG4!

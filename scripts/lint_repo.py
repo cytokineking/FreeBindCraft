@@ -62,7 +62,6 @@ SEAM_LAZY_RUNTIME_MODULES = (
     "functions/af2_kernels_pallas.py",
     "functions/val_scan.py",
     "functions/relax_backends.py",
-    "functions/cuda_stream_runner.py",
 )
 
 SEAM_FORBIDDEN_TOP_LEVEL_IMPORTS = frozenset({
@@ -158,7 +157,15 @@ def _github_heading_slugs(markdown_text: str) -> set[str]:
 def check_markdown_links_and_anchors(md_paths: list[Path] | None = None) -> list[str]:
     errors: list[str] = []
     root_resolved = ROOT.resolve()
-    md_files = list(md_paths) if md_paths is not None else _tracked_files("*.md")
+    if md_paths is not None:
+        md_files = list(md_paths)
+    else:
+        seen_md = {p.resolve(): p for p in _tracked_files("*.md")}
+        for extra_dir in (ROOT / "docs", ROOT / "performance_data"):
+            if extra_dir.is_dir():
+                for candidate in sorted(extra_dir.glob("*.md")):
+                    seen_md.setdefault(candidate.resolve(), candidate)
+        md_files = sorted(seen_md.values())
     destinations: set[Path] = set()
     lexical_local: set[str] = set()
     slug_cache: dict[Path, set[str]] = {}
@@ -962,10 +969,25 @@ def check_bindcraft_parser_ast_slice(src_text: str | None = None) -> list[str]:
             errors.append(
                 f"bindcraft.py --rank-by choices {getattr(rank_action, 'choices', None)!r} != {contracts.VALID_RANK_METRICS!r}"
             )
+        relax_mod = bindcraft_stdlib.load_stdlib_module("_lint_relax_backends", "functions/relax_backends.py", repo_root=ROOT)
+        ee_mod = bindcraft_stdlib.load_stdlib_module("_lint_early_exit", "functions/early_exit.py", repo_root=ROOT)
+        for flag_name, expected_choices in (
+            ("--relax-backend", relax_mod.VALID_RELAX_BACKENDS),
+            ("--trajectory-relax-backend", relax_mod.VALID_TRAJECTORY_RELAX_BACKENDS),
+            ("--early-exit", ee_mod.VALID_EARLY_EXIT_MODES),
+        ):
+            act = option_actions.get(flag_name)
+            if act is None or tuple(act.choices or ()) != tuple(expected_choices):
+                errors.append(
+                    f"bindcraft.py {flag_name} choices {getattr(act, 'choices', None)!r} != {tuple(expected_choices)!r}"
+                )
         for required_flag in (
             "--finalize-only",
             "--no-fast-kernels",
+            "--screen-all-mpnn",
+            "--no-screen-all-mpnn",
             "--mol1",
+            "--mol1-pool",
             "--mol1-recycles",
             "--mol1-samples",
             "--mol1-max-rmsd",

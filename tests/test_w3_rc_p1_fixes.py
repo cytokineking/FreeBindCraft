@@ -848,8 +848,7 @@ class TestP1CacheKeysRecoveryAndCudaCapability(unittest.TestCase):
             [f"jit__scan_predict-{h2}-cache"],
         )
 
-        # 3. End-to-end precompile_af_model_fn fallback: pre-recovery val_cueq marker must NOT satisfy
-        #    require_persisted after PG4 fallback, and post-fallback marker must be recorded under PG4 key!
+        # 3. End-to-end precompile_af_model_fn fallback: 0 PG4 artifacts written MUST return False for require_persisted!
         with tempfile.TemporaryDirectory() as tmp_cache:
             orig_key = (
                 "val_binder", "gpu", 1024, 6, True, 0,
@@ -858,19 +857,9 @@ class TestP1CacheKeysRecoveryAndCudaCapability(unittest.TestCase):
             pg4_key = runtime_lifecycle._recompute_shape_key_after_val_cueq_fallback(orig_key, new_val_tm=None)
             self.assertNotEqual(orig_key, pg4_key)
 
-            # Seed a pre-recovery marker under the val_cueq key
-            (Path(tmp_cache) / "seed_art-cache").write_bytes(b"seed")
             af2_kernels_pallas.enable_pallas_validation_kernels(
                 require_cuda=False, compute_capability=(12, 0), requested="val_cueq",
                 strict_backend=False, has_cueq_tri_mul=True, tri_mul_hook_active=True,
-            )
-            self.assertIsNotNone(
-                runtime_lifecycle.record_disk_cached_shape(
-                    orig_key, artifacts=["seed_art-cache"], cache_dir=tmp_cache, cdu_mod=cdu
-                )
-            )
-            self.assertTrue(
-                runtime_lifecycle.has_disk_cached_shape(orig_key, cache_dir=tmp_cache, cdu_mod=cdu)
             )
 
             class _FakeLowerFail:
@@ -909,14 +898,13 @@ class TestP1CacheKeysRecoveryAndCudaCapability(unittest.TestCase):
                  patch.object(val_scan, "can_use_single_trunk_scan", return_value=False), \
                  warnings.catch_warnings(record=True):
                 warnings.simplefilter("always")
-                # require_persisted=True with 0 PG4 artifacts written MUST return False (not pre-recovery True!)
+                # require_persisted=True with 0 PG4 artifacts written MUST return False!
                 ok_req = runtime_lifecycle.precompile_af_model_fn(
                     m,
                     role="fn",
                     shape_key=orig_key,
                     cache_dir=tmp_cache,
                     blocking=True,
-                    skip_if_disk_cached=False,
                     require_persisted=True,
                     cdu_mod=cdu,
                 )

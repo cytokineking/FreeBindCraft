@@ -151,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
         if not raw_dp:
             parser.error("A campaign directory is required via positional path, --design-path, or --settings.")
         design_path = Path(os.path.expanduser(str(raw_dp)))
-        if not design_path.is_dir() or design_path.is_symlink():
+        if not design_path.is_dir():
             raise FileNotFoundError(f"Campaign directory not found: {design_path}")
 
         if args.top_n is not None and args.top_n <= 0:
@@ -167,6 +167,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with campaign_state.CampaignOwnerLock(design_path):
             design_paths = campaign_state.generate_directories(design_path)
+            _pending_ledger = campaign_state.CampaignState(design_path, create_dir=False)
+            _pending_pools = _pending_ledger.pending_mol1_pools(design_paths=design_paths)
+            if _pending_pools:
+                print(
+                    f"Warning: campaign at {design_path} has {len(_pending_pools)} pending Mol-1 "
+                    "selection pool(s) awaiting scoring and winner promotion; rescoring currently "
+                    "Accepted/ designs and leaving pending pools resumable for `bindcraft.py --mol1`.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             mpnn_csv = design_path / "mpnn_design_stats.csv"
             final_csv = design_path / "final_design_stats.csv"
 

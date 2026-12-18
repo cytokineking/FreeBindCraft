@@ -571,18 +571,9 @@ class TestConcurrencyAndCacheProvenanceFixes(unittest.TestCase):
             bg.wait_all(timeout=5.0)
         self.assertEqual(ran, [1])
 
-    def test_v3_marker_checks_artifact_sizes_and_marker_binding(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            art = Path(tmp) / "jit_fn-abc-cache"
-            art.write_bytes(b"12345678")
-            key = ("design", "size-check")
-            marker = lifecycle.record_disk_cached_shape(key, artifacts=["jit_fn-abc-cache"], cache_dir=tmp)
-            self.assertIsNotNone(marker)
-            self.assertTrue(lifecycle.has_disk_cached_shape(key, cache_dir=tmp))
-            # Mutate artifact size -> rejected and unlinked
-            art.write_bytes(b"1234")
-            self.assertFalse(lifecycle.has_disk_cached_shape(key, cache_dir=tmp))
-            self.assertFalse(Path(marker).exists())
+    def test_no_dot_markers_emitted_in_xla_cache(self):
+        self.assertFalse(hasattr(lifecycle, "record_disk_cached_shape"))
+        self.assertFalse(hasattr(lifecycle, "has_disk_cached_shape"))
 
     def test_telemetry_design_residency_labels(self):
         seen = set()

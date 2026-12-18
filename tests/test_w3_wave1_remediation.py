@@ -186,40 +186,23 @@ class TestLane1ARemediation(unittest.TestCase):
             _callbacks={"model": {"pre": [], "post": [], "loss": []}},
         )
         ok = runtime_lifecycle.precompile_af_model_fn(
-            fake_model, role="fn", shape_key=("val", 4), record_marker=False
+            fake_model, role="fn", shape_key=("val", 4)
         )
         self.assertTrue(ok)
         self.assertEqual(seen_calls, [(True, True, True)])
 
-    def test_disk_marker_and_val_policy_include_a1_a2_and_ln_flags(self):
-        with tempfile.TemporaryDirectory() as tmpdir, \
-             patch.object(cuda_utils, "_is_cuda_backend", return_value=True), \
+    def test_val_policy_includes_a1_a2_and_ln_flags(self):
+        with patch.object(cuda_utils, "_is_cuda_backend", return_value=True), \
              patch.object(cuda_utils, "_is_cuda_device_eligible_for_pallas_ln", return_value=True):
-            fake_cdu = SimpleNamespace(
-                jax=SimpleNamespace(
-                    default_backend=lambda: "gpu",
-                    __version__="0.11.2",
-                    devices=lambda: [SimpleNamespace(device_kind="NVIDIA H100", compute_capability="9.0")],
-                    config=SimpleNamespace(jax_threefry_gpu_kernel_lowering=True),
-                )
+            sig_base = val_scan.resolve_validation_policy_signature(backend="gpu", environ={})
+            sig_no_a1 = val_scan.resolve_validation_policy_signature(
+                backend="gpu", environ={"FREEBINDCRAFT_SKIP_DEAD_DROPOUT": "0"}
             )
-            m_base = runtime_lifecycle.disk_cache_shape_marker_path(
-                ("design", "grad_fn", 146), cache_dir=tmpdir, env={}, cdu_mod=fake_cdu
+            sig_no_a2 = val_scan.resolve_validation_policy_signature(
+                backend="gpu", environ={"FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS": "0"}
             )
-            m_no_a1 = runtime_lifecycle.disk_cache_shape_marker_path(
-                ("design", "grad_fn", 146),
-                cache_dir=tmpdir,
-                env={"FREEBINDCRAFT_SKIP_DEAD_DROPOUT": "0"},
-                cdu_mod=fake_cdu,
-            )
-            m_no_a2 = runtime_lifecycle.disk_cache_shape_marker_path(
-                ("design", "grad_fn", 146),
-                cache_dir=tmpdir,
-                env={"FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS": "0"},
-                cdu_mod=fake_cdu,
-            )
-            self.assertNotEqual(m_base, m_no_a1)
-            self.assertNotEqual(m_base, m_no_a2)
+            self.assertNotEqual(sig_base, sig_no_a1)
+            self.assertNotEqual(sig_base, sig_no_a2)
             sig_val = val_scan.resolve_validation_policy_signature(
                 backend="gpu", environ={"FREEBINDCRAFT_CUDA_LN_SCOPE": "val"}
             )

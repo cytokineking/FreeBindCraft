@@ -2046,22 +2046,23 @@ for i in range(25):
         self.assertEqual(final_csv.read_bytes(), orig_bytes)
         self.assertEqual(list(out_dir.glob("*.prev.*")), [])
 
-        # Symlink final_csv must be rejected by provisional append, reconcile, and finalize
+        # Symlink final_csv is supported cleanly and atomic writes update its target while keeping the symlink
         outside = Path(self.tmp.name) / "outside_final.csv"
         outside.write_text("Rank,Design\n", encoding="utf-8")
         final_csv.unlink()
         final_csv.symlink_to(outside)
-        with self.assertRaises(campaign_state.InventoryValidationError):
-            campaign_state.locked_append_provisional_final_row(final_csv, ["", "D1_mpnn1"], ["Rank", "Design"])
-        with self.assertRaises(campaign_state.InventoryValidationError):
-            campaign_state.locked_reconcile_provisional_final_csv(paths, mpnn_csv, final_labels, final_csv, design_labels)
-        with self.assertRaises(campaign_state.InventoryValidationError):
-            campaign_state.finalize_ranked_outputs(
-                paths, mpnn_csv, final_labels, final_csv,
-                {"zip_animations": False, "zip_plots": False},
-                {"number_of_final_designs": 1}, design_labels, finalize=True,
-            )
-        self.assertEqual(outside.read_text(encoding="utf-8"), "Rank,Design\n")
+        campaign_state.locked_append_provisional_final_row(final_csv, ["", "D1_mpnn1"], ["Rank", "Design"])
+        self.assertTrue(final_csv.is_symlink())
+        self.assertIn("D1_mpnn1", outside.read_text(encoding="utf-8"))
+        campaign_state.locked_reconcile_provisional_final_csv(paths, mpnn_csv, final_labels, final_csv, design_labels)
+        self.assertTrue(final_csv.is_symlink())
+        campaign_state.finalize_ranked_outputs(
+            paths, mpnn_csv, final_labels, final_csv,
+            {"zip_animations": False, "zip_plots": False},
+            {"number_of_final_designs": 1}, design_labels, finalize=True,
+        )
+        self.assertTrue(final_csv.is_symlink())
+        self.assertIn("D1_mpnn1", outside.read_text(encoding="utf-8"))
 
     def test_bindcraft_record_accepted_final_row_live_and_nonfatal_on_preview_error(self):
         """Verify bindcraft.py's _record_accepted_final_row writes atomically, skips 0-byte PDBs, and warns non-fatally on error."""
@@ -2297,23 +2298,22 @@ for i in range(25):
         self.assertEqual(os.stat(final_csv).st_mode & 0o777, expected_file_mode)
         self.assertEqual(os.stat(paths["Accepted/Ranked"]).st_mode & 0o777, expected_dir_mode)
 
-        # 5) Symlinked authoritative mpnn_design_stats.csv must raise InventoryValidationError (never silently publish 0 designs)
+        # 5) Symlinked authoritative mpnn_design_stats.csv is supported cleanly and preserves all ranked designs
         real_mpnn = out_dir / "real_mpnn.csv"
         shutil.move(str(mpnn_csv), str(real_mpnn))
         mpnn_csv.symlink_to(real_mpnn)
-        ranked_before = final_csv.read_bytes()
-        with self.assertRaises(campaign_state.InventoryValidationError):
-            campaign_state.locked_reconcile_provisional_final_csv(
-                design_paths=paths, mpnn_csv=mpnn_csv, final_labels=final_labels,
-                final_csv=final_csv, design_labels=design_labels,
-            )
-        with self.assertRaises(campaign_state.InventoryValidationError):
-            campaign_state.finalize_ranked_outputs(
-                paths, mpnn_csv, final_labels, final_csv,
-                {"zip_animations": False, "zip_plots": False},
-                {"number_of_final_designs": 3}, design_labels, finalize=True,
-            )
-        self.assertEqual(final_csv.read_bytes(), ranked_before)
+        rebuilt = campaign_state.locked_reconcile_provisional_final_csv(
+            design_paths=paths, mpnn_csv=mpnn_csv, final_labels=final_labels,
+            final_csv=final_csv, design_labels=design_labels,
+        )
+        self.assertGreater(rebuilt, 0)
+        res_sym = campaign_state.finalize_ranked_outputs(
+            paths, mpnn_csv, final_labels, final_csv,
+            {"zip_animations": False, "zip_plots": False},
+            {"number_of_final_designs": 3}, design_labels, finalize=True,
+        )
+        self.assertEqual(res_sym["ranked_designs"], rebuilt)
+        self.assertTrue(mpnn_csv.is_symlink())
 
     def test_metal_probe_snippet_and_planner_nax_vs_opt_in_sg_agreement_and_cuda_cliff_warning(self):
         """Verify _METAL_PROBE_SNIPPET on caps=0x35/0x3f/0x20, planner/policy agreement, and updated CUDA cliff warning."""

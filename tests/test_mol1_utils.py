@@ -538,7 +538,6 @@ class TestMol1PredictionParsingAndRegate(unittest.TestCase):
                 "Mol1_Status": "ok",
                 "Sequence": "ACDEF",
                 "Mol1_Prediction_Hash": "abc123",
-                "Mol1_Accepted_SHA256": "deadbeef",
                 "Mol1_CIF": "predictions/d1.cif",
             }
             pred_dir = root / "Mol1" / "predictions"
@@ -551,11 +550,10 @@ class TestMol1PredictionParsingAndRegate(unittest.TestCase):
             ):
                 (pred_dir / name).write_text((root / name).read_text(encoding="utf-8"), encoding="utf-8")
             self.assertTrue(
-                mol1_utils._is_valid_cache_entry(
+                mol1_utils._is_valid_mol1_cache_entry(
                     row,
-                    design_path=root,
+                    cif_path=pred_dir / "d1.cif",
                     sequence="ACDEF",
-                    accepted_sha="deadbeef",
                     prediction_hash="abc123",
                     n_samples=2,
                     seed=101,
@@ -684,6 +682,148 @@ class TestMol1HttpMsaAndInlineGate(unittest.TestCase):
             )
             self.assertEqual(res3["status"], "failed")
             self.assertIn("timed out", str(res3["reason"]))
+
+    def test_legacy_v2_cache_hits_and_upgrades_in_place_to_v3(self):
+        """v2.4-v2.6 campaigns with schema_version=2 manifests and v2 prediction hashes hit cache
+        with zero GPU refolds and upgrade in-place to portable schema v3 hashes."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "run"
+            t_seq = "ACDEFGHIKLMNPQRSTVWY"
+            b_seq = "WYTPSQRNMLKIHGFEDCAK"
+            t_pts = make_helix_coords(len(t_seq))
+            b_pts = make_helix_coords(len(b_seq), offset=(15.0, 5.0, 0.0))
+            start_pdb = write_pdb(root / "target.pdb", [("A", t_seq, t_pts)])
+            acc_pdb = write_pdb(
+                run_dir / "Accepted" / "d1_model1.pdb",
+                [("A", t_seq, t_pts), ("B", b_seq, b_pts)],
+            )
+            mpnn_csv = run_dir / "mpnn_design_stats.csv"
+            mpnn_csv.write_text(
+                f"Design,Sequence,Average_i_pTM\nd1,{b_seq},0.85\n",
+                encoding="utf-8",
+            )
+
+            # Seed normalized template and v2 prediction artifacts on disk.
+            cfg = mol1_utils.Mol1Config(enabled=True, use_msa=False, samples=2, max_rmsd=2.5)
+            chains_data = mol1_utils._extract_requested_target_chains(start_pdb, "A")
+            tmpl_path = run_dir / "Mol1" / "templates" / "target_template.pdb"
+            tmpl_chain_ids, tmpl_sha = mol1_utils._write_clean_target_template_pdb(chains_data, tmpl_path)
+
+            legacy_fp = "legacy_cf_af3_build_fp_999"
+            v2_hash = mol1_utils._compute_legacy_v2_prediction_hash(
+                target_seqs=[t_seq],
+                config=cfg,
+                template_sha256=tmpl_sha,
+                msa_sha256=[],
+                cf_af3_fingerprint=legacy_fp,
+            )
+            v3_hash = mol1_utils.compute_mol1_prediction_hash(
+                target_seqs=[t_seq],
+                config=cfg,
+                template_sha256=tmpl_sha,
+                template_chain_ids=tmpl_chain_ids,
+                msa_sha256=[],
+            )
+            self.assertNotEqual(v2_hash, v3_hash)
+
+            manifest_v2 = {
+                "schema_version": 2,
+                "starting_pdb": str(start_pdb),
+                "target_chains": ["A"],
+                "template_chain_ids": tmpl_chain_ids,
+                "target_seqs": [t_seq],
+                "template_relpath": "templates/target_template.pdb",
+                "template_spec": f"{tmpl_path}:A@0",
+                "template_sha256": tmpl_sha,
+                "use_template": True,
+                "use_msa": False,
+                "msa_server_display": "",
+                "msa_files": [""],
+                "msa_sha256": [""],
+                "recycles": cfg.recycles,
+                "samples": cfg.samples,
+                "steps": cfg.steps,
+                "seed": cfg.seed,
+                "no_fp8": cfg.no_fp8,
+                "max_rmsd": cfg.max_rmsd,
+                "cf_af3_fingerprint": legacy_fp,
+                "prediction_hash": v2_hash,
+            }
+            (run_dir / "Mol1" / "target_manifest.json").write_text(
+                json.dumps(manifest_v2), encoding="utf-8"
+            )
+
+            pred_dir = run_dir / "Mol1" / "predictions"
+            write_cif(pred_dir / "d1.cif", [("A", t_seq, t_pts), ("B", b_seq, b_pts)])
+            write_summary_json(pred_dir / "d1_summary_confidences.json", pair_iptms=[0.89], has_clash=0)
+            write_summary_json(pred_dir / "d1_sample0_summary_confidences.json", pair_iptms=[0.88], has_clash=0)
+            write_summary_json(pred_dir / "d1_sample1_summary_confidences.json", pair_iptms=[0.90], has_clash=0)
+
+            # Write a legacy v2.4-v2.6 CSV row (with Mol1_Accepted_SHA256 instead of Mol1_Accepted_Stat).
+            v2_row = {col: "" for col in mol1_utils.MOL1_LEDGER_COLUMNS}
+            v2_row.update(
+                {
+                    "Design": "d1",
+                    "Sequence": b_seq,
+                    "Mol1_Status": "ok",
+                    "Mol1_Pose_Pass": "1",
+                    "Mol1_Interface_ipTM": "0.8900",
+                    "Mol1_Binder_RMSD": "0.0",
+                    "Mol1_Max_RMSD": "2.5",
+                    "Mol1_has_clash": "0",
+                    "Mol1_Prediction_Hash": v2_hash,
+                    "Mol1_CIF": "predictions/d1.cif",
+                    "Mol1_Accepted_Stat": "",
+                }
+            )
+            mol1_utils.upsert_mol1_score_row(run_dir, v2_row)
+
+            # Use a failing cf-af3 binary so any unexpected GPU refold fails immediately.
+            fail_bin = write_fake_cf_af3(root / "cf_fail_if_called", mode="fail")
+            cfg_run = mol1_utils.Mol1Config(
+                enabled=True, use_msa=False, samples=2, max_rmsd=2.5, bin_path=str(fail_bin)
+            )
+            summary = mol1_utils.run_mol1_catchup(
+                run_dir,
+                config=cfg_run,
+                starting_pdb=start_pdb,
+                chains="A",
+                mpnn_csv=mpnn_csv,
+                cf_af3_bin=str(fail_bin),
+            )
+            self.assertEqual(summary["attempted"], 0)
+            self.assertEqual(summary["cached"], 1)
+            self.assertEqual(summary["ok"], 1)
+            self.assertEqual(summary["failed"], 0)
+
+            # Ledger row upgraded in-place to portable schema v3 without touching target_manifest on a pure cache hit.
+            ledger = campaign_state.load_mol1_scores_by_design(run_dir, full_rows=True)
+            self.assertEqual(ledger["d1"]["Mol1_Prediction_Hash"], v3_hash)
+            self.assertEqual(ledger["d1"]["Mol1_Status"], "ok")
+            self.assertTrue(ledger["d1"]["Mol1_Accepted_Stat"])
+
+            # When prepare_mol1_target writes, target_manifest upgrades to schema v3 and keeps legacy_cf_af3_fingerprint.
+            upgraded_manifest = mol1_utils.prepare_mol1_target(
+                run_dir, start_pdb, "A", cfg_run, fetch_msa=False, allow_write=True
+            )
+            self.assertEqual(upgraded_manifest["schema_version"], 3)
+            self.assertEqual(upgraded_manifest["prediction_hash"], v3_hash)
+            self.assertEqual(upgraded_manifest["legacy_cf_af3_fingerprint"], legacy_fp)
+            self.assertEqual(upgraded_manifest["legacy_v2_prediction_hash"], v2_hash)
+
+            # Subsequent catch-up hits v3 directly with zero refolds.
+            summary2 = mol1_utils.run_mol1_catchup(
+                run_dir,
+                config=cfg_run,
+                starting_pdb=start_pdb,
+                chains="A",
+                mpnn_csv=mpnn_csv,
+                cf_af3_bin=str(fail_bin),
+            )
+            self.assertEqual(summary2["attempted"], 0)
+            self.assertEqual(summary2["cached"], 1)
+            self.assertEqual(summary2["ok"], 1)
 
 
 if __name__ == "__main__":

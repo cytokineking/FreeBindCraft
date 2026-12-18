@@ -10,7 +10,7 @@ Two distinct, non-mixed datasets cover ten hardware platforms:
 
 | Hardware | Frozen Stack-Epoch releases (`v1.0.7`–`v2.6.0`) | Archived Dec 2026 baseline study (`v2.0.0` / `f7caa8c8`) |
 | --- | --- | --- |
-| **RTX PRO 6000 Server · 96 GB** | CUDA E1 release campaigns (`v1.0.7–v2.6.0`), same-host `v2.3.0 → v2.6.0` (6 matched paired campaigns + 1 unmatched PD-L1 observation, drv `580.178.04`) & `v2.5.0 → v2.6.0` equal-work E2E, paired `v2.2.0 → v2.3.0` (7 campaigns + 8-length PD-L1), CUDA MPS packing, physical capacity (`146–1,280 aa`), Bridge replays, 20-traj soak | 4-GPU × 3-backend (`tmol` / OpenMM / PyRosetta) & NVML VRAM attribution |
+| **RTX PRO 6000 Server · 96 GB** | Same-host `v1.0.7 → v2.7.0` replicated ABBA hero (`tmol` & `openmm`, drv `620.70.10`), 20-pose relaxation replay, CUDA E1 release campaigns (`v1.0.7–v2.6.0`), same-host `v2.3.0 → v2.6.0` (6 matched paired campaigns + 1 unmatched PD-L1 observation, drv `580.178.04`) & `v2.5.0 → v2.6.0` equal-work E2E, paired `v2.2.0 → v2.3.0`, CUDA MPS packing, physical capacity (`146–1,280 aa`), Bridge replays, 20-traj soak | 4-GPU × 3-backend (`tmol` / OpenMM / PyRosetta) & NVML VRAM attribution |
 | **NVIDIA H200 SXM · 141 GB** | CUDA E1 `v2.2.0` 5-regime paired stack, flagship CUDA MPS packing, 70-complex `omm-cuda` concordance, calibrated green `v2.0.0` canary anchor | — |
 | **NVIDIA L40S · 48 GB** | `v2.3.0` unchunked capacity calibration (`768 → 960 aa`), `896→960→896` residency soak, & paired AF2 validation speedups | — |
 | **NVIDIA L40 · 48 GB** | CUDA E1 physical capacity (`146–1,152 aa`) | 4-GPU × 3-backend study & multi-worker packing |
@@ -25,6 +25,167 @@ Two distinct, non-mixed datasets cover ten hardware platforms:
 - **JAX live peak (`GiB`):** Peak live memory inside JAX's GPU memory pool (`BFC`) measured in isolated fresh subprocesses (avoids reporting JAX's flat preallocated memory reserve).
 - **Physical GPU memory (`NVML` / `nvidia-smi` peak, `GiB`):** Whole-campaign GPU allocation reported by NVIDIA Management Library (`NVML`), including both main AlphaFold2 and `tmol` worker processes.
 - **Simultaneous process-tree physical footprint `ri_phys` (`GiB`):** Unified-memory measurement on Apple Silicon with verified zero swap pageouts (`pageouts_delta = 0`) and zero memory-governor stalls (`gov_stalls = 0`).
+
+## Improvements in `v2.7.0`
+
+`v2.7.0` targets four campaign improvements: (1) stopping dead-end AlphaFold2
+trajectories early (`--early-exit safe` default, `--early-exit balanced` opt-in), (2)
+parallelizing CPU PyRosetta FastRelax & InterfaceAnalyzer (`--pyrosetta-workers auto`) with
+stock-order parallel waves, (3) per-backbone Mol-1 selection (`--mol1`) and opt-in
+full-pool AF2 screening (`--screen-all-mpnn`), and (4) accelerating `--backend openmm`
+relaxation on Linux NVIDIA GPUs via mandatory `FASPR` side-chain repacking + native CUDA
+Amber99SB (`omm-cuda`, with `--relax-backend legacy` to keep `ff14SB + OBC2 + FASPR`).
+
+### Same-machine 20-structure relaxation & scoring replay (RTX PRO 6000)
+
+To avoid attempt-count confounding across filtered campaigns, all nine relaxation/scoring
+paths processed the **exact same 20 unrelaxed AF2-predicted PD-L1 complex structures**
+(10 distinct MPNN sequences × 2 models, all `181 aa` = `115` target + `66` binder; mean
+`2.00` unrelaxed interchain heavy-atom clashes, max `14`) on one RTX PRO 6000 Server host
+(`driver 620.70.10`, 16-vCPU quota where `--pyrosetta-workers auto` selects `14` workers;
+the figure plots the seven primary comparison paths). OpenMM arms ran in replicated mirror
+order (`A-B-C-D-D-C-B-A`) after warmup; every path was timed through completion of the final
+interface score.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_v27_pyrosetta_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_v27_pyrosetta_light.svg" />
+  <img src="figures/freebindcraft_v27_pyrosetta_light.svg" width="100%" alt="Time to relax and score 20 identical unrelaxed PD-L1 structures on an RTX PRO 6000: synchronous PyRosetta took 253.8 s, legacy OpenMM 213.9 s, parallel PyRosetta 66.4 s with 4 workers (3.82x) and 28.6 s with 14 workers (8.88x), tmol 33.3 s in 2-pose batches (20.5 s batch-20), OpenMM default FASPR plus omm-cuda 7.1 s (4.5 s relax, 47.4x faster relaxation and 30.0x faster total than legacy OpenMM with zero measured interchain clashes and mean SC 0.485 vs. 0.486 across 17 commonly scored poses), and bare omm-cuda ablation without FASPR 5.7 s (where SC drops to 0.424). Panel B shows parallel PyRosetta CPU scaling and fixed-seed parity (0.0 diff across 14/14 metrics) on NVIDIA L40S: 1.00x to 6.19x across 8 identical poses (w=0 to w=8), 3.24x and 4.53x on 40-pose saturation, and 2.25x on a 20-attempt filtered PD-L1 campaign." />
+</picture>
+
+| Path (20 identical PD-L1 complexes) | Total wall (s) | Relax (s) | Score (s) | Speedup | Relaxed clashes | Mean positional Cα RMSD (Å) | Common OpenMM `SC` *(n=17)* | Rosetta rescore `dG` (REU) | Rosetta H-bonds / unsat | 4-metric OpenMM replay pass (`0/10` legacy) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **PyRosetta sync (`w=0`)** | `253.8` | `229.6` | `24.2` | `1.00×` *(vs. w=0)* | `0.05` | `2.57` | — | `−22.28` | `2.30 / 1.30` | — |
+| **OpenMM legacy (`ff14SB + OBC2 + FASPR`)** | `213.9` | `211.1` | `2.8` | `1.00×` *(vs. legacy)* | `0.00` | `0.35` | `0.486` *(med `0.550`)* | `−8.32` | `1.85 / 1.70` | `0/10` *(reference)* |
+| **PyRosetta parallel (`w=4`)** | `66.4` | — | — | **`3.82×`** *(vs. w=0)* | `0.00` | `2.56` | — | `−22.59` | `2.35 / 1.05` | — |
+| **`tmol` GPU (`beta_nov16`, 2-pose batches)** | `33.3` | — | — | `1.66 s/pose` | `0.05` | `1.74` | — | `−20.01` | `1.90 / 0.90` | — |
+| **PyRosetta `auto` (`w=14`, new Linux default)** | **`28.6`** | — | — | **`8.88×`** *(vs. w=0)* | `0.05` | `2.56` | — | `−22.78` | `2.50 / 1.05` | — |
+| **`tmol` GPU (`beta_nov16`, coalesced batch-20)** | `20.5` | — | — | `1.03 s/pose` | `0.00` | `1.84` | — | — | — | — |
+| `omm-cuda → FASPR → omm-cuda` *(ablation)* | `10.0` | `7.3` | `2.7` | `21.3×` *(28.8× rel)* | `0.00` | `0.14` | `0.474` *(med `0.570`)* | `−7.77` | `2.65 / 1.65` | `1/10` *(1 false pass)* |
+| **OpenMM default (`FASPR + omm-cuda`)** | **`7.1`** | **`4.5`** | `2.7` | **`30.0×`** *(**`47.4×`** rel)* | `0.00` | `0.10` | **`0.485`** *(med `0.550`)* | `−6.19` | `2.05 / 1.90` | **`0/10`** *(matches legacy)* |
+| `Bare omm-cuda` *(ablation, no FASPR)* | `5.7` | `3.0` | `2.7` | `37.7×` *(71.5× rel)* | `0.00` | `0.09` | `0.424` *(med `0.520`)* | `−2.07` | `2.30 / 1.25` | `2/10` *(2 false passes)* |
+
+*(Note: Cα RMSD above is direct positional RMSD without additional rigid-body superposition,
+so FastRelax and `tmol` include global rigid-body drift whereas OpenMM/omm-cuda re-align
+output coordinates to the input pose. Coalesced `tmol` batch-20 structures were discarded
+before Rosetta rescoring, so Rosetta rescore columns are blank for that arm.)*
+
+*Why FASPR is mandatory in `omm-cuda`:* All four OpenMM protocols eliminate 100% of measured
+interchain heavy-atom clashes (`2.00 → 0.00` clashes/pose). However, bare `omm-cuda` runs
+gradient minimization in vacuum without discrete side-chain repacking, causing common-subset
+`sc-rs` shape complementarity to drop (`0.486 → 0.424`, median `0.550 → 0.520`), Rosetta
+rescoring to degrade (`−2.07` vs. `−8.32 REU`, max `+43.63 REU`), and two designs to
+falsely pass the 4-metric replay check (`2/10` vs. `0/10` for legacy). Running `FASPR`
+before `omm-cuda`—now mandatory everywhere `omm-cuda` executes—adds only `~0.07 s/pose`
+(`+1.45 s` over 20 structures in the paired protocol replay, still **`47.4×`** faster
+relaxation and **`30.0×`** faster total than legacy OpenMM) while achieving similar mean
+`SC` (**`0.485`** vs. **`0.486`** across 17 commonly scored poses; median `0.550` vs.
+`0.550`), improved Rosetta rescore `dG` (`−6.19 REU`, max `+5.28 REU`), and matching overall
+4-metric replay rejections (`0/10` passed, with `9/10` individual `SC >= 0.60` agreement).
+An independent live verification of the integrated `omm_relax_single` pipeline on a second
+RTX PRO 6000 host (`9.1 s` total, `5.3 s` relax incl. `1.1 s` FASPR) confirmed `20/20`
+structures with `0` clashes and identical mean `SC = 0.485` (`n = 17`). Use
+`--relax-backend legacy` whenever exact `ff14SB + OBC2 + FASPR` relaxation is required.
+
+### Same-host `v1.0.7 → v2.7.0` hero benchmark (`Ubiquitin 6×4`, RTX PRO 6000 Server, replicated ABBA)
+
+To measure `v1.0.7` (`8a10b93a`), `v2.7.0 --backend tmol`, and `v2.7.0 --backend openmm`
+(`FASPR + omm-cuda`) directly on the **exact same machine with zero cross-host bridging**,
+all 10 runs executed sequentially on one RTX PRO 6000 Server 600 W (`driver 620.70.10`,
+`AMD EPYC 9575F`, `no_filters.json`, `seed=0`, `146 aa`, completely empty private XLA cache
+per `v2.7.0` run, `0` thermal throttle samples across 1 Hz GPU telemetry, `54/54` verified
+non-identical relaxed structures per run):
+
+| Arm (`Ubiquitin 6×4`, same host) | Mode / workers | Reps | Mean wall (min–max) | Mean throughput (min–max) | Direct vs. `v1.0.7` | Same-host `openmm / tmol` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **`v2.7.0 openmm`** (`FASPR + omm-cuda`)* | MPS, `w=3` (`--workers-per-gpu 3`) | 2 | **`195.4 s`** *(193.4–197.4)* | **`110.6 /hr`** *(109.4–111.7)* | **`7.22×`** | **`1.226×`** *(+22.6%)* |
+| `v2.7.0 openmm` (`FASPR + omm-cuda`)* | MPS, `auto → w=2`† | 1 | `203.4 s` | `106.2 /hr` | **`6.93×`** | `1.178×` *(vs. tmol w=3)* |
+| **`v2.7.0 openmm`** (`FASPR + omm-cuda`)* | Non-MPS, `auto → w=2` | 2 | **`235.1 s`** *(234.6–235.6)* | **`91.9 /hr`** *(91.7–92.1)* | **`6.00×`** | **`1.317×`** *(+31.7%)* |
+| **`v2.7.0 tmol`** | MPS, `auto → w=3` | 2 | **`239.6 s`** *(236.5–242.7)* | **`90.2 /hr`** *(89.0–91.4)* | **`5.89×`** | `1.000×` |
+| **`v2.7.0 tmol`** | Non-MPS, `auto → w=2` | 2 | **`309.7 s`** *(307.7–311.8)* | **`69.7 /hr`** *(69.3–70.2)* | **`4.55×`** | `1.000×` |
+| **`v1.0.7`** (`8a10b93a`, legacy OpenMM) | Non-MPS, `w=1`, no XLA cache | 1 | **`1,409.8 s`** *(23m 30s)* | **`15.3 /hr`** | `1.00×` | — |
+
+*\*Backend scoring note:* `--backend openmm` uses geometric interface scoring with five
+fixed energy/H-bond placeholder constants (see [metric contract](../docs/reference.md#backend-metrics)),
+whereas `--backend tmol` evaluates full `beta_nov16` energies and H-bond metrics (omitting
+PackStat). Notably, `v2.7.0 openmm` **without MPS (`w=2`, `91.9 /hr`, `6.00×`)** runs faster
+than `v2.7.0 tmol` **with MPS (`w=3`, `90.2 /hr`, `5.89×`)**, because the post-design
+MPNN + validation + relaxation + scoring loop drops from `123.2 s` (`v1.0.7`) → `17.5 s`
+(`tmol` MPS) / `23.0 s` (`tmol` non-MPS) → **`7.6 s`** (`openmm` MPS) / **`8.3 s`** (`openmm`
+non-MPS) and avoids per-worker PyTorch/`tmol` subprocess cold start.
+
+*†Auto-packing & projected combined throughput note:* Under CUDA MPS, `--workers-per-gpu auto`
+currently unlocks `w=3` for `tmol` (`90.2 /hr`) while keeping `openmm` at `w=2` (`106.2 /hr`,
+`6.93×`); explicit `--workers-per-gpu 3` unlocks the full `110.6 /hr` (`7.22×`, `77.8 GiB`
+peak VRAM). An earlier single-rep check on a smaller 16-vCPU `driver 620.70.10` host measured
+`209.6 s` (`103.1 /hr`) vs. `tmol`'s `241.4 s` (`89.5 /hr`, `+15.2%`), consistent with the
+replicated ABBA table above. Combining the measured `7.22×` same-host engine speedup
+(`5.89×` with `tmol`) with the 5-fold cross-validated empirical early-exit multipliers below
+(`+5.2%` / `+12.5%` on 4-stage miniproteins; `+24.7%` / `+43.4%` on 3-stage peptides)
+projects **`7.60×`–`9.00×`** (`safe`, default) and **`8.12×`–`10.35×`** (`balanced`)
+effective productive-hit throughput over `v1.0.7` (`6.20×`–`7.34×` / `6.62×`–`8.44×` with
+`tmol`; projection combining the 4-stage fixed-workload engine anchor with filtered-campaign
+early-exit replay).
+
+### Additional PyRosetta scaling and parity measurements
+
+| Experiment | Measured result | Scope & memory |
+| --- | --- | --- |
+| **8 identical saved poses** (`NVIDIA L40S`, 23 vCPUs, `w=0 / 1 / 2 / 4 / 8`) | `138.8 → 137.4 → 68.9 → 39.6 → 22.4 s` (`1.00× / 1.01× / 2.01× / 3.51× / 6.19×`) | `~570–650 MiB` marginal PSS per additional worker (`1.21 → 3.17 → 5.15 GiB` tree PSS for `w=1 / 4 / 8`) |
+| **40-pose fixed-count saturation** (`L40S`, `no_filters.json`, `w=0 / 4 / 8`) | `934.5 → 288.3 → 206.3 s` (**`3.24×`** at `w=4`, **`4.53×`** at `w=8`) | Foreground PyRosetta stall cut `801.2 → 149.2 → 76.8 s` (`−81% / −90%`) |
+| **20-attempt filtered PD-L1 campaign** (`L40S`, `w=0` vs. `w=4` vs. `tmol`) | `99.3 → 44.2 min` (**`2.25×`** raw / `2.22×` compile-adj; `tmol` `30.4 min`) | Arms scored differing counts (`180`, `140`, and `80` poses); `w=4` PSS (`7.69 GiB`) matched `tmol` (`7.66 GiB`) |
+| **Fixed-seed equal-state parity** (`L40S`, `-constant_seed -jran 123`, 2 poses) | `0.0` max abs diff across 14/14 metrics, `0.0 Å` Cα RMSD | Unseeded FastRelax exhibits normal Rosetta stochasticity (`≤ 11.52 REU` across the 8-pose sweep) |
+
+### Full-pool MPNN screening (`--screen-all-mpnn`) and per-backbone Mol-1 selection
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_v27_mpnn_mol1_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_v27_mpnn_mol1_light.svg" />
+  <img src="figures/freebindcraft_v27_mpnn_mol1_light.svg" width="100%" alt="Panel A shows observed 20-attempt PD-L1 MPNN loop timings per FULL trajectory on RTX PRO 6000 for openmm (11.0 s stock vs. 8.8 s screen-all, wall 792 s vs. 764 s) and tmol (19.1 s stock vs. 17.6 s screen-all, wall 981 s vs. 1026 s), alongside a fixed-pool control note showing 546 to 700 AF2 screens and 113 to 112 minimum relaxations on identical candidates. Panel B plots Mol-1 pose-consistent selections out of 20 versus amortized GPU time per backbone across 3 targets and 10 backbones: AF2 i_pTM top-2 selects 6/20, AF2 ipSAE top-2 selects 8/20, stock MPNN order selects 9/20, fast 3/1 gated selects 9/20, AF2 top-4 to 19/5 selects 12/20, and both AF2 top-6 and all-passers 19/5 Mol-1 select 15/20 (p = 0.0156 vs. AF2 i_pTM)." />
+</picture>
+
+#### Table A — Observed 20-attempt PD-L1 MPNN screening timing (`RTX PRO 6000`, `185 aa`, `num_seqs=20`, `cap=2`, `--early-exit safe`)
+
+| Backend & mode | Wall (s) | FULL trajs | MPNN loop / FULL traj (s) | AF2 complex + monomer / traj (s) | Relax + wait + score / traj (s) | Relaxed poses / accepted | Accepted AF2 `i_pTM` / `ipSAE` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `openmm` · stock order | `792.2` | `15` | `11.04` | `5.79` | `4.54` | `71` / `10` (`14.1%`) | `0.758` / `0.588` |
+| `openmm` · `--screen-all-mpnn` | `764.4` *(`−3.5%`)* | `17` | `8.80` *(`−20.3%`)* | `6.43` | `1.75` | `30` / `13` (`43.3%`) | `0.808` / `0.673` |
+| `tmol` · stock order | `980.8` | `15` | `19.14` | `6.53` | `12.03` | `64` / `5` (`7.8%`) | `0.778` / `0.643` |
+| `tmol` · `--screen-all-mpnn` | `1,026.3` *(`+4.6%`)* | `17` | `17.56` *(`−8.3%`)* | `7.17` | `9.91` | `59` / `16` (`27.1%`) | `0.817` / `0.696` |
+| `pyrosetta` · `--screen-all-mpnn` vs. stock waves | *Not yet measured head-to-head* | — | — | — | — | — | — |
+
+*Fixed-pool control note:* Because non-deterministic CUDA runs diverged numerically at Step 2 (`0` shared trajectory sequences; `15` vs. `17` FULL trajectories between arms), the lower relaxation count in the live `openmm` `--screen-all-mpnn` run should **not** be read as a guaranteed causal reduction in relaxations. Replaying `--screen-all-mpnn` vs. stock order on the exact same uncensored candidate pools (`35` trajectories) increased AF2 screens from `546 → 700` (`+154`, costing `~0.32 s` per extra AF2 screen on RTX PRO 6000) while keeping minimum relaxations essentially unchanged (`113 → 112`).
+
+#### Table B — Three-target per-backbone Mol-1 selection replay (`PD-L1`, `IL-13`, `IL-7Rα`; `10` multi-passer backbones, `82` filter-passers → `20` selected, `cap=2/backbone`)
+
+| Selection strategy | Mol-1 pose matches (`≤ 2.5 Å`) | Strong (`≤ 2.5 Å` & `Mol1 i_pTM ≥ 0.70`) | Viable backbones recovered | Amortized Mol-1 GPU time / backbone | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **AF2 `i_pTM` top-2** | `6 / 20` (`30%`) | `4 / 20` | `5 / 10` | `0.0 s` | Historical replay used 2-decimal CSV rounding (shipping `--screen-all-mpnn` uses unrounded `i_pTM` + `ipSAE` tie-break) |
+| **AF2 `ipSAE` top-2** | `8 / 20` (`40%`) | `7 / 20` | `6 / 10` | `0.0 s` | Better than AF2 `i_pTM` alone, still misses half of Mol-1 pose-consistent hits |
+| **Stock MPNN order** *(first 2 passers)* | `9 / 20` (`45%`) | `9 / 20` | `7 / 10` | `0.0 s` | Default when `--mol1` is off (avoids AF2 proxy bias) |
+| **Fast `3/1` Mol-1 gated** | `9 / 20` (`45%`) | — | — | `7.1 s` | `56%` pose false-negative rate vs. full `19/5`; not shipped |
+| **AF2 top-4 → `19/5` Mol-1** | `12 / 20` (`60%`) | — | `8 / 8` | `12.3 s` | Recoverable via `--mol1-pool 4` |
+| **AF2 top-6 → `19/5` Mol-1** | `15 / 20` (`75%`) | `14 / 20` | `8 / 8` | `17.3 s` | Matches full pool on this 3-target set (`--mol1-pool 6`) |
+| **All filter-passers → `19/5` Mol-1** *(default `--mol1`)* | **`15 / 20`** (`75%`) | **`14 / 20`** | **`8 / 8`** | `25.6 s` | Exact McNemar `p = 0.0156` vs. AF2 `i_pTM`; `~3.09 s/design` batched on RTX PRO 6000 (`2.33 s` IL-13, `3.28 s` PD-L1, `5.90 s` IL-7Rα) |
+
+*Scope note:* Table B evaluates orthogonal cross-model pose agreement (`cf-af3 --model=mol1` `19` recycles / `5` samples with cached target MSA + template) against Mol-1's own pose/ipTM criterion rather than experimental wet-lab binding.
+
+### Empirical trajectory early exit (`--early-exit safe` default / `balanced` opt-in)
+
+Full derivation, 22,966 GPU-hour funnel, threshold calibration curves, paired `i_pTM` quality analysis, 8-feature linear model specification, marginal-return stopping rule, and automatic preset guardrails are documented with matching light/dark figures in [early-exit methodology](../docs/early_exit.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_v27_early_exit_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_v27_early_exit_light.svg" />
+  <img src="figures/freebindcraft_v27_early_exit_light.svg" width="100%" alt="Empirical trajectory early-exit benchmark: Panel A plots strict 5-fold cross-validation across 149,995 historical filtered trajectories (507 hit-producing campaigns), showing safe default retains 99.17% of miniprotein and 99.58% of peptide hit trajectories with 0/507 campaigns wiped and 100% of campaign #1 hits kept for +5.2% and +24.7% more hits per GPU-hour (+6.0% elite i_pTM >= 0.80 hits on miniproteins), while balanced retains 96.47% and 97.46% for +12.5% and +43.4% more hits per GPU-hour (+14.6% elite hits on miniproteins), with pruned miniprotein hits scoring 0.060 (safe) and 0.032 (balanced) lower i_pTM within campaigns. Panel B summarizes prospective validation across 298 live shadow trajectories on five targets (25/25 safe, 24/25 balanced) and the 3,264-trajectory Wave 1 ten-target sweep." />
+</picture>
+
+| Historical replay (`149,995` trajectories, `640` filtered campaigns ≥ 50 trajs; `507` productive) | All trajs stopped | Productive trajs kept | Campaigns wiped | Best campaign `i_pTM` kept | Pruned vs. kept paired `i_pTM` | Projected productive trajs / GPU-hr (95% CI) | Elite (`i_pTM ≥ 0.80`) hits / GPU-hr |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Miniprotein (4-stage) · `safe`** *(default, Step 75 + β-protect)* | `30.0%` | `11,098 / 11,191` (**`99.17%`**) | **`0 / 469`** | **`469 / 469` (`100%`)** | **`−0.060`** *(−0.075 to −0.045)* | **`+5.2%`** *(4.3–6.1%)* | **`+6.0%`** |
+| **Miniprotein (4-stage) · `balanced`** *(5 checkpoints)* | `40.2%` | `10,796 / 11,191` (**`96.47%`**) | `2 / 469` (`0.4%`) | `457 / 469` (`97.4%`) | **`−0.032`** *(−0.041 to −0.023)* | **`+12.5%`** *(9.8–15.1%)* | **`+14.6%`** |
+| **Peptide (3-stage) · `safe`** *(default, Step 75)* | `39.9%` | `705 / 708` (**`99.58%`**) | **`0 / 38`** | **`38 / 38` (`100%`)** | `−0.004` *(n=4, NS)* | **`+24.7%`** *(13.4–38.6%)* | **`+24.7%`** |
+| **Peptide (3-stage) · `balanced`** *(5 checkpoints)* | `45.9%` | `690 / 708` (**`97.46%`**) | **`0 / 38`** | **`38 / 38` (`100%`)** | `−0.015` *(n=26, NS)* | **`+43.4%`** *(22.0–71.8%)* | **`+41.8%`** |
 
 ## Release progression and `v2.6.0` Stack-Epoch benchmarks
 

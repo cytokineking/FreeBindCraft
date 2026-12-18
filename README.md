@@ -15,12 +15,17 @@ C++/CUDA/Metal `cf-af3` ([`colabfold-cuda`](https://github.com/sokrypton/colabfo
 [`colabfold-metal`](https://github.com/sokrypton/colabfold-metal)) with zero added
 PyTorch dependency.
 
-Compared to stock `v1.0.7`, FreeBindCraft runs up to **7.49× faster** on an RTX PRO 6000
-(**5.69×** without MPS; **6.33× / 5.02×** normalized to our earlier workstation baseline)
-with up to **58% lower peak memory**, scaling to **448–1,280 residues** across 16–96 GB
-GPUs—and up to **2.76× faster** design steps on Apple Silicon (up to **617 residues** on a
-128 GB M5 Max).
-[Quick start](#quick-start) · [Mol-1 validation](docs/running.md#optional-mol-1-validation-and-ranking) · [Changelog](CHANGELOG.md) · [Hosted on Ariax Bio](https://www.ariax.bio/resources/faster-bindcraft-and-bindcraft2)
+Compared to stock `v1.0.7` on the same RTX PRO 6000, FreeBindCraft delivers up to
+**10× projected productive-hit throughput** (**7.22×** measured same-host engine speedup
+with GPU-accelerated OpenMM `FASPR + omm-cuda` and 3 MPS workers—**6.00×** without MPS,
+**5.89×** with `--backend tmol`—combined with empirical early exit for **7.6–9.0×** in
+default `safe` and **8.1–10.4×** in `balanced` across miniprotein and peptide campaigns,
+noting OpenMM's five placeholder filter constants). Early exit also lifts **elite
+(`i_pTM ≥ 0.80`) hits per GPU-hour** by **+6–25%** (`safe`) to **+15–42%** (`balanced`),
+while memory optimizations cut peak GPU memory up to **58%** and scale to
+**448–1,280 residues** across 16–96 GB GPUs. On Apple Silicon, design steps run up to
+**2.76× faster** (up to **617 residues** on a 128 GB M5 Max).
+[Quick start](#quick-start) · [Early exit](docs/early_exit.md) · [Mol-1 validation](docs/running.md#optional-mol-1-validation-and-ranking) · [Changelog](CHANGELOG.md) · [Hosted on Ariax Bio](https://www.ariax.bio/resources/faster-bindcraft-and-bindcraft2)
 
 FreeBindCraft is source-available and free for academic research, internal commercial
 use (including biotech and pharmaceutical drug discovery on your own hardware or private
@@ -31,26 +36,99 @@ license ([license summary](#citations-and-license) · [full license](LICENSE)).
 
 ## Benchmarks
 
-Fixed-workload throughput (`v1.0.7 → v2.6.0`) on an RTX PRO 6000 and live complex-size
-limits across 16–96 GB NVIDIA GPUs:
+Fixed-workload throughput (same-host `v1.0.7 → v2.7.0` and `v1.0.7 → v2.6.0` `tmol` progression) on an RTX PRO 6000 and live complex-size limits across 16–96 GB NVIDIA GPUs:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="performance_data/figures/freebindcraft_hero_dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="performance_data/figures/freebindcraft_hero_light.svg" />
-  <img src="performance_data/figures/freebindcraft_hero_light.svg" width="100%" alt="Ubiquitin trajectory throughput rose from 14.2 to 106.7 trajectories per hour with 3 NVIDIA MPS workers on an RTX PRO 6000 (7.49x vs. v1.0.7, 6.33x bridged to our earlier v2.3.0 host; 81.1/hr non-MPS, 5.69x), while v2.6.0 sped up same-machine benchmarks by 2.7% to 26.9% over v2.3.0 and supports complexes up to 448, 640, 1,024 (960 unchunked), and 1,280 (unchunked) residues on 16, 24, 48, and 96 GB GPUs." />
+  <img src="performance_data/figures/freebindcraft_hero_light.svg" width="100%" alt="Up to 10x projected binder throughput on an RTX PRO 6000: same-host Ubiquitin 6x4 engine throughput rose from 15.3 trajectories per hour in v1.0.7 to 90.2/hr with v2.7.0 tmol (5.89x; 69.7/hr non-MPS) and 110.6/hr with v2.7.0 openmm FASPR plus omm-cuda (7.22x; 91.9/hr non-MPS, +22.6% over tmol with MPS and +31.7% without MPS), projecting to 7.6-9.0x (safe) and 8.1-10.4x (balanced) when combined with empirical early exit, alongside v1.0.7 to v2.6.0 single-worker tmol progression and complex-size scaling up to 448, 640, 1,024 (960 unchunked), and 1,280 (unchunked) residues on 16, 24, 48, and 96 GB GPUs." />
 </picture>
 
-On one RTX PRO 6000, six Ubiquitin trajectories finish in **3 min 23 s** with three NVIDIA
-MPS workers (`106.7 /hr`, **7.49×** faster than `v1.0.7`'s **25 min 16 s**) or **4 min 26 s**
-without MPS (`81.1 /hr`, **5.69×**). Single-worker 10-sequence Ubiquitin campaigns run
-**18.5–26.9% faster** than `v2.3.0` (`57.0 /hr`, `74.4 /hr` warm, **6.23×** vs. `v1.0.7`),
-and 406-residue CA2 campaigns reach **4.68×**. Across 16, 24, 48, and 96 GB NVIDIA GPUs,
-default memory settings support **448**, **640**, **1,024** (`960` unchunked), and **1,280**
-residues respectively. Benchmarks disable acceptance filters (`no_filters.json`) to measure
-fixed work per trajectory; full paired tables, host/driver notes, multi-GPU ladders, and
-Apple Silicon data are in [benchmark methods and campaign data](performance_data/README.md).
+- **Same-host per-trajectory speed (`7.22×` measured, `v1.0.7 → v2.7.0`):** On the exact
+  same RTX PRO 6000 (filter-disabled Ubiquitin `6×4`, replicated ABBA), six trajectories
+  drop from **23 min 30 s** (`15.3 /hr`, `v1.0.7` `w=1`) to **3 min 15 s** (**`110.6 /hr`**,
+  **`7.22×`**) with `--backend openmm` (`FASPR + omm-cuda`, `--workers-per-gpu 3` under
+  MPS; `auto` picks `w=2` at **`106.2 /hr`** / **`6.93×`**) and **4 min 00 s**
+  (**`90.2 /hr`**, **`5.89×`**) with `--backend tmol` (`auto` `w=3` under MPS). Without
+  MPS (`w=2`), `openmm` reaches **`91.9 /hr`** (**`6.00×`**, **`+31.7%`** over `tmol`'s
+  `69.7 /hr`, even outpacing `tmol` with MPS; note OpenMM's five placeholder filter
+  constants). Single-worker `tmol` campaigns reach **6.23×** on Ubiquitin (`3×10`,
+  `74.4 /hr` warm) and **4.68×** on 406-residue CA2.
+- **Filtered campaigns with early exit (`7.6–10.4×` projected vs. `v1.0.7`):** Across
+  149,995 historical filtered trajectories, empirical early exit adds another
+  **+5.2–24.7%** (`safe`, default) to **+12.5–43.4%** (`balanced`) productive trajectories
+  per GPU-hour—projecting **`7.6–9.0×`** (`safe`) and **`8.1–10.4×`** (`balanced`)
+  combined productive-hit throughput over `v1.0.7` (`6.2–7.3×` / `6.6–8.4×` with `tmol`)
+  across miniproteins and peptides, while lifting **elite (`i_pTM ≥ 0.80`) hits per
+  GPU-hour** by **+6.0–24.7%** (`safe`) to **+14.6–41.8%** (`balanced`).
+- **Complex size limits:** Default memory settings support **448**, **640**, **1,024**
+  (`960` unchunked), and **1,280** residues across 16, 24, 48, and 96 GB NVIDIA GPUs.
 
-## What's new in v2.6.0
+Full paired tables, campaign-level early-exit replay, parallel PyRosetta results, multi-GPU
+ladders, and Apple Silicon numbers are in
+[benchmark methods and campaign data](performance_data/README.md).
+
+## What's new in v2.7.0
+
+- **Empirical trajectory early exit (`--early-exit safe`, now default).**
+  Calibrated on 149,995 historical filtered trajectories (`640` campaigns) and validated
+  across 3,562 prospective trajectories, `safe` checks trajectories at Step 75 (protecting
+  β-sheet-flagged 4-stage runs) to stop **30–40%** of trajectories early while keeping
+  **> 99%** of productive trajectories, **0 / 507** wiped campaigns, and the **#1 `i_pTM`
+  hit in every campaign** (`507/507`). On miniproteins, pruned trajectories score
+  **−0.060** lower `i_pTM` within the same campaign, lifting **elite (`i_pTM ≥ 0.80`) hits
+  per GPU-hour** by **+6.0%** in `safe` and **+14.6%** in `--early-exit balanced` (5
+  checkpoints, stopping **40–46%** of trajectories while keeping **96.5–97.5%** of
+  productive ones); on peptides, reinvesting saved GPU time yields **+24.7%** (`safe`) to
+  **+41.8%** (`balanced`) more elite hits per GPU-hour. Guardrails automatically step down
+  or disable pruning on flexible, 4-stage interface-redesign, β-sheet, peptide-MPNN, and
+  filterless presets; pass `--early-exit shadow` to audit or `--early-exit off` for stock
+  behavior ([methodology, calibration figures, and guardrails](docs/early_exit.md)).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="performance_data/figures/freebindcraft_v27_early_exit_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="performance_data/figures/freebindcraft_v27_early_exit_light.svg" />
+  <img src="performance_data/figures/freebindcraft_v27_early_exit_light.svg" width="100%" alt="Empirical trajectory early-exit summary: Panel A shows strict 5-fold cross-validation across 149,995 historical filtered trajectories (507 productive campaigns), where safe keeps 99.2% of miniprotein and 99.6% of peptide productive trajectories with 0/507 wiped and 100% of campaign #1 hits for +5.2% and +24.7% projected throughput (+6.0% elite i_pTM >= 0.80 hits on miniproteins), while balanced keeps 96.5% and 97.5% for +12.5% and +43.4% projected throughput. Panel B summarizes prospective validation across 298 five-target live shadow trajectories (25/25 safe, 24/25 balanced) and the 3,264-trajectory Wave 1 ten-target sweep." />
+</picture>
+- **Parallel PyRosetta relaxation & scoring (`--pyrosetta-workers auto`).**
+  On Linux, `--backend pyrosetta` now runs FastRelax and InterfaceAnalyzer across a parallel
+  CPU worker pool sized automatically to available cores and RAM while preserving stock
+  ProteinMPNN selection order. On 20 identical PD-L1 structures (RTX PRO 6000), wall time
+  dropped **8.9×** (`253.8 → 28.6 s` at 14 workers, ahead of `tmol`'s `33.3 s`), and a
+  20-attempt filtered PD-L1 campaign on L40S sped up **2.25×** (`99.3 → 44.2 min`). Pass
+  `--pyrosetta-workers 0` to run sequentially.
+- **Per-backbone Mol-1 selection (`--mol1`) & full-pool MPNN screening (`--screen-all-mpnn`).**
+  - **With `--mol1`:** Full-pool screening defaults on for filtered campaigns—every
+    AF2-passing ProteinMPNN variant on a backbone is relaxed, filtered, and evaluated in one
+    post-worker `cf-af3 --model=mol1 --batch` pass (`~3.1 s/design` on RTX PRO 6000) to keep
+    the top `max_mpnn_sequences` (default `2`) pose-consistent (`≤ 2.5 Å`, clash-free)
+    winners. Across 10 multi-passer backbones (PD-L1, IL-13, IL-7Rα), this lifted Mol-1
+    pose-consistent selections from **9/20** (stock order) and **6/20** (AF2 `i_pTM`) to
+    **15/20** (**14/20** strong). Pass `--no-screen-all-mpnn` to validate only stock kept
+    designs.
+  - **Without `--mol1` (`--screen-all-mpnn`, opt-in):** Screens all ProteinMPNN variants with
+    AF2 (`~0.32 s` per extra AF2 screen on RTX PRO 6000) and relaxes in descending `--rank-by`
+    order (`i_pTM` or `ipSAE`) until `max_mpnn_sequences` pass filters. In a 20-attempt PD-L1
+    study, wall time changed by **−3.5%** on `openmm` and **+4.6%** on `tmol` while lifting
+    accepted AF2 `i_pTM` (`+0.04–0.05`) and `ipSAE` (`+0.05–0.08`). Note: prioritizing AF2
+    `i_pTM` alone improves AF2 metrics without improving cross-model Mol-1 pose agreement; use
+    `--mol1` when selecting for orthogonal agreement
+    ([selection trade-offs](docs/running.md#interpret-the-filters-and-rank) ·
+    [MPNN/Mol-1 benchmarks](performance_data/README.md#full-pool-mpnn-screening---screen-all-mpnn-and-per-backbone-mol-1-selection)).
+- **GPU Amber99SB + FASPR default for OpenMM (`--backend openmm`).**
+  On supported Linux NVIDIA GPUs, `--backend openmm` now runs mandatory `FASPR` side-chain
+  repacking + native CUDA Amber99SB minimization (`omm-cuda`), cutting 20-structure PD-L1
+  relaxation **47.4×** (`211.1 → 4.5 s`; **30.0×** total at `7.1 s`) with `0.00` interchain
+  clashes and matching shape complementarity (`0.485` vs. `0.486` legacy). On same-host
+  replicated Ubiquitin `6×4` benchmarks (RTX PRO 6000), it runs **+22.6% faster** than
+  `tmol` under MPS (`110.6` vs. `90.2 /hr`, **7.22×** vs. `v1.0.7`) and **+31.7% faster**
+  without MPS (`91.9` vs. `69.7 /hr`, **6.00×** vs. `v1.0.7`; note OpenMM's five placeholder
+  filter constants). Pass `--relax-backend legacy` for legacy `ff14SB + OBC2 + FASPR`
+  ([v2.7.0 benchmarks](performance_data/README.md#improvements-in-v270)).
+
+<a id="whats-new-in-v260"></a>
+<details>
+<summary>Previous release: What's new in v2.6.0</summary>
 
 Faster post-design candidate scoring, deeper overlapped `tmol` relaxation, and background
 validation precompilation—speeding up single-worker Ubiquitin campaigns by **14.4–26.9%**
@@ -72,6 +150,8 @@ while preserving scoring parity and GPU memory limits:
   and automatically pads variable-length MPNN inputs to reduce recompiles—cutting
   ProteinMPNN time **13–54×** and monomer validation **1.7–5.4×** (`100%` warm cache hits)
   while lowering peak host RAM on Ubiquitin and PD-L1 campaigns.
+
+</details>
 
 <a id="whats-new-in-v250"></a>
 <details>
@@ -259,12 +339,13 @@ With `--no-pyrosetta`, it follows **tmol → openmm**.
 | Engine | Relaxation and scoring | Filter implications |
 | --- | --- | --- |
 | `tmol` | PyTorch/tmol FastRelax, energy and H-bond scoring | Omits PackStat. Filters skip the missing value. |
-| `pyrosetta` | Rosetta FastRelax and InterfaceAnalyzer | Includes PackStat and Rosetta energy terms. |
-| `openmm` | OpenMM relaxation, FASPR packing and geometric scoring | Five fixed energy/H-bond placeholders can bypass the intended physical filters. Thresholds evaluate the constants. |
+| `pyrosetta` | Rosetta FastRelax and InterfaceAnalyzer (parallel CPU pool by default on Linux) | Includes PackStat and Rosetta energy terms. |
+| `openmm` | Mandatory `FASPR` side-chain repacking + GPU Amber99SB (`omm-cuda`) relaxation on Linux NVIDIA GPUs (or legacy `ff14SB + OBC2 + FASPR` via `--relax-backend legacy`) and geometric scoring | Five fixed energy/H-bond placeholders can bypass the intended physical filters. Thresholds evaluate the constants. |
 
 ## Documentation
 
 - [Run and resume a campaign](docs/running.md)
+- [Empirical trajectory early exit](docs/early_exit.md)
 - [Install, scale and troubleshoot](docs/platforms.md)
 - [Look up options, metrics and output files](docs/reference.md)
 - [Inspect benchmark methods and campaign data](performance_data/README.md)

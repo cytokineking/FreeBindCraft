@@ -5,6 +5,116 @@ For detailed hardware benchmarks, methodology, caveats, and raw provenance, see
 [benchmark methods and campaign data](performance_data/README.md) and the
 [benchmark record](performance_data/internal/benchmark-record.md).
 
+## v2.7.0 (2026-12-18)
+
+Adds empirical trajectory early exit (now enabled by default in `safe` mode), parallel CPU
+PyRosetta relaxation and scoring, per-backbone Mol-1 selection (`--mol1`) with unified
+`--screen-all-mpnn` screening across all backends, and mandatory `FASPR` side-chain repacking +
+native CUDA Amber99SB (`omm-cuda`) default relaxation for `--backend openmm`.
+
+- **Empirical trajectory early exit (`--early-exit safe` default; `balanced` / `shadow` / `off`):**
+  - Implements zero-dependency 8-scalar linear checkpoint models (`functions/early_exit.py`)
+    derived from 149,995 historical filtered BindCraft trajectories across 640 campaigns
+    (strict 5-fold cross-validation; [methodology](docs/early_exit.md)).
+  - **`safe` (default):** Evaluates Step 75 with automatic protection for Step-50 β-sheet-flagged
+    4-stage trajectories, stopping **30.0%** (miniprotein) / **39.9%** (peptide) of all
+    trajectories (including stock Step-50 exits) while retaining **99.17%** / **99.58%** of
+    productive trajectories, **0 / 507** wiped campaigns, and the best `i_pTM` score in all
+    **507 / 507** productive campaigns (**+5.2%** to **+24.7%** projected productive
+    trajectories/GPU-hr; **+6.0%** to **+24.7%** elite `i_pTM ≥ 0.80` hits/GPU-hr; pruned
+    miniprotein trajectories average **−0.060** lower `i_pTM`).
+  - **`balanced` (opt-in):** Evaluates 5 checkpoints (steps 35, 50, 75, 90, and causal
+    pre-MPNN), stopping **40.2%** / **45.9%** of all trajectories while retaining **96.47%** /
+    **97.46%** of productive trajectories and the best `i_pTM` score in **97.4% / 100%** of
+    productive campaigns (**+12.5%** to **+43.4%** projected productive trajectories/GPU-hr;
+    **+14.6%** to **+41.8%** elite `i_pTM ≥ 0.80` hits/GPU-hr; pruned miniprotein
+    trajectories average **−0.032** lower `i_pTM`; `2 / 469` β-rich miniprotein campaigns
+    wiped at Step 35).
+  - Automatic guardrails step down thresholds on flexible and 4-stage interface-redesign
+    presets and auto-disable early exit on β-sheet, `peptide_3stage_multimer_mpnn*` (kept in
+    `bypass` for `v2.7.0` to protect hard low-hit-rate peptide targets despite `137/137`
+    offline replay on higher-hit-rate Wave 1 targets; revisiting in `v2.8`), filterless
+    (`no_filters.json` / `{}`), 4-stage `optimise_beta=false`, and uncalibrated custom
+    schedules (`--early-exit off` disables empirical early exit while retaining stock
+    rejection checks).
+  - `--early-exit shadow` writes per-trajectory exit gates, checkpoint features, logits,
+    cutoffs, and `safe`/`balanced` decisions to `<design_path>/early_exit_shadow.jsonl`
+    without stopping any trajectory.
+- **Parallel PyRosetta CPU worker pool (`--pyrosetta-workers auto` on Linux):**
+  - Adds persistent spawned CPU workers (`functions/pyrosetta_async.py`,
+    `functions/pyrosetta_worker.py`) sized automatically to available cores, container CPU/RAM
+    limits, and host memory (scaling up to 40 workers to relax an entire MPNN candidate wave
+    in parallel), with warm worker reuse, atomic accepted-design publication under campaign
+    caps, and clean interruption teardown.
+  - Cuts 20 identical PD-L1 structures on RTX PRO 6000 from **253.8 s** (sync) to **66.4 s**
+    (`w=4`, **3.82×**) and **28.6 s** (`w=14` auto, **8.88×**), cuts a fixed 40-pose L40S
+    workload **4.53×** (`934.5 → 206.3 s`), cuts a 20-attempt filtered PD-L1 campaign on L40S
+    from **99.3 to 44.2 min** (**2.25×**, scoring 180 vs. 140 poses), and matches synchronous
+    PyRosetta with `0.0` diff across 14/14 metrics under fixed Rosetta seeds (2 tested poses).
+    Pass `--pyrosetta-workers 0` to run sequentially.
+- **Per-backbone Mol-1 selection (`--mol1`) and unified full-pool MPNN screening (`--screen-all-mpnn` / `--no-screen-all-mpnn`):**
+  - Makes `--mol1` opinionated on filtered campaigns (`--screen-all-mpnn` defaults on): all
+    backends (`openmm`, `tmol`, `pyrosetta`) relax and filter every AF2-passing variant on each
+    backbone, stage filter-passers privately under `Mol1/Pool/<trajectory>/`, reserve winner
+    slots atomically (`pool_ready` worker stop reason when `accepted + reserved >= target`),
+    and run one post-worker `cf-af3 --model=mol1 --batch` pass per distinct GPU (with per-item
+    retry at unchanged depth on partial failure or unsupported `--batch`) to freeze and
+    atomically promote the top `max_mpnn_sequences` winners per backbone (`mol1_rank_sort_key`:
+    clash-free & `≤ 2.5 Å` RMSD first, then mean `Mol1_Interface_ipTM`).
+  - Effortless resume across interruptions, moved campaign directories, and changed settings:
+    incomplete pool directories are cleaned up before claims, `mpnn_design_stats.csv` rows are
+    never duplicated, resuming with updated Mol-1 settings or a lower `number_of_final_designs`
+    re-ranks unpublished candidates and trims quotas cleanly without refusing, resuming without
+    `--mol1` warns and releases pending reservations, and `--finalize-only` /
+    `extras/rescore_accepted_with_mol1.py` warn and rank currently `Accepted/` designs while
+    leaving pending pools resumable. Symlinked campaign directories, CSVs, and PDBs are
+    supported cleanly.
+  - Pass `--no-screen-all-mpnn` with `--mol1` for fast validate-only mode on kept stock designs
+    (also used automatically when filters are inactive or `max_mpnn_sequences >= num_seqs`), or
+    `--mol1-pool N` (`max_mpnn_sequences <= N <= num_seqs`) to cap per-backbone Mol-1
+    comparisons on large targets.
+  - Without `--mol1`, `--screen-all-mpnn` defaults off (stock stop-at-`max_mpnn_sequences`,
+    with stock-order parallel CPU waves on wide PyRosetta). Pass `--screen-all-mpnn` on any
+    backend to screen all ProteinMPNN variants with AF2 (`~0.32 s` per extra AF2 screen on
+    RTX PRO 6000) and relax in descending unrounded `--rank-by` order (`Average_i_pTM` with
+    `ipSAE` tie-break, or `Average_ipSAE` when `--rank-by ipSAE`) until `max_mpnn_sequences`
+    pass filters (observed 20-attempt PD-L1 campaign timing: `−3.5%` wall on `openmm`, `+4.6%`
+    on `tmol`, lifting accepted AF2 `i_pTM` `+0.04–0.05` and `ipSAE` `+0.05–0.08`; fixed-pool
+    control on identical candidates adds AF2 screens with unchanged minimum relaxations).
+  - In a three-target pilot across 10 multi-passer backbones (PD-L1, IL-13, IL-7Rα; `176–281 aa`),
+    comparing all filter-passing variants with Mol-1 lifted pose-consistent selections from
+    **9/20** (stock order) and **6/20** (AF2 `i_pTM` alone) to **15/20** (**14/20** strong;
+    `~3.1 s/design` for full 19-recycle / 5-sample Mol-1 on an RTX PRO 6000; cross-model
+    agreement check rather than experimental binding).
+- **Mandatory `FASPR` + native GPU Amber99SB (`omm-cuda`) default relaxation for `--backend openmm`:**
+  - Makes `FASPR` side-chain repacking (`functions/FASPR` + `dun2010bbdep.bin`) a required
+    first stage of every `omm-cuda` relaxation (`FASPR → omm-relax`), achieving zero measured
+    interchain heavy-atom clashes, matching mean shape complementarity (`0.485` vs. `0.486`
+    across 17 commonly scored poses), and consistent overall filter verdicts with legacy OpenMM
+    while adding only `~0.07 s/pose`.
+  - On supported `x86_64` Linux NVIDIA GPUs, `--backend openmm` now automatically resolves
+    `--relax-backend auto` to `omm-cuda` (with one-time graceful fallback to legacy Python
+    OpenMM if either `FASPR` or `omm-relax` is unavailable, while explicit `--relax-backend
+    omm-cuda` remains strict fail-fast; `--backend tmol` and `--backend pyrosetta` retain
+    native Rosetta relaxation).
+  - Adds `--relax-backend legacy` (and `--trajectory-relax-backend legacy`) as a clear
+    opt-out to force the previous `ff14SB + OBC2 + FASPR` protocol.
+  - Across 20 identical PD-L1 structures on RTX PRO 6000 (paired protocol replay), relaxation
+    dropped from **211.1 s** to **4.5 s** (**47.4×** faster relaxation; **30.0×** faster total
+    relax + score at **7.1 s**; independent integrated verification completed in **9.1 s**).
+    On a same-host replicated Ubiquitin `6×4` ABBA benchmark (RTX PRO 6000), `--backend openmm`
+    reached **110.6 /hr** (`195.4 s`, **7.22×** vs. `v1.0.7`'s `15.3 /hr`, **+22.6%** over
+    `tmol`'s `90.2 /hr` / `5.89×`) with `--workers-per-gpu 3` under MPS (`106.2 /hr` /
+    `6.93×` at `auto → w=2`), and **91.9 /hr** (**6.00×** vs. `v1.0.7`, **+31.7%** over
+    `tmol`'s `69.7 /hr`) without MPS (note OpenMM's five placeholder filter constants);
+    combining `7.22×` with empirical early exit projects **7.6–9.0×** (`safe`) to
+    **8.1–10.4×** (`balanced`) productive-hit throughput over `v1.0.7` across miniproteins
+    and peptides.
+- **Documentation & figures:** Added matching light/dark SVGs for early-exit calibration,
+  quality enrichment, and guardrails in [docs/early_exit.md](docs/early_exit.md), plus a
+  dedicated `--screen-all-mpnn` and Mol-1 selection benchmark figure and tables in
+  [performance_data/README.md](performance_data/README.md).
+
 ## v2.6.0 (2026-12-16)
 
 Cuts post-design candidate scoring, `tmol` relaxation wait time, and variable-length

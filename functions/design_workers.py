@@ -1036,19 +1036,31 @@ def estimate_target_residue_count(starting_pdb: str | None, chains: str | None) 
     return len(residues)
 
 
-def _omm_cuda_relax_active(
+def _resolve_relax_engine_modes(
     relax_backend: str | None = None,
     trajectory_relax_backend: str | None = None,
     *,
+    backend: str | None = None,
     environ: dict | None = None,
-) -> bool:
+    platform: str | None = None,
+) -> tuple[str, str]:
     env = os.environ if environ is None else environ
+    plat = sys.platform if platform is None else str(platform)
     raw_relax = str(relax_backend).strip().lower() if relax_backend is not None else ""
     if not raw_relax:
         raw_relax = (env.get("BINDCRAFT_RELAX_BACKEND") or "").strip().lower()
     if not raw_relax:
         raw_relax = (env.get("FREEBINDCRAFT_RELAX_BACKEND") or "").strip().lower()
-    resolved_relax = raw_relax or "backend"
+    if raw_relax in ("", "auto"):
+        resolved_relax = (
+            "omm-cuda"
+            if (str(backend or "").strip().lower() == "openmm" and plat.startswith("linux"))
+            else "backend"
+        )
+    elif raw_relax == "legacy":
+        resolved_relax = "backend"
+    else:
+        resolved_relax = raw_relax
 
     raw_traj = (
         str(trajectory_relax_backend).strip().lower()
@@ -1059,8 +1071,29 @@ def _omm_cuda_relax_active(
         raw_traj = (env.get("BINDCRAFT_TRAJECTORY_RELAX_BACKEND") or "").strip().lower()
     if not raw_traj:
         raw_traj = (env.get("FREEBINDCRAFT_TRAJECTORY_RELAX_BACKEND") or "").strip().lower()
-    resolved_traj = raw_traj or resolved_relax
+    if raw_traj == "legacy":
+        resolved_traj = "backend"
+    else:
+        resolved_traj = raw_traj or resolved_relax
 
+    return resolved_relax, resolved_traj
+
+
+def _omm_cuda_relax_active(
+    relax_backend: str | None = None,
+    trajectory_relax_backend: str | None = None,
+    *,
+    backend: str | None = None,
+    environ: dict | None = None,
+    platform: str | None = None,
+) -> bool:
+    resolved_relax, resolved_traj = _resolve_relax_engine_modes(
+        relax_backend,
+        trajectory_relax_backend,
+        backend=backend,
+        environ=environ,
+        platform=platform,
+    )
     return resolved_relax == "omm-cuda" or resolved_traj == "omm-cuda"
 
 
@@ -1069,6 +1102,8 @@ def estimate_non_jax_gpu_reserve_gb(
     *,
     relax_backend: str | None = None,
     trajectory_relax_backend: str | None = None,
+    environ: dict | None = None,
+    platform: str | None = None,
 ) -> float:
     """Return per-worker CUDA VRAM reserved outside JAX's BFC pool.
 
@@ -1081,8 +1116,22 @@ def estimate_non_jax_gpu_reserve_gb(
         extra = TMOL_WORKER_VRAM_GB
     elif backend == "openmm":
         extra = OPENMM_WORKER_VRAM_GB
-    if _omm_cuda_relax_active(relax_backend, trajectory_relax_backend):
-        extra += OMM_CUDA_RELAX_VRAM_GB
+    resolved_relax, resolved_traj = _resolve_relax_engine_modes(
+        relax_backend,
+        trajectory_relax_backend,
+        backend=backend,
+        environ=environ,
+        platform=platform,
+    )
+    if resolved_relax == "omm-cuda" or resolved_traj == "omm-cuda":
+        if backend == "openmm" and resolved_relax == resolved_traj == "omm-cuda":
+            # Both trajectory and MPNN stages use omm-cuda (or fall back together to
+            # legacy OpenMM), so only one OpenMM relax engine is resident per worker.
+            extra = max(extra, OMM_CUDA_RELAX_VRAM_GB)
+        else:
+            # Either a non-OpenMM backend (tmol/pyrosetta) or mixed OpenMM stages
+            # (one legacy OpenMM + one persistent omm-cuda daemon) hold both contexts.
+            extra += OMM_CUDA_RELAX_VRAM_GB
     return CUDA_CONTEXT_NON_BFC_GB + extra
 
 

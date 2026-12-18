@@ -18,4 +18,5 @@ bindcraft_*.log
 .pytest_cache/
 /third_party/omm_relax/bin/
 /.ariax/
+/AGENTS.md
 

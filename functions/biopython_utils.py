@@ -6,7 +6,6 @@
 ################ BioPython functions
 ####################################
 ### Import dependencies
-import hashlib
 import os
 import re
 import shutil
@@ -31,6 +30,7 @@ from Bio.PDB.Polypeptide import is_aa, protein_letters_3to1
 from Bio.SeqUtils.ProtParam import ProteinAnalysis
 from Bio.SVDSuperimposer import SVDSuperimposer
 from Bio.PDB.Selection import unfold_entities
+from .contracts import file_stat_key
 from .logging_utils import vprint
 from .scoring_cache import (
     clear_pdb_cache,
@@ -42,10 +42,8 @@ from .scoring_cache import (
 # Global cache for DSSP results to reduce redundant calculations
 _dssp_cache = {}
 
-# Bounded stat-keyed cache for DSSP binary SHA-256 digests and version strings
+# Bounded stat-keyed cache for DSSP version strings
 _dssp_meta_lock = threading.Lock()
-_dssp_binary_digest_cache = {}
-_DSSP_BINARY_DIGEST_CACHE_MAX = 64
 _dssp_version_cache = {}
 _DSSP_VERSION_CACHE_MAX = 64
 _BIOPYTHON_DSSP = DSSP
@@ -77,11 +75,7 @@ def _resolve_dssp_executable(dssp_path):
 
 
 def _dssp_binary_identity(dssp_path):
-    """Normalize ``dssp_path`` into a replacement-sensitive executable identity for ``_dssp_cache`` keys.
-
-    Includes resolved realpath, device/inode/size/mtime/ctime, and a SHA-256 content
-    digest so in-place replacement (even preserving size and mtime) invalidates the cache.
-    """
+    """Normalize ``dssp_path`` into a fast stat-based executable identity for ``_dssp_cache`` keys."""
     if dssp_path is None:
         return ""
     try:
@@ -99,35 +93,14 @@ def _dssp_binary_identity(dssp_path):
     real = _resolve_dssp_executable(text)
     if real is not None:
         try:
-            st = os.stat(real)
-            stat_sig = (
-                real,
-                int(st.st_dev),
-                int(st.st_ino),
-                int(st.st_size),
-                int(st.st_mtime_ns),
-                int(st.st_ctime_ns),
-            )
-            with _dssp_meta_lock:
-                digest_hex = _dssp_binary_digest_cache.get(stat_sig)
-            if digest_hex is None:
-                digest = hashlib.sha256()
-                with open(real, "rb") as fh:
-                    for chunk in iter(lambda: fh.read(65536), b""):
-                        digest.update(chunk)
-                digest_hex = digest.hexdigest()
-                with _dssp_meta_lock:
-                    if len(_dssp_binary_digest_cache) >= _DSSP_BINARY_DIGEST_CACHE_MAX:
-                        _dssp_binary_digest_cache.clear()
-                    _dssp_binary_digest_cache[stat_sig] = digest_hex
-            return (*stat_sig, digest_hex)
+            return file_stat_key(real)
         except OSError:
             return real
     return text
 
 
 def _dssp_cache_key(pdb_file, dssp_path=None):
-    """Build a content-addressed cache key anchored to PDB content/stat and DSSP binary identity."""
+    """Build a fast stat-anchored cache key for ``pdb_file`` and resolved DSSP binary identity."""
     dssp_id = _dssp_binary_identity(dssp_path) if dssp_path is not None else None
     try:
         path_str = os.fspath(pdb_file)
@@ -140,15 +113,10 @@ def _dssp_cache_key(pdb_file, dssp_path=None):
             return (pdb_file, dssp_id) if dssp_id is not None else pdb_file
     if isinstance(path_str, str) and os.path.isfile(path_str):
         try:
-            abs_path = os.path.abspath(path_str)
-            st = os.stat(abs_path)
-            digest = hashlib.sha256()
-            with open(abs_path, "rb") as fh:
-                for chunk in iter(lambda: fh.read(65536), b""):
-                    digest.update(chunk)
+            stat_key = file_stat_key(path_str)
             if dssp_id is not None:
-                return (abs_path, int(st.st_size), int(st.st_mtime_ns), digest.hexdigest(), dssp_id)
-            return (abs_path, int(st.st_size), int(st.st_mtime_ns), digest.hexdigest())
+                return (*stat_key, dssp_id)
+            return stat_key
         except OSError:
             return (pdb_file, dssp_id) if dssp_id is not None else pdb_file
     return (pdb_file, dssp_id) if dssp_id is not None else pdb_file
@@ -369,7 +337,6 @@ def clear_dssp_cache():
     global _dssp_cache
     _dssp_cache.clear()
     with _dssp_meta_lock:
-        _dssp_binary_digest_cache.clear()
         _dssp_version_cache.clear()
     clear_pdb_cache()
     gc.collect()

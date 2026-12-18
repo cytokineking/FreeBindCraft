@@ -830,40 +830,11 @@ def _create_backbone_restraint_force(system, fixer, restraint_k_kcal_mol_A2):
 
 # --- FASPR integration helpers ---
 def _resolve_faspr_binary():
-    """Locate the FASPR binary. Search order: env FASPR_BIN → functions/FASPR → PATH.
+    """Locate a host-runnable FASPR binary and its rotamer directory via shared ``relax_backends`` finder."""
+    from .relax_backends import find_faspr_binary
 
-    Returns
-    -------
-    tuple[str|None, str|None]
-        (binary_path, binary_dir) or (None, None) if not found.
-    """
-    # Env override
-    env_bin = os.environ.get('FASPR_BIN')
-    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
-        return env_bin, os.path.dirname(os.path.abspath(env_bin))
-
-    # Repo-provided binary
-    try:
-        module_dir = os.path.dirname(os.path.abspath(__file__))
-        candidate = os.path.join(module_dir, 'FASPR')
-        if os.path.isfile(candidate):
-            # ensure executable bit if possible
-            try:
-                if not os.access(candidate, os.X_OK):
-                    os.chmod(candidate, os.stat(candidate).st_mode | 0o755)
-            except Exception:
-                pass
-            if os.access(candidate, os.X_OK):
-                return candidate, module_dir
-    except Exception:
-        pass
-
-    # PATH lookup
-    which_faspr = shutil.which('FASPR')
-    if which_faspr and os.path.isfile(which_faspr) and os.access(which_faspr, os.X_OK):
-        return which_faspr, os.path.dirname(os.path.abspath(which_faspr))
-
-    return None, None
+    faspr_bin, faspr_dir, _err = find_faspr_binary()
+    return faspr_bin, faspr_dir
 
 def _run_faspr(input_pdb_path, output_pdb_path, sequence_txt_path=None, timeout=900):
     """Run FASPR on an input PDB and write repacked output.

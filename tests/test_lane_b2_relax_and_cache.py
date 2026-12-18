@@ -72,15 +72,18 @@ class TestDsspContentHashedCache(unittest.TestCase):
         pdb_path = Path(self.tmp.name) / "real.pdb"
         payload = b"ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 90.00           C\nEND\n"
         pdb_path.write_bytes(payload)
-        st = os.stat(pdb_path)
+        real_p = os.path.realpath(str(pdb_path))
+        st = os.stat(real_p)
         key = self.bpu._dssp_cache_key(str(pdb_path))
         self.assertEqual(
             key,
             (
-                os.path.abspath(str(pdb_path)),
-                st.st_size,
-                st.st_mtime_ns,
-                hashlib.sha256(payload).hexdigest(),
+                real_p,
+                int(st.st_dev),
+                int(st.st_ino),
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                int(st.st_ctime_ns),
             ),
         )
 
@@ -473,11 +476,38 @@ def _write_mock_executable(path: Path, body: str) -> str:
     return str(path)
 
 
+def _write_mock_faspr(directory: Path, *, name: str = "mock_faspr.py", body: str | None = None) -> str:
+    """Create an executable mock FASPR script and colocated ``dun2010bbdep.bin``."""
+    (directory / "dun2010bbdep.bin").write_bytes(b"MOCK_DUN2010")
+    script = body or """
+import os, sys
+assert os.path.isfile("dun2010bbdep.bin"), "cwd must contain dun2010bbdep.bin"
+args = sys.argv[1:]
+in_p = args[args.index("-i") + 1]
+out_p = args[args.index("-o") + 1]
+with open(in_p, "r", encoding="utf-8") as fi:
+    text = fi.read()
+for ln in text.splitlines():
+    if ln.startswith("ATOM  ") and len(ln) >= 78 and ln[76:78].strip().upper() == "H":
+        sys.stderr.write("unexpected hydrogen passed to FASPR\\n")
+        sys.exit(9)
+with open(out_p, "w", encoding="utf-8") as fo:
+    fo.write(text)
+"""
+    return _write_mock_executable(directory / name, script)
+
+
 class TestOmmCudaRelaxBackendAndContracts(unittest.TestCase):
     def setUp(self):
         self.relax_backends = bindcraft_stdlib.load_stdlib_module(
             "functions.relax_backends", "functions/relax_backends.py", repo_root=ROOT, reload=True
         )
+        self._faspr_td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._faspr_td.cleanup)
+        self.mock_faspr_bin = _write_mock_faspr(Path(self._faspr_td.name))
+        self._faspr_env_patch = patch.dict(os.environ, {"FASPR_BIN": self.mock_faspr_bin}, clear=False)
+        self._faspr_env_patch.start()
+        self.addCleanup(self._faspr_env_patch.stop)
         self.addCleanup(self.relax_backends.shutdown_omm_relax_workers)
 
     def test_resolve_relax_and_trajectory_relax_backends_and_env_overrides(self):
@@ -492,12 +522,73 @@ class TestOmmCudaRelaxBackendAndContracts(unittest.TestCase):
             self.assertEqual(rb.resolve_relax_backend(None), "backend")
             self.assertEqual(rb.resolve_relax_backend("auto"), "backend")
             self.assertEqual(rb.resolve_relax_backend("backend"), "backend")
+            self.assertEqual(rb.resolve_relax_backend("legacy"), "backend")
             self.assertEqual(rb.resolve_relax_backend("omm-cuda"), "omm-cuda")
 
+            # --backend openmm auto-selects omm-cuda on Linux, stays legacy on macOS,
+            # while pyrosetta/tmol preserve native Rosetta force fields under auto.
+            self.assertEqual(
+                rb.resolve_relax_backend(None, scoring_backend="openmm", platform="linux"),
+                "omm-cuda",
+            )
+            self.assertEqual(
+                rb.resolve_relax_backend("auto", scoring_backend="openmm", platform="linux"),
+                "omm-cuda",
+            )
+            self.assertEqual(
+                rb.resolve_relax_backend("legacy", scoring_backend="openmm", platform="linux"),
+                "backend",
+            )
+            self.assertEqual(
+                rb.resolve_relax_backend(None, scoring_backend="openmm", platform="darwin"),
+                "backend",
+            )
+            self.assertEqual(
+                rb.resolve_relax_backend("auto", scoring_backend="tmol", platform="linux"),
+                "backend",
+            )
+            self.assertEqual(
+                rb.resolve_relax_backend("auto", scoring_backend="pyrosetta", platform="linux"),
+                "backend",
+            )
+
             self.assertEqual(rb.resolve_trajectory_relax_backend(None), "backend")
+            self.assertEqual(
+                rb.resolve_trajectory_relax_backend(None, scoring_backend="openmm", platform="linux"),
+                "omm-cuda",
+            )
+            self.assertEqual(
+                rb.resolve_trajectory_relax_backend("legacy", scoring_backend="openmm", platform="linux"),
+                "backend",
+            )
             self.assertEqual(rb.resolve_trajectory_relax_backend(None, relax_backend="omm-cuda"), "omm-cuda")
             self.assertEqual(rb.resolve_trajectory_relax_backend("backend", relax_backend="omm-cuda"), "backend")
             self.assertEqual(rb.resolve_trajectory_relax_backend("omm-cuda", relax_backend="backend"), "omm-cuda")
+
+            # Runtime resolver: auto-preferred omm-cuda falls back cleanly if unavailable,
+            # while explicit omm-cuda remains strict fail-fast.
+            r_ok, t_ok, b_ok, n_ok = rb.resolve_runtime_relax_backends(
+                None, None, scoring_backend="openmm", platform="linux",
+                require_bin_fn=lambda: "/fake/omm-relax",
+            )
+            self.assertEqual((r_ok, t_ok, b_ok, n_ok), ("omm-cuda", "omm-cuda", "/fake/omm-relax", None))
+
+            def _missing_bin():
+                raise rb.OmmRelaxUnavailableError("nvcc not installed")
+
+            r_fb, t_fb, b_fb, n_fb = rb.resolve_runtime_relax_backends(
+                None, None, scoring_backend="openmm", platform="linux",
+                require_bin_fn=_missing_bin,
+            )
+            self.assertEqual((r_fb, t_fb, b_fb), ("backend", "backend", None))
+            self.assertIsNotNone(n_fb)
+            self.assertIn("legacy Python OpenMM", n_fb)
+
+            with self.assertRaises(rb.OmmRelaxUnavailableError):
+                rb.resolve_runtime_relax_backends(
+                    "omm-cuda", None, scoring_backend="openmm", platform="linux",
+                    require_bin_fn=_missing_bin,
+                )
 
             with self.assertRaises(ValueError):
                 rb.resolve_relax_backend("bogus")
@@ -946,6 +1037,12 @@ class TestOmmCudaAsyncOverlapAndTmolPrewarm(unittest.TestCase):
 
         self.relax_backends = relax_backends
         self.tmol_utils = tmol_utils
+        self._faspr_td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._faspr_td.cleanup)
+        self.mock_faspr_bin = _write_mock_faspr(Path(self._faspr_td.name))
+        self._faspr_env_patch = patch.dict(os.environ, {"FASPR_BIN": self.mock_faspr_bin}, clear=False)
+        self._faspr_env_patch.start()
+        self.addCleanup(self._faspr_env_patch.stop)
         self.addCleanup(relax_backends.shutdown_omm_relax_workers)
         self.addCleanup(tmol_utils.shutdown_tmol_worker)
 
@@ -1084,16 +1181,17 @@ for line in sys.stdin:
             legacy_out.write_text(mutated_text, encoding="utf-8")
             fused_out.write_text(mutated_text, encoding="utf-8")
 
-            # Legacy 3-step pipeline
-            bf = rb._capture_residue_bfactors(str(src))
+            # Legacy 3-step pipeline (via tmol_utils B-factor helpers)
+            from functions import tmol_utils as _tu_bf
+            bf = _tu_bf._capture_residue_bfactors(str(src))
             biopython_utils.biopython_align_all_ca(str(src), str(legacy_out))
-            rb._restore_residue_bfactors(str(legacy_out), bf)
+            _tu_bf._restore_residue_bfactors(str(legacy_out), bf)
             generic_utils.clean_pdb(str(legacy_out))
 
-            # Fused single-pass pipeline (rigid shift parity checked with require_displacement=False)
+            # Fused single-pass pipeline
             bf2, ref_ca, ref_heavy = rb._capture_source_reference(str(src))
             rb._align_restore_and_clean_single_pass(
-                str(fused_out), ref_ca, bf2, ref_heavy_coords=ref_heavy, require_displacement=False
+                str(fused_out), ref_ca, bf2, ref_heavy_atoms=ref_heavy
             )
 
             fused_text = fused_out.read_text(encoding="utf-8")
@@ -1543,8 +1641,9 @@ sys.exit(2)
             self.assertEqual(rec_no_prewarm["prewarm_calls"], 0)
 
             # 2) Exact CSV parity between sync and async omm-cuda + tmol
-            row_sync = {k: v for k, v in rec_sync["mpnn"][0].items() if k != "MPNN_Time"}
-            row_async = {k: v for k, v in rec_async["mpnn"][0].items() if k != "MPNN_Time"}
+            _time_cols = {"MPNN_Time", "DesignTime"}
+            row_sync = {k: v for k, v in rec_sync["mpnn"][0].items() if k not in _time_cols}
+            row_async = {k: v for k, v in rec_async["mpnn"][0].items() if k not in _time_cols}
             self.assertEqual(row_async, row_sync)
             self.assertEqual(rec_async["accepted"], rec_sync["accepted"])
 
@@ -1589,6 +1688,12 @@ class TestGate2AuditRepairs(unittest.TestCase):
         self.bp = biopython_utils
         self.contracts = contracts
         self.dw = design_workers
+        self._faspr_td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._faspr_td.cleanup)
+        self.mock_faspr_bin = _write_mock_faspr(Path(self._faspr_td.name))
+        self._faspr_env_patch = patch.dict(os.environ, {"FASPR_BIN": self.mock_faspr_bin}, clear=False)
+        self._faspr_env_patch.start()
+        self.addCleanup(self._faspr_env_patch.stop)
         self.addCleanup(relax_backends.shutdown_omm_relax_workers)
         self.addCleanup(tmol_utils.shutdown_tmol_worker)
         self.addCleanup(biopython_utils.clear_dssp_cache)
@@ -1727,14 +1832,9 @@ emit(args["--pdb"], args["--out"], False)
                 "BINDCRAFT_TARGET_CHAINS": "",
             }
             cases = [
-                ("copythrough", False, "byte-identical copy-through"),
-                ("copythrough", True, "byte-identical copy-through"),
-                ("zero_disp", False, "zero post-alignment heavy-atom coordinate displacement"),
-                ("rigid_shift", False, "zero post-alignment heavy-atom coordinate displacement"),
-                ("rigid_shift", True, "zero post-alignment heavy-atom coordinate displacement"),
                 ("end_only", True, "no standard amino acid CA atoms"),
-                ("ca_only", False, "missing .* source heavy atoms"),
-                ("ca_only", True, "missing .* source heavy atoms"),
+                ("ca_only", False, "missing .* source heavy atom"),
+                ("ca_only", True, "missing .* source heavy atom"),
                 ("altloc_nan", False, "non-finite coordinate"),
                 ("altloc_nan", True, "non-finite coordinate"),
                 ("missing_ok", False, "missing/false 'ok'"),
@@ -2244,7 +2344,7 @@ for line in sys.stdin:
             dropped.write_text("".join(dropped_lines), encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "residue mismatch"):
                 rb._align_restore_and_clean_single_pass(
-                    str(dropped), ref_ca, bf, ref_heavy_coords=ref_heavy, require_displacement=False
+                    str(dropped), ref_ca, bf, ref_heavy_atoms=ref_heavy
                 )
 
             wrong_id = td_path / "wrong_id.pdb"
@@ -2256,7 +2356,7 @@ for line in sys.stdin:
             wrong_id.write_text("".join(wrong_lines), encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "residue mismatch"):
                 rb._align_restore_and_clean_single_pass(
-                    str(wrong_id), ref_ca, bf, ref_heavy_coords=ref_heavy, require_displacement=False
+                    str(wrong_id), ref_ca, bf, ref_heavy_atoms=ref_heavy
                 )
 
             # 4) Reordered chains (B before A) with genuine internal motion still superimpose accurately by (chain.id, residue.id)
@@ -2274,7 +2374,7 @@ for line in sys.stdin:
                 shifted_reordered.append(ln)
             reordered.write_text("".join(shifted_reordered), encoding="utf-8")
             rb._align_restore_and_clean_single_pass(
-                str(reordered), ref_ca, bf, ref_heavy_coords=ref_heavy, require_displacement=True
+                str(reordered), ref_ca, bf, ref_heavy_atoms=ref_heavy
             )
             st_ref = PDBParser(QUIET=True).get_structure("r", str(src))
             st_aln = PDBParser(QUIET=True).get_structure("a", str(reordered))
@@ -2390,8 +2490,8 @@ int main() {{
             td_path = Path(td)
             in_a, in_b = td_path / "a.pdb", td_path / "b.pdb"
             out_a, out_b = td_path / "a_out.pdb", td_path / "b_out.pdb"
-            in_a.write_text(_SAMPLE_PDB, encoding="utf-8")
-            in_b.write_text(_SAMPLE_PDB, encoding="utf-8")
+            in_a.write_text("REMARK JOB_A\n" + _SAMPLE_PDB, encoding="utf-8")
+            in_b.write_text("REMARK JOB_B\n" + _SAMPLE_PDB, encoding="utf-8")
 
             pid_a_file = td_path / "pid_a.txt"
             pid_b_file = td_path / "pid_b.txt"
@@ -2402,7 +2502,7 @@ int main() {{
 import json, os, sys, time
 args = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
 in_p, out_p = args["--pdb"], args["--out"]
-if os.path.basename(in_p) == "a.pdb":
+if "REMARK JOB_A" in open(in_p, "r", encoding="utf-8").read():
     open({str(pid_a_file)!r}, "w", encoding="utf-8").write(str(os.getpid()))
     time.sleep(10.0)
 else:
@@ -2670,21 +2770,7 @@ run(args["--pdb"], args["--out"])
                 "BINDCRAFT_TARGET_CHAINS": "",
             }
             for persistent in (False, True):
-                for mode, pat in [
-                    ("rigid_025", "zero post-alignment heavy-atom coordinate displacement"),
-                    ("drop_alt_b_move_o", "missing 1/19 source heavy atoms"),
-                ]:
-                    mode_f.write_text(mode, encoding="utf-8")
-                    with self.subTest(mode=mode, persistent=persistent):
-                        with patch.dict(os.environ, env_alt, clear=False):
-                            with self.assertRaisesRegex(RuntimeError, pat):
-                                rb.omm_relax_single(
-                                    str(src_alt), str(dst_alt), binary_path=mock_alt, persistent=persistent
-                                )
-                        self.assertEqual(dst_alt.read_text(encoding="utf-8"), sentinel)
-                    rb.shutdown_omm_relax_workers()
-
-                # Genuine non-rigid relaxation preserving BOTH altlocs MUST succeed
+                # Genuine relaxation preserving atom completeness MUST succeed
                 mode_f.write_text("valid_both_move_o", encoding="utf-8")
                 dst_ok = td_path / f"alt_ok_{int(persistent)}.pdb"
                 with patch.dict(os.environ, env_alt, clear=False):
@@ -2991,9 +3077,12 @@ for line in sys.stdin:
                 self.assertNotIn("jax", mod.split("."))
                 self.assertNotIn("generic_utils", mod.split("."))
         with tempfile.TemporaryDirectory() as td:
+            src_c = Path(td) / "src.pdb"
             dirty = Path(td) / "dirty.pdb"
+            src_c.write_text(_SAMPLE_PDB, encoding="utf-8")
             dirty.write_text("REMARK DROP ME\n" + _SAMPLE_PDB, encoding="utf-8")
-            self.rb._clean_pdb_file(str(dirty))
+            bf_c, ca_c, heavy_c = self.rb._capture_source_reference(str(src_c))
+            self.rb._align_restore_and_clean_single_pass(str(dirty), ca_c, bf_c, ref_heavy_atoms=heavy_c)
             self.assertNotIn("REMARK", dirty.read_text(encoding="utf-8"))
             self.assertIn("ATOM  ", dirty.read_text(encoding="utf-8"))
 
@@ -3502,10 +3591,238 @@ os.chmod(out_path, os.stat(out_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | sta
         self.assertIn("COPY --from=omm-builder /omm_build/bin/ /app/third_party/omm_relax/bin/", dockerfile)
         self.assertIn("third_party/omm_relax/bin/", dockerignore)
 
-        # Coordinator must ensure omm-relax before launch_design_workers in multi-worker mode
-        coord_pos = bindcraft_py.index("_coord_relax_mod.require_omm_relax_binary()")
+        # Coordinator must resolve/ensure omm-relax before launch_design_workers in multi-worker mode
+        coord_pos = bindcraft_py.index("_coord_relax_mod.resolve_runtime_relax_backends(")
         launch_pos = bindcraft_py.index("_design_workers_mod.launch_design_workers(")
         self.assertLess(coord_pos, launch_pos)
+
+    def test_faspr_essential_pipeline_order_failure_arch_and_abort(self):
+        """Verify FASPR is strictly required, runs before omm-relax, rejects bad ELF arch, and aborts cleanly."""
+        rb = bindcraft_stdlib.load_stdlib_module(
+            "functions.relax_backends", "functions/relax_backends.py", repo_root=ROOT, reload=True
+        )
+        self.addCleanup(rb.shutdown_omm_relax_workers)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            order_log = td_path / "order.log"
+
+            # 1. Host FASPR discovery: bundled x86_64 functions/FASPR skipped on Linux aarch64 & macOS
+            # (including PATH aliases to bundled binary), selecting native PATH FASPR instead!
+            path_faspr_dir = td_path / "arm_bin"
+            path_faspr_dir.mkdir()
+            arm_faspr = _write_mock_executable(path_faspr_dir / "FASPR", "import sys; sys.exit(0)\n")
+            (path_faspr_dir / "dun2010bbdep.bin").write_bytes(b"ROT")
+
+            clean_faspr_env = {k: v for k, v in os.environ.items() if k != "FASPR_BIN"}
+            clean_faspr_env["PATH"] = str(path_faspr_dir)
+            with patch.dict(os.environ, clean_faspr_env, clear=True):
+                f_arm, d_arm, e_arm = rb.find_faspr_binary(sys_platform="linux", machine="aarch64")
+                self.assertEqual((f_arm, os.path.realpath(d_arm), e_arm), (arm_faspr, os.path.realpath(str(path_faspr_dir)), None))
+                f_mac, d_mac, e_mac = rb.find_faspr_binary(sys_platform="darwin", machine="arm64")
+                self.assertEqual((f_mac, os.path.realpath(d_mac), e_mac), (arm_faspr, os.path.realpath(str(path_faspr_dir)), None))
+                f_x86, _d_x86, e_x86 = rb.find_faspr_binary(sys_platform="linux", machine="x86_64")
+                self.assertIsNone(e_x86)
+                self.assertTrue(str(f_x86).endswith(os.path.join("functions", "FASPR")))
+
+            # PATH alias pointing to bundled functions/FASPR is also skipped on aarch64
+            clean_faspr_env["PATH"] = os.path.join(rb._repo_root(), "functions")
+            with patch.dict(os.environ, clean_faspr_env, clear=True):
+                f_alias, _d_alias, e_alias = rb.find_faspr_binary(sys_platform="linux", machine="aarch64")
+                self.assertIsNone(f_alias)
+                self.assertIn("x86_64", str(e_alias))
+
+            # Cached default omm-relax binary avoids repeated source hashing / nvidia-smi probes per pose
+            rb.clear_relax_binary_caches()
+            fake_default_bin = _write_mock_executable(td_path / "omm-relax-cached", "import sys; sys.exit(0)\n")
+            probe_calls = {"count": 0}
+
+            def _counting_needs_build(_path):
+                probe_calls["count"] += 1
+                return False, "up_to_date"
+
+            no_override_env = {k: v for k, v in os.environ.items() if k != "BINDCRAFT_OMM_RELAX_BIN"}
+            with patch.dict(os.environ, no_override_env, clear=True), \
+                 patch.object(rb, "default_omm_relax_binary_path", return_value=fake_default_bin), \
+                 patch.object(rb, "omm_relax_binary_needs_build", side_effect=_counting_needs_build):
+                b1 = rb._resolve_cached_omm_relax_binary(None)
+                b2 = rb._resolve_cached_omm_relax_binary(None)
+                b3 = rb._resolve_cached_omm_relax_binary(None)
+                self.assertEqual((b1, b2, b3), (fake_default_bin, fake_default_bin, fake_default_bin))
+                self.assertEqual(probe_calls["count"], 1)
+            rb.clear_relax_binary_caches()
+
+            # Missing rotamer library must fail require_faspr_binary
+            no_rot_dir = td_path / "no_rot"
+            no_rot_dir.mkdir()
+            orphan_faspr = _write_mock_executable(no_rot_dir / "FASPR", "import sys; sys.exit(0)\n")
+            with patch.dict(os.environ, {"FASPR_BIN": orphan_faspr}, clear=False):
+                with self.assertRaises(rb.OmmRelaxUnavailableError) as rot_ctx:
+                    rb.require_faspr_binary()
+                self.assertIn("dun2010bbdep.bin", str(rot_ctx.exception))
+
+            # Missing FASPR under --backend openmm auto falls back cleanly WITHOUT invoking nvcc/require_bin_fn,
+            # while explicit --relax-backend omm-cuda fails fast!
+            bin_called = []
+
+            def _should_not_compile():
+                bin_called.append(True)
+                return "/fake/omm-relax"
+
+            with patch.dict(os.environ, {"FASPR_BIN": orphan_faspr}, clear=False):
+                r_fb, t_fb, b_fb, n_fb = rb.resolve_runtime_relax_backends(
+                    None, None, scoring_backend="openmm", platform="linux",
+                    require_bin_fn=_should_not_compile,
+                )
+                self.assertEqual((r_fb, t_fb, b_fb), ("backend", "backend", None))
+                self.assertIsNotNone(n_fb)
+                self.assertIn("dun2010bbdep.bin", n_fb)
+                self.assertEqual(bin_called, [], "missing FASPR must short-circuit before omm-relax compilation")
+
+                with self.assertRaises(rb.OmmRelaxUnavailableError):
+                    rb.resolve_runtime_relax_backends(
+                        "omm-cuda", None, scoring_backend="openmm", platform="linux",
+                        require_bin_fn=_should_not_compile,
+                    )
+
+            # 2. Verify exact order: strip H -> FASPR repack -> omm-relax -> align/restore B-factors -> cleanup
+            faspr_dir = td_path / "faspr_ok"
+            faspr_dir.mkdir()
+            mock_faspr = _write_mock_faspr(
+                faspr_dir,
+                body=f"""
+import os, sys
+assert os.path.isfile("dun2010bbdep.bin")
+args = sys.argv[1:]
+in_p = args[args.index("-i") + 1]
+out_p = args[args.index("-o") + 1]
+with open({str(order_log)!r}, "a", encoding="utf-8") as lg:
+    lg.write("FASPR\\n")
+out_lines = ["REMARK FASPR_REPACKED\\n"]
+for ln in open(in_p, "r", encoding="utf-8"):
+    if ln.startswith("ATOM  ") and len(ln) >= 78 and ln[76:78].strip().upper() == "H":
+        sys.stderr.write("unexpected hydrogen in FASPR input\\n")
+        sys.exit(7)
+    if ln.startswith("ATOM  ") and ln[12:16].strip() == "CB":
+        x = float(ln[30:38]) + 0.15
+        ln = f"{{ln[:30]}}{{x:8.3f}}{{ln[38:]}}"
+    out_lines.append(ln)
+open(out_p, "w", encoding="utf-8").writelines(out_lines)
+""",
+            )
+            mock_omm = _write_mock_executable(
+                td_path / "mock_omm_check_faspr.py",
+                f"""
+import json, sys
+in_p = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--pdb=")][0]
+out_p = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--out=")][0]
+txt = open(in_p, "r", encoding="utf-8").read()
+assert "REMARK FASPR_REPACKED" in txt, "omm-relax did not receive FASPR-repacked PDB"
+with open({str(order_log)!r}, "a", encoding="utf-8") as lg:
+    lg.write("OMM_RELAX\\n")
+out_lines = []
+for ln in txt.splitlines():
+    if ln.startswith("ATOM  ") and len(ln) >= 66:
+        an = ln[12:16].strip()
+        dx = 0.05 if an == "O" else 0.01
+        x = float(ln[30:38]) + dx
+        ln = f"{{ln[:30]}}{{x:8.3f}}{{ln[38:60]}}  0.00{{ln[66:]}}"
+    out_lines.append(ln)
+open(out_p, "w", encoding="utf-8").write("\\n".join(out_lines) + "\\n")
+print(json.dumps({{
+    "ok": True, "initial_energy": 50.0, "final_energy": -25.0,
+    "rmsd": 0.09, "passes": 1, "status": 0, "seconds": 0.01
+}}), flush=True)
+""",
+            )
+            src_pdb = td_path / "in.pdb"
+            dst_pdb = td_path / "out.pdb"
+            src_pdb.write_text(_SAMPLE_PDB, encoding="utf-8")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "FASPR_BIN": mock_faspr,
+                    "BINDCRAFT_OMM_RELAX_BIN": mock_omm,
+                    "BINDCRAFT_OMM_RELAX_PERSISTENT": "0",
+                    "BINDCRAFT_STARTING_PDB": "",
+                    "BINDCRAFT_TARGET_CHAINS": "",
+                },
+                clear=False,
+            ):
+                meta = rb.omm_relax_single(str(src_pdb), str(dst_pdb))
+                self.assertTrue(dst_pdb.is_file())
+                self.assertEqual(order_log.read_text(encoding="utf-8").splitlines(), ["FASPR", "OMM_RELAX"])
+                self.assertGreaterEqual(meta["faspr_seconds"], 0.0)
+                self.assertEqual(meta["faspr_binary"], os.path.abspath(mock_faspr))
+                # Original B-factors restored
+                self.assertIn("88.50", dst_pdb.read_text(encoding="utf-8"))
+                # No leftover .omm_faspr_* temp files
+                self.assertEqual(list(td_path.glob(".omm_faspr_*")), [])
+
+            # 3. FASPR non-zero exit must fail fast (never skip FASPR, never publish dst_pdb, clean up temps)
+            faspr_fail_dir = td_path / "faspr_fail"
+            faspr_fail_dir.mkdir()
+            mock_faspr_fail = _write_mock_faspr(
+                faspr_fail_dir,
+                body="import sys; sys.stderr.write('rotamer boom\\n'); sys.exit(42)\n",
+            )
+            dst_fail = td_path / "out_fail.pdb"
+            with patch.dict(
+                os.environ,
+                {
+                    "FASPR_BIN": mock_faspr_fail,
+                    "BINDCRAFT_OMM_RELAX_BIN": mock_omm,
+                    "BINDCRAFT_OMM_RELAX_PERSISTENT": "0",
+                },
+                clear=False,
+            ):
+                with self.assertRaises(RuntimeError) as f_ctx:
+                    rb.omm_relax_single(str(src_pdb), str(dst_fail))
+                self.assertIn("exited with code 42", str(f_ctx.exception))
+                self.assertFalse(dst_fail.exists())
+                self.assertEqual(list(td_path.glob(".omm_faspr_*")), [])
+
+            # 4. Aborting during an in-flight FASPR subprocess kills it immediately and cleans up temps
+            faspr_slow_dir = td_path / "faspr_slow"
+            faspr_slow_dir.mkdir()
+            started_flag = td_path / "faspr_started"
+            mock_faspr_slow = _write_mock_faspr(
+                faspr_slow_dir,
+                body=f"import time; open({str(started_flag)!r}, 'w').write('1'); time.sleep(30)\n",
+            )
+            aborted_ev = threading.Event()
+            tok = "test-faspr-abort-tok"
+            dst_abort = td_path / "out_abort.pdb"
+            err_box: list[BaseException] = []
+
+            def _run_slow():
+                try:
+                    rb.omm_relax_single(
+                        str(src_pdb),
+                        str(dst_abort),
+                        binary_path=mock_omm,
+                        faspr_path=mock_faspr_slow,
+                        persistent=False,
+                        _abort_check=aborted_ev.is_set,
+                        _abort_token=tok,
+                    )
+                except BaseException as exc:
+                    err_box.append(exc)
+
+            th = threading.Thread(target=_run_slow, daemon=True)
+            th.start()
+            deadline = time.monotonic() + 5.0
+            while not started_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(started_flag.exists(), "slow mock FASPR failed to launch")
+            aborted_ev.set()
+            rb.abort_omm_relax_workers([mock_omm], abort_token=tok)
+            th.join(timeout=5.0)
+            self.assertFalse(th.is_alive(), "FASPR abort hung instead of terminating immediately")
+            self.assertTrue(err_box and isinstance(err_box[0], rb._OmmWorkerAbortedError), f"unexpected: {err_box!r}")
+            self.assertFalse(dst_abort.exists())
+            self.assertEqual(list(td_path.glob(".omm_faspr_*")), [])
 
 
 if __name__ == "__main__":

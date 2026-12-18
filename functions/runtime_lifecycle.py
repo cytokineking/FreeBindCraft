@@ -26,7 +26,6 @@ import os
 import platform
 import random
 import re
-import stat
 import subprocess
 import sys
 import tempfile
@@ -971,17 +970,6 @@ def resolve_compile_lock_dir(
     return os.path.join(base, ".fbc_compile_locks")
 
 
-def _file_sha256_hex(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _safe_target_pdb_key(starting_pdb: str, *, cdu_mod=None) -> object:
     cdu = _resolve_cdu(cdu_mod, require=False)
     if cdu is not None and hasattr(cdu, "_target_pdb_key"):
@@ -992,11 +980,12 @@ def _safe_target_pdb_key(starting_pdb: str, *, cdu_mod=None) -> object:
     raw = os.fspath(starting_pdb)
     if "\n" not in raw:
         try:
-            st = os.stat(raw)
-            return (os.path.realpath(raw), st.st_size, st.st_mtime_ns, _file_sha256_hex(raw))
+            from .contracts import file_stat_key
+
+            return file_stat_key(raw)
         except OSError:
             return os.path.realpath(raw)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return raw
 
 
 def _resolve_val_cuda_limit(*, backend: str, cuda_limit: int | None = None, cdu_mod=None) -> int:
@@ -1095,141 +1084,6 @@ def build_val_binder_shape_key(
     )
 
 
-def disk_cache_shape_marker_path(
-    shape_key: object,
-    *,
-    cache_dir: str | None = None,
-    env: Mapping[str, str] | None = None,
-    cdu_mod=None,
-) -> str | None:
-    """Return dot-prefixed marker file path inside the persistent XLA cache for ``shape_key``.
-
-    Marker filenames start with ``.`` (``.fbc_shape_<digest>.ok``) so benchmark cache
-    file counters (which ignore dot-files and ``.lock`` files) are never perturbed.
-    """
-    base = resolve_xla_cache_dir(cache_dir=cache_dir, env=env, cdu_mod=cdu_mod)
-    if not base:
-        return None
-    jax_mod = getattr(cdu_mod, "jax", None) if cdu_mod is not None else sys.modules.get("jax")
-    backend = ""
-    device_kind = ""
-    jax_ver = ""
-    threefry_lowering = False
-    if jax_mod is not None:
-        try:
-            backend = str(jax_mod.default_backend()).lower()
-        except Exception:
-            backend = ""
-        if backend == "metal" and not cache_dir:
-            return None
-        jax_ver = str(getattr(jax_mod, "__version__", ""))
-        try:
-            device_kind = str(getattr(jax_mod.devices()[0], "device_kind", backend))
-        except Exception:
-            device_kind = backend
-        try:
-            threefry_lowering = bool(getattr(jax_mod.config, "jax_threefry_gpu_kernel_lowering", False))
-        except Exception:
-            threefry_lowering = False
-    jaxlib_mod = sys.modules.get("jaxlib")
-    jaxlib_ver = str(getattr(jaxlib_mod, "__version__", "")) if jaxlib_mod is not None else ""
-    environ = os.environ if env is None else env
-    pallas_mod = sys.modules.get("functions.af2_kernels_pallas")
-    if pallas_mod is not None:
-        pallas_val_sig = (
-            pallas_mod.active_validation_tri_mul_backend(),
-            pallas_mod.active_validation_strict_backend(environ=environ),
-        )
-    else:
-        pallas_val_sig = (
-            None,
-            str(environ.get("BINDCRAFT_STRICT_BACKEND", "")).strip().lower()
-            in {"1", "true", "t", "yes", "y", "on"},
-        )
-    cuda_ln_mode_val = "stock"
-    cuda_ln_mode_design = "stock"
-    cuda_ln_scope = "off"
-    if backend in ("gpu", "cuda"):
-        try:
-            cuda_mod = sys.modules.get("functions.cuda_utils")
-            if cuda_mod is None:
-                from . import cuda_utils as cuda_mod
-            if cuda_mod is not None:
-                cuda_ln_scope = cuda_mod.active_cuda_layernorm_scope(env=environ)
-                cuda_ln_mode_val = cuda_mod.active_cuda_layernorm_mode(
-                    env=environ, is_cuda=None, role="val"
-                )
-                cuda_ln_mode_design = cuda_mod.active_cuda_layernorm_mode(
-                    env=environ, is_cuda=None, role="design"
-                )
-        except Exception:
-            cuda_ln_mode_val = "stock"
-            cuda_ln_mode_design = "stock"
-            cuda_ln_scope = "off"
-    _false_env = frozenset({"0", "false", "f", "no", "n", "off"})
-    skip_dead_dropout_eff = (
-        str(environ.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _false_env
-        and str(environ.get("FREEBINDCRAFT_SKIP_DEAD_DROPOUT", "1")).strip().lower() not in _false_env
-        and not (
-            backend in ("gpu", "cuda")
-            and str(environ.get("FREEBINDCRAFT_CUDA_FAST_KERNELS", "1")).strip().lower() in _false_env
-        )
-    )
-    raw_tm_pb = str(environ.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
-    trimul_post_bias_eff = (
-        "off"
-        if (
-            backend not in ("gpu", "cuda")
-            or str(environ.get("FREEBINDCRAFT_CUDA_FAST_KERNELS", "1")).strip().lower() in _false_env
-            or str(environ.get("FREEBINDCRAFT_CUDA_TRI_MUL", "1")).strip().lower() in _false_env
-            or raw_tm_pb in _false_env
-        )
-        else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
-    )
-    is_design_shape = isinstance(shape_key, tuple) and (
-        ("design" in shape_key) or ("grad_fn" in shape_key)
-    )
-    effective_role_ln_mode = cuda_ln_mode_design if is_design_shape else cuda_ln_mode_val
-    env_sig = (
-        str(environ.get("XLA_FLAGS", "")),
-        str(environ.get("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_FAST_KERNELS", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_FLASH_ATTN", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_FLASH_QKVG", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_TRI_MUL", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_TRI_MUL_MIN_LEN", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_FAST_OPM", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN", "")),
-        str(environ.get("BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_FLASH_CHUNKS", "")),
-        str(environ.get("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE", "")),
-        str(environ.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "")),
-        str(environ.get("FREEBINDCRAFT_EXTRA_MSA_SKIP", "")),
-        str(environ.get("FREEBINDCRAFT_FAST_OPM", "")),
-        str(environ.get("FREEBINDCRAFT_FAST_OPM_MAX_NSEQ", "")),
-        str(environ.get("FREEBINDCRAFT_LEAN_STOPPED_RECYCLE", "")),
-        str(environ.get("FREEBINDCRAFT_VAL_FORILOOP", "")),
-        str(environ.get("BINDCRAFT_VAL_SINGLE_TRUNK_SCAN", "")),
-        str(environ.get("BINDCRAFT_VAL_DEVICE_SCALARS", "")),
-        str(environ.get("BINDCRAFT_CUDA_VAL_KERNEL", "")),
-        str(environ.get("BINDCRAFT_CUDA_VAL_TRIMUL_MIN_N", "")),
-        str(environ.get("BINDCRAFT_STRICT_BACKEND", "")),
-        pallas_val_sig,
-        skip_dead_dropout_eff,
-        trimul_post_bias_eff,
-        effective_role_ln_mode,
-        cuda_ln_mode_val,
-        cuda_ln_mode_design,
-        cuda_ln_scope,
-        threefry_lowering,
-    )
-    payload = repr((shape_key, jax_ver, jaxlib_ver, device_kind, env_sig)).encode("utf-8")
-    digest = hashlib.sha256(payload).hexdigest()[:24]
-    return os.path.join(base, f".fbc_shape_{digest}.ok")
-
-
 def _resolve_cache_key_relpath(cache_key: str, base_dir: str) -> str | None:
     """Resolve an exact JAX persistent cache key to its verified file relpath under ``base_dir``."""
     if not cache_key or not base_dir or not os.path.isdir(base_dir):
@@ -1319,7 +1173,7 @@ def _install_persistent_cache_observer() -> bool:
 
 @contextlib.contextmanager
 def _observe_persistent_cache_keys(base_dir: str | None):
-    """Record exact persistent XLA cache artifact relpaths read-hit or written by THIS thread only."""
+    """Record exact persistent XLA cache artifact relpaths read-hit or written by THIS thread only (used by ``--warmup-only``)."""
     recorded = _ObservedCacheFiles()
     enabled = base_dir and _install_persistent_cache_observer()
     prev = getattr(_CACHE_OBSERVER_TLS, "active", None)
@@ -1328,128 +1182,6 @@ def _observe_persistent_cache_keys(base_dir: str | None):
         yield recorded
     finally:
         _CACHE_OBSERVER_TLS.active = prev
-
-
-def _cache_artifact_size(path):
-    try:
-        info = os.stat(path)
-    except (OSError, ValueError):
-        return None
-    return info.st_size if stat.S_ISREG(info.st_mode) and info.st_size > 0 else None
-
-
-def record_disk_cached_shape(
-    shape_key: object,
-    *,
-    artifacts: Sequence[str] | None = None,
-    cache_dir: str | None = None,
-    env: Mapping[str, str] | None = None,
-    cdu_mod=None,
-) -> str | None:
-    """Atomically write a verified v3 marker recording exact XLA artifacts owned by ``shape_key``.
-
-    Refuses to write any marker if ``artifacts`` is empty or none of the specified relative
-    paths actually exist on disk under the cache directory.
-    """
-    marker = disk_cache_shape_marker_path(shape_key, cache_dir=cache_dir, env=env, cdu_mod=cdu_mod)
-    if not marker or not artifacts:
-        return None
-    base = os.path.dirname(marker)
-    artifact_sizes = {}
-    for p in artifacts:
-        if not isinstance(p, str) or not p or os.path.isabs(p) or ".." in p.split(os.sep):
-            continue
-        size = _cache_artifact_size(os.path.join(base, p))
-        if size is not None:
-            artifact_sizes[p] = size
-    if not artifact_sizes:
-        return None
-
-    tmp_path = None
-    try:
-        os.makedirs(base, exist_ok=True)
-        payload = json.dumps(
-            {
-                "version": 3,
-                "observer_verified": True,
-                "marker": os.path.basename(marker),
-                "artifacts": list(artifact_sizes),
-                "artifact_sizes": artifact_sizes,
-                "written_at": time.time(),
-            }
-        ).encode("utf-8")
-        fd, tmp_path = tempfile.mkstemp(prefix=".fbc_shape_tmp_", suffix=".tmp", dir=base)
-        try:
-            os.write(fd, payload)
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, marker)
-        tmp_path = None
-        return marker
-    except OSError:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        return None
-
-
-def has_disk_cached_shape(
-    shape_key: object,
-    *,
-    cache_dir: str | None = None,
-    env: Mapping[str, str] | None = None,
-    cdu_mod=None,
-) -> bool:
-    """Return True ONLY when ``shape_key`` has a valid v3 observer-verified marker on disk.
-
-    Rejects and auto-unlinks empty, malformed, legacy (v1/v2), unverified, or stale markers
-    (never falls back to an "any non-dot file exists" check).
-    """
-    marker = disk_cache_shape_marker_path(shape_key, cache_dir=cache_dir, env=env, cdu_mod=cdu_mod)
-    if not marker or not os.path.isfile(marker):
-        return False
-    base = os.path.dirname(marker)
-    try:
-        with open(marker, "rb") as _fh:
-            raw = _fh.read()
-    except OSError:
-        return False
-
-    def _unlink_stale() -> bool:
-        try:
-            os.unlink(marker)
-        except OSError:
-            pass
-        return False
-
-    if not raw:
-        return _unlink_stale()
-    try:
-        meta = json.loads(raw.decode("utf-8"))
-    except Exception:
-        return _unlink_stale()
-    if (
-        not isinstance(meta, dict)
-        or meta.get("version") != 3
-        or meta.get("observer_verified") is not True
-        or meta.get("marker", os.path.basename(marker)) != os.path.basename(marker)
-    ):
-        return _unlink_stale()
-    arts = meta.get("artifacts")
-    if not isinstance(arts, list) or not arts:
-        return _unlink_stale()
-    sizes = meta.get("artifact_sizes")
-    if sizes is not None and not isinstance(sizes, dict):
-        return _unlink_stale()
-    for rel in arts:
-        if not isinstance(rel, str) or not rel or os.path.isabs(rel) or ".." in rel.split(os.sep):
-            return _unlink_stale()
-        size = _cache_artifact_size(os.path.join(base, rel))
-        if size is None or (sizes is not None and sizes.get(rel) != size):
-            return _unlink_stale()
-    return True
 
 
 @contextlib.contextmanager
@@ -1616,29 +1348,6 @@ def _should_use_foreground_compile_lock(
         return False
 
 
-def _role_marker_key(shape_key, role):
-    """Keep the historical bare shape for forward and separate other roles."""
-    if shape_key is None or role == "fn":
-        return shape_key
-    return (str(role), shape_key)
-
-
-def _is_design_role(shape_key, role):
-    return (isinstance(shape_key, tuple) and shape_key[:1] == ("design",)
-            and role in ("grad_fn", "fn"))
-
-
-def _design_observer_dir(shape_key, role, *, cache_dir, env, cdu_mod):
-    if not _is_design_role(shape_key, role):
-        return None
-    base = resolve_xla_cache_dir(cache_dir=cache_dir, env=env, cdu_mod=cdu_mod)
-    jax_mod = getattr(cdu_mod, "jax", None) if cdu_mod is not None else sys.modules.get("jax")
-    configured = getattr(getattr(jax_mod, "config", None), "jax_compilation_cache_dir", None)
-    if base and configured and base != configured and os.path.realpath(base) != os.path.realpath(configured):
-        return None
-    return base
-
-
 def _owned_cache_artifacts(fn, artifacts):
     """Return only an unambiguous persistent cache entry owned by ``fn``."""
     name = getattr(fn, "__name__", None)
@@ -1658,11 +1367,6 @@ def _owned_cache_artifacts(fn, artifacts):
         return []
     candidates = {key for key in requested if pattern.fullmatch(key)}
     return matches if candidates == {matches[0].removesuffix("-cache")} else []
-
-
-def _design_artifacts(fn, artifacts):
-    """Alias for ``_owned_cache_artifacts`` preserved for design callers/tests."""
-    return _owned_cache_artifacts(fn, artifacts)
 
 
 def _recompute_shape_key_after_val_cueq_fallback(shape_key, *, new_val_tm=None):
@@ -1709,12 +1413,10 @@ def wrap_callable_first_compile_lock(
     env: Mapping[str, str] | None = None,
     cdu_mod=None,
 ) -> Callable:
-    """Lock the first call when requested and observe foreground design cache traffic independently."""
+    """Serialize competing first compiles across multi-worker runs using ``.fbc_compile_locks``."""
     if not callable(fn) or shape_key is None:
         return fn
-    use_lock = _should_use_foreground_compile_lock(cache_dir=cache_dir, env=env)
-    observe_dir = _design_observer_dir(shape_key, role, cache_dir=cache_dir, env=env, cdu_mod=cdu_mod)
-    if not use_lock and not observe_dir:
+    if not _should_use_foreground_compile_lock(cache_dir=cache_dir, env=env):
         return fn
     if (getattr(fn, "_fbc_compile_lock_shape", None) == shape_key
             and getattr(fn, "_fbc_compile_lock_role", role) == role):
@@ -1727,26 +1429,14 @@ def wrap_callable_first_compile_lock(
     def _locked_first_compile(*args, **kwargs):
         if state["compiled"]:
             return orig_fn(*args, **kwargs)
-        guard = (compile_shape_lock(lock_key, cache_dir=cache_dir, blocking=True, env=env, cdu_mod=cdu_mod)
-                 if use_lock else contextlib.nullcontext())
-        with guard:
+        with compile_shape_lock(lock_key, cache_dir=cache_dir, blocking=True, env=env, cdu_mod=cdu_mod):
             if state["compiled"]:
                 return orig_fn(*args, **kwargs)
-            with _observe_persistent_cache_keys(observe_dir) as artifacts:
-                out = orig_fn(*args, **kwargs)
-            if use_lock:
-                cdu = _resolve_cdu(cdu_mod, require=False)
-                jax_mod = getattr(cdu, "jax", None) if cdu is not None else sys.modules.get("jax")
-                if jax_mod is not None and hasattr(jax_mod, "block_until_ready"):
-                    jax_mod.block_until_ready(out)
-            if observe_dir and artifacts:
-                try:
-                    owned = _design_artifacts(orig_fn, artifacts)
-                    if owned:
-                        record_disk_cached_shape(_role_marker_key(shape_key, role), artifacts=owned,
-                                                 cache_dir=observe_dir, env=env, cdu_mod=cdu_mod)
-                except Exception:
-                    pass
+            out = orig_fn(*args, **kwargs)
+            cdu = _resolve_cdu(cdu_mod, require=False)
+            jax_mod = getattr(cdu, "jax", None) if cdu is not None else sys.modules.get("jax")
+            if jax_mod is not None and hasattr(jax_mod, "block_until_ready"):
+                jax_mod.block_until_ready(out)
             state["compiled"] = True
             if callable(on_unwrap):
                 try:
@@ -2459,17 +2149,16 @@ def precompile_af_model_fn(
     shape_key: object = None,
     cache_dir: str | None = None,
     blocking: bool = True,
-    record_marker: bool = True,
-    skip_if_disk_cached: bool = False,
     require_persisted: bool = False,
     cdu_mod=None,
 ) -> bool:
-    """Lower and XLA-compile ``model._model[role]`` into persistent cache without mutating RNG/aux.
+    """Lower and XLA-compile ``model._model[role]`` without mutating RNG/aux.
 
     Publishes ``mark_model_fn_unpromoted(model, role)`` inside ``_bg_trace_guard()`` so no
     concurrent ``clear_jax_staging_caches()`` call can interleave before unpromoted protection
-    is visible. Records a verified v2 disk marker ONLY for exact persistent cache keys
-    read-hit or written by THIS thread's compilation (never directory-wide diffing).
+    is visible. When ``require_persisted=True`` (``--warmup-only``), observes JAX persistent
+    cache traffic strictly for this call and returns True only if an owned cache artifact was
+    read-hit or written on disk.
     """
     cdu = _resolve_cdu(cdu_mod)
     model_dict = getattr(model, "_model", None)
@@ -2507,21 +2196,12 @@ def precompile_af_model_fn(
         )
     effective_shape_key = shape_key
     lock_key = (str(role), effective_shape_key if effective_shape_key is not None else id(raw_fn))
-    marker_key = _role_marker_key(effective_shape_key, role)
     with compile_shape_lock(lock_key, cache_dir=cache_dir, blocking=blocking, cdu_mod=cdu) as acquired:
         if not acquired:
             return False
-        already_persisted = bool(
-            marker_key is not None
-            and resolved_cache
-            and has_disk_cached_shape(marker_key, cache_dir=resolved_cache, cdu_mod=cdu)
-        )
-        if skip_if_disk_cached and already_persisted:
-            return True
 
         observed_artifacts: Any = []
         compiled_fn = raw_fn
-        fallback_occurred = False
         with _bg_trace_guard():
             jax_runtime_err = getattr(getattr(cdu.jax, "errors", None), "JaxRuntimeError", None)
             val_cueq_permissive = (
@@ -2529,6 +2209,11 @@ def precompile_af_model_fn(
                 and jax_runtime_err is not None
                 and _pallas_mod.active_validation_tri_mul_backend() == "val_cueq"
                 and not _pallas_mod.active_validation_strict_backend()
+            )
+            obs_ctx = (
+                _observe_persistent_cache_keys(resolved_cache)
+                if require_persisted
+                else contextlib.nullcontext(_ObservedCacheFiles())
             )
             if use_val_scan:
                 model_args = getattr(model, "_args", None)
@@ -2568,7 +2253,7 @@ def precompile_af_model_fn(
                     val_ln_scan_ctx = _val_scan._cuda_ln_val_ctx(
                         _val_scan.is_validation_only_model(model)
                     )
-                    with extra_msa_ctx, val_ln_scan_ctx, _observe_persistent_cache_keys(resolved_cache) as obs_keys:
+                    with extra_msa_ctx, val_ln_scan_ctx, obs_ctx as obs_keys:
                         if val_cueq_permissive:
                             try:
                                 scan_lower_fn(
@@ -2593,7 +2278,6 @@ def precompile_af_model_fn(
                                     RuntimeWarning,
                                 )
                                 _pallas_mod.disable_val_cueq_on_runtime_error(reason)
-                                fallback_occurred = True
                                 effective_shape_key = _recompute_shape_key_after_val_cueq_fallback(
                                     shape_key,
                                     new_val_tm=_pallas_mod.active_validation_tri_mul_backend(),
@@ -2697,7 +2381,7 @@ def precompile_af_model_fn(
                 )
                 val_ln_ctx = _val_scan._cuda_ln_val_ctx(is_val_fn_role)
                 seq_before = _pallas_mod.val_cueq_dispatch_seq()
-                with extra_msa_ctx, dropout_ctx, val_ln_ctx, _observe_persistent_cache_keys(resolved_cache) as obs_keys:
+                with extra_msa_ctx, dropout_ctx, val_ln_ctx, obs_ctx as obs_keys:
                     if val_cueq_permissive:
                         try:
                             lower_fn(params_copy, model_params_list[0], call_inputs, dummy_key).compile()
@@ -2716,7 +2400,6 @@ def precompile_af_model_fn(
                                 RuntimeWarning,
                             )
                             _pallas_mod.disable_val_cueq_on_runtime_error(reason)
-                            fallback_occurred = True
                             effective_shape_key = _recompute_shape_key_after_val_cueq_fallback(
                                 shape_key,
                                 new_val_tm=_pallas_mod.active_validation_tri_mul_backend(),
@@ -2743,29 +2426,8 @@ def precompile_af_model_fn(
                 # prune can interleave between lower().compile() returning and marking the role.
                 mark_model_fn_unpromoted(model, role)
 
-        if fallback_occurred:
-            marker_key = _role_marker_key(effective_shape_key, role)
-            already_persisted = bool(
-                marker_key is not None
-                and resolved_cache
-                and has_disk_cached_shape(marker_key, cache_dir=resolved_cache, cdu_mod=cdu)
-            )
-        if observed_artifacts:
-            observed_artifacts = _owned_cache_artifacts(compiled_fn, observed_artifacts)
-        persisted_now = False
-        if record_marker and marker_key is not None and resolved_cache and observed_artifacts:
-            marker = record_disk_cached_shape(
-                marker_key,
-                artifacts=observed_artifacts,
-                cache_dir=resolved_cache,
-                cdu_mod=cdu,
-            )
-            persisted_now = marker is not None
-        elif observed_artifacts and resolved_cache:
-            persisted_now = True
-
         if require_persisted:
-            return bool(persisted_now or already_persisted)
+            return bool(_owned_cache_artifacts(compiled_fn, observed_artifacts))
         return True
 
 
@@ -2824,7 +2486,6 @@ def precompile_val_binder_background(
         shape_key=binder_key,
         cache_dir=cache_dir,
         blocking=False,
-        skip_if_disk_cached=False,
         cdu_mod=cdu,
     )
 
@@ -2910,7 +2571,6 @@ def precompile_val_complex_background(
             shape_key=eff_key,
             cache_dir=cache_dir,
             blocking=False,
-            skip_if_disk_cached=False,
             cdu_mod=cdu,
         )
         if ok_complex and include_monomer:
@@ -2981,8 +2641,6 @@ def precompile_val_complex_background(
                 padded_capacity=expected_uncached_cap,
                 cdu_mod=cdu,
             )
-        if has_disk_cached_shape(key, cache_dir=resolved_cache, cdu_mod=cdu):
-            return True
         with _bg_trace_guard():
             cm = tmp_vr.get_complex_model(
                 starting_pdb, chain, starting_pdb, int(length), adv, bool(multimer_validation),
@@ -3013,7 +2671,6 @@ def precompile_val_complex_background(
             shape_key=eff_key,
             cache_dir=resolved_cache,
             blocking=False,
-            skip_if_disk_cached=True,
             cdu_mod=cdu,
         )
     finally:
@@ -3290,20 +2947,11 @@ def precompile_mpnn_background(
 
     backend = str(cdu.jax.default_backend()).lower()
     key = build_mpnn_shape_key(eff_len, batch, advanced_settings, backend=backend)
-    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu)
     with compile_shape_lock(("mpnn_sample", key), cache_dir=cache_dir, blocking=False, cdu_mod=cdu) as acquired:
         if not acquired:
             return False
-        with _bg_trace_guard(), _observe_persistent_cache_keys(resolved_cache) as obs_keys:
+        with _bg_trace_guard():
             precompile_fn(keys, inputs_dict, temperature, tied_lengths)
-            observed_artifacts = list(obs_keys)
-        if resolved_cache and observed_artifacts:
-            record_disk_cached_shape(
-                key,
-                artifacts=observed_artifacts,
-                cache_dir=resolved_cache,
-                cdu_mod=cdu,
-            )
     return True
 
 
@@ -3347,28 +2995,20 @@ def precompile_mpnn_shape(
     with compile_shape_lock(("mpnn_sample", key), cache_dir=cache_dir, blocking=blocking, cdu_mod=cdu) as acquired:
         if not acquired:
             return False
-        already_persisted = bool(
-            resolved_cache and has_disk_cached_shape(key, cache_dir=resolved_cache, cdu_mod=cdu)
-        )
         # Foreground explicit warmup also warms PRNG split kernels into persistent XLA cache.
         _, sub_key = cdu.jax.random.split(cdu.jax.random.PRNGKey(0))
         keys = cdu.jax.random.split(sub_key, batch)
-        with _bg_trace_guard(), _observe_persistent_cache_keys(resolved_cache) as obs_keys:
+        obs_ctx = (
+            _observe_persistent_cache_keys(resolved_cache)
+            if require_persisted
+            else contextlib.nullcontext(_ObservedCacheFiles())
+        )
+        with _bg_trace_guard(), obs_ctx as obs_keys:
             lower_fn(keys, inputs_dict, temperature, tied_lengths).compile()
             observed_artifacts = list(obs_keys)
 
-        persisted_now = False
-        if resolved_cache and observed_artifacts:
-            marker = record_disk_cached_shape(
-                key,
-                artifacts=observed_artifacts,
-                cache_dir=resolved_cache,
-                cdu_mod=cdu,
-            )
-            persisted_now = marker is not None
-
         if require_persisted:
-            return bool(persisted_now or already_persisted)
+            return bool(observed_artifacts)
         return True
 
 

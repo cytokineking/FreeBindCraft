@@ -87,9 +87,13 @@ class PrepIntegrationTests(unittest.TestCase):
             return {'runner': types.SimpleNamespace(config=cfg), 'fn': ('forward', size), 'grad_fn': ('gradient', size)}
 
         self.model._get_model = build
-        modules = patch.dict(sys.modules, {'colabdesign.af.metal_execution_policy': self.helper})
-        modules.start()
-        self.addCleanup(modules.stop)
+        prev_policy_mod = sys.modules.get('colabdesign.af.metal_execution_policy')
+        sys.modules['colabdesign.af.metal_execution_policy'] = self.helper
+        self.addCleanup(
+            lambda: sys.modules.pop('colabdesign.af.metal_execution_policy', None)
+            if prev_policy_mod is None
+            else sys.modules.__setitem__('colabdesign.af.metal_execution_policy', prev_policy_mod)
+        )
 
     def test_both_metal_callables_are_unchunked_across_boundary(self):
         with patch.object(self.helper, 'current_metal_memory', return_value={'status': 'admitted'}):

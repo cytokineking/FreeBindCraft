@@ -906,18 +906,14 @@ class TestIteration2RegressionFixes(unittest.TestCase):
         )
         self.pdb = str(ROOT / "example/ubiquitin_1ubq.pdb")
 
-    def test_bg_val_complex_hits_uncached_ubq_once_skips_t2_t3_and_prewarmed_disk_marker(self):
-        """Fixed-length ubq (--no-trajectory-cache) compiles val_complex ONCE on T1, 0x on T2/T3 & prewarmed."""
+    def test_bg_val_complex_hits_uncached_ubq_once_and_skips_t2_t3_without_dot_markers(self):
+        """Fixed-length ubq compiles val_complex ONCE on T1, 0x on T2/T3, and writes no .fbc_shape_* markers."""
         with tempfile.TemporaryDirectory() as tmp_cache:
             precompile_calls: list[tuple] = []
 
             def _fake_precompile(model, *, role="fn", shape_key=None, cache_dir=None, blocking=True, **kw):
                 precompile_calls.append((role, shape_key))
-                # Simulate JAX writing a real XLA cache entry + our verified v2 dot-prefixed marker
                 (Path(cache_dir) / "xla_entry_001.bin").write_bytes(b"compiled")
-                runtime_lifecycle.record_disk_cached_shape(
-                    shape_key, artifacts=["xla_entry_001.bin"], cache_dir=cache_dir, cdu_mod=cdu
-                )
                 return True
 
             shape_key = runtime_lifecycle.build_val_complex_shape_key(
@@ -931,8 +927,6 @@ class TestIteration2RegressionFixes(unittest.TestCase):
                     patch.object(cdu, "mk_afdesign_model", side_effect=lambda **kw: mk_afdesign_model(model_names=[], **kw)),
                     patch.object(runtime_lifecycle, "precompile_af_model_fn", side_effect=_fake_precompile),
                 ):
-                    # T1 (--no-trajectory-cache -> validation_runtime=None): cold -> submits and compiles ONCE
-                    self.assertFalse(runtime_lifecycle.has_disk_cached_shape(shape_key, cache_dir=tmp_cache, cdu_mod=cdu))
                     submitted_t1 = bg.submit_after_step1(
                         shape_key,
                         lambda: runtime_lifecycle.precompile_val_complex_background(
@@ -946,37 +940,13 @@ class TestIteration2RegressionFixes(unittest.TestCase):
                     self.assertEqual(len(precompile_calls), 1)
                     self.assertTrue(bg.is_completed(shape_key))
 
-                    # Marker must be dot-prefixed so benchmark non-dot file counters never count it
-                    marker = runtime_lifecycle.disk_cache_shape_marker_path(shape_key, cache_dir=tmp_cache, cdu_mod=cdu)
-                    self.assertIsNotNone(marker)
-                    self.assertTrue(os.path.basename(marker).startswith(".fbc_shape_"))
-                    self.assertTrue(os.path.isfile(marker))
-                    self.assertTrue(runtime_lifecycle.has_disk_cached_shape(shape_key, cache_dir=tmp_cache, cdu_mod=cdu))
+                    # No .fbc_shape_*.ok dot-markers are written (JAX owns persistent cache hits directly)
+                    self.assertEqual(list(Path(tmp_cache).glob(".fbc_shape_*")), [])
 
-                    # T2 & T3 (same fixed length 70): already known & disk-cached -> 0 wasted submits/compiles
+                    # T2 & T3 (same fixed length 70): already known -> 0 wasted submits/compiles
                     self.assertTrue(bg.is_known(shape_key))
                     self.assertFalse(bg.submit_after_step1(shape_key, lambda: precompile_calls.append(("bad",))))
                     self.assertEqual(len(precompile_calls), 1)
-
-                    # Fresh process ("ubq_fixed_prewarmed") reusing tmp_cache sees disk marker -> 0 compiles
-                    bg_prewarmed = runtime_lifecycle.BackgroundRuntimeCompiler(
-                        in_campaign_loop=True, backend="gpu", vram_gib=96.0, cache_dir=tmp_cache, env={}, cdu_mod=cdu
-                    )
-                    try:
-                        self.assertTrue(runtime_lifecycle.has_disk_cached_shape(shape_key, cache_dir=tmp_cache, cdu_mod=cdu))
-                        self.assertTrue(
-                            runtime_lifecycle.precompile_val_complex_background(
-                                self.pdb, "A", 70, self.settings, False,
-                                validation_runtime=None, shape_key=shape_key, cache_dir=tmp_cache, cdu_mod=cdu,
-                            )
-                        )
-                        self.assertEqual(len(precompile_calls), 1)
-                    finally:
-                        bg_prewarmed.close(wait=False)
-
-                    # Removing all real non-dot XLA files must invalidate the marker check
-                    (Path(tmp_cache) / "xla_entry_001.bin").unlink()
-                    self.assertFalse(runtime_lifecycle.has_disk_cached_shape(shape_key, cache_dir=tmp_cache, cdu_mod=cdu))
             finally:
                 bg.close(wait=False)
 
@@ -1440,31 +1410,7 @@ class TestIteration3Gate2CouncilFixes(unittest.TestCase):
             finally:
                 cdu.jax.config.update("jax_enable_compilation_cache", _prev_enable_cc)
 
-            # (c) Marker digest changes on FREEBINDCRAFT_EXTRA_MSA_SKIP and every HLO/subbatch knob
-            base_marker = runtime_lifecycle.disk_cache_shape_marker_path(
-                expected_complex_key, cache_dir=tmp, env={}, cdu_mod=cdu
-            )
-            for env_var, val in (
-                ("FREEBINDCRAFT_EXTRA_MSA_SKIP", "0"),
-                ("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "0"),
-                ("FREEBINDCRAFT_FAST_OPM", "0"),
-                ("FREEBINDCRAFT_FAST_OPM_MAX_NSEQ", "4"),
-                ("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN", "512"),
-                ("FREEBINDCRAFT_CUDA_FLASH_CHUNK_SIZE", "64"),
-                ("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP", "0"),
-                ("FREEBINDCRAFT_CUDA_FLASH_ATTN", "cudnn"),
-                ("FREEBINDCRAFT_CUDA_TRI_MUL_MIN_LEN", "256"),
-                ("BINDCRAFT_VAL_SINGLE_TRUNK_SCAN", "0"),
-                ("BINDCRAFT_VAL_DEVICE_SCALARS", "1"),
-                ("BINDCRAFT_CUDA_VAL_KERNEL", "val_cueq"),
-                ("BINDCRAFT_CUDA_VAL_TRIMUL_MIN_N", "128"),
-                ("BINDCRAFT_STRICT_BACKEND", "1"),
-            ):
-                alt_marker = runtime_lifecycle.disk_cache_shape_marker_path(
-                    expected_complex_key, cache_dir=tmp, env={env_var: val}, cdu_mod=cdu
-                )
-                self.assertNotEqual(base_marker, alt_marker, f"{env_var}={val} must change marker digest")
-
+            # (c) Shape keys differentiate subbatch limits and resident runtime overlaps complex + monomer prep
             key_c384 = runtime_lifecycle.build_val_complex_shape_key(
                 self.pdb, "A", 70, self.settings, False, cuda_limit=384, cdu_mod=cdu
             )
@@ -1473,33 +1419,6 @@ class TestIteration3Gate2CouncilFixes(unittest.TestCase):
             )
             self.assertNotEqual(key_c384, key_c768)
 
-            # (d) v2 atomic markers detect specific artifact eviction even when unrelated cache files exist
-            (Path(tmp) / "target_artifact.xla").write_bytes(b"real-hlo")
-            (Path(tmp) / "unrelated_other_shape.xla").write_bytes(b"other-hlo")
-            marker_path = runtime_lifecycle.record_disk_cached_shape(
-                expected_complex_key,
-                cache_dir=tmp,
-                artifacts=["target_artifact.xla"],
-                env={},
-                cdu_mod=cdu,
-            )
-            self.assertIsNotNone(marker_path)
-            self.assertTrue(
-                runtime_lifecycle.has_disk_cached_shape(expected_complex_key, cache_dir=tmp, env={}, cdu_mod=cdu)
-            )
-            # Evict ONLY target_artifact.xla (unrelated_other_shape.xla remains!)
-            (Path(tmp) / "target_artifact.xla").unlink()
-            self.assertFalse(
-                runtime_lifecycle.has_disk_cached_shape(expected_complex_key, cache_dir=tmp, env={}, cdu_mod=cdu)
-            )
-            self.assertFalse(os.path.exists(marker_path), "Stale v2 marker must be auto-unlinked on eviction")
-
-            # (e) Under --trajectory-cache (validation_runtime is not None), a valid disk marker must NOT
-            # suppress in-memory background prep when the length is not yet resident in validation_runtime!
-            (Path(tmp) / "target_artifact.xla").write_bytes(b"real-hlo")
-            runtime_lifecycle.record_disk_cached_shape(
-                expected_complex_key, cache_dir=tmp, artifacts=["target_artifact.xla"], cdu_mod=cdu
-            )
             val_rt_cached = cdu.ValidationModelRuntime(max_cached_lengths=2)
             precompiled = []
             with (
@@ -1507,10 +1426,9 @@ class TestIteration3Gate2CouncilFixes(unittest.TestCase):
                 patch.object(
                     runtime_lifecycle,
                     "precompile_af_model_fn",
-                    side_effect=lambda m, **kw: (precompiled.append(kw.get("skip_if_disk_cached")), True)[1],
+                    side_effect=lambda m, **kw: (precompiled.append(kw.get("role")), True)[1],
                 ),
             ):
-                # Cached mode: prepares & lowers complex + monomer in-memory even though disk marker exists
                 ok_cached = runtime_lifecycle.precompile_val_complex_background(
                     self.pdb, "A", 70, self.settings, False,
                     validation_runtime=val_rt_cached, shape_key=expected_complex_key, cache_dir=tmp, cdu_mod=cdu,
@@ -1518,15 +1436,7 @@ class TestIteration3Gate2CouncilFixes(unittest.TestCase):
                 self.assertTrue(ok_cached)
                 self.assertIn(70, val_rt_cached.complex_lengths)
                 self.assertIn(70, val_rt_cached.binder_lengths)
-                self.assertEqual(precompiled, [False, False])
-
-                # Uncached mode (validation_runtime=None): skips via valid disk marker (0 throwaway compiles)
-                ok_uncached = runtime_lifecycle.precompile_val_complex_background(
-                    self.pdb, "A", 70, self.settings, False,
-                    validation_runtime=None, shape_key=expected_complex_key, cache_dir=tmp, cdu_mod=cdu,
-                )
-                self.assertTrue(ok_uncached)
-                self.assertEqual(len(precompiled), 2)
+                self.assertEqual(precompiled, ["fn", "fn"])
 
     def test_rng_isolation_no_unisolated_retry_and_deterministic_validation_key(self):
         """P1-5: No unisolated TypeError retry; identical seeded outputs & global RNG across bg ON/OFF/prewarmed."""
@@ -1547,7 +1457,7 @@ class TestIteration3Gate2CouncilFixes(unittest.TestCase):
         )
         self.assertEqual(calls, [])
 
-        # (b) Seeded validation outputs & global RNG progression are bitwise identical across bg ON, OFF, disk-prewarmed
+        # (b) Seeded validation outputs & global RNG progression are bitwise identical across bg ON and OFF
         def _run_regime(mode: str, cache_dir: str):
             np.random.seed(777123)
             random.seed(777123)
@@ -1560,14 +1470,6 @@ class TestIteration3Gate2CouncilFixes(unittest.TestCase):
                             self.pdb, "A", 70, self.settings, False,
                             validation_runtime=val_rt, cache_dir=cache_dir, cdu_mod=cdu,
                         )
-                elif mode == "disk_prewarmed":
-                    key = runtime_lifecycle.build_val_complex_shape_key(
-                        self.pdb, "A", 70, self.settings, False, cdu_mod=cdu
-                    )
-                    (Path(cache_dir) / "entry.xla").write_bytes(b"warm")
-                    runtime_lifecycle.record_disk_cached_shape(
-                        key, cache_dir=cache_dir, artifacts=["entry.xla"], cdu_mod=cdu
-                    )
                 cm = val_rt.get_complex_model(self.pdb, "A", self.pdb, 70, self.settings, False)
                 bm = val_rt.get_binder_model(70, self.settings, False)
 
@@ -1584,10 +1486,8 @@ class TestIteration3Gate2CouncilFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_cache:
             res_off = _run_regime("bg_off", tmp_cache)
             res_on = _run_regime("bg_on", tmp_cache)
-            res_warm = _run_regime("disk_prewarmed", tmp_cache)
 
         self.assertEqual(res_off, res_on)
-        self.assertEqual(res_off, res_warm)
 
     def test_effective_vram_budget_drop_before_alloc_and_20_trajectory_lru_soak(self):
         """P1-6: Effective VRAM respects caps/44 GiB tier; drop-before-alloc eviction; 22-traj LRU soak."""
@@ -1875,38 +1775,7 @@ class TestIteration4Gate2FinalFixes(unittest.TestCase):
         self.pdb = str(ROOT / "example/ubiquitin_1ubq.pdb")
 
     def test_item1_exact_role_owned_cache_attribution_and_no_legacy_fallback(self):
-        """Item 1: Unrelated concurrent worker files are never attributed; empty/malformed markers are rejected."""
-        with tempfile.TemporaryDirectory() as tmp_cache:
-            shape_key = ("val_complex", "cpu", "item1_attr_test")
-
-            # (a) Reject empty, malformed, wrong-version, and missing-artifact markers even when real files exist
-            (Path(tmp_cache) / "jit_unrelated_other-cache").write_bytes(b"other-worker")
-            marker = runtime_lifecycle.disk_cache_shape_marker_path(shape_key, cache_dir=tmp_cache, cdu_mod=cdu)
-            self.assertIsNotNone(marker)
-            for bad_payload in (
-                b"",
-                b"not-json{{{",
-                json.dumps({"version": 1, "artifacts": ["jit_unrelated_other-cache"]}).encode(),
-                json.dumps({"version": 2, "artifacts": []}).encode(),
-                json.dumps({"version": 2, "artifacts": ["missing_file-cache"]}).encode(),
-            ):
-                Path(marker).write_bytes(bad_payload)
-                self.assertFalse(
-                    runtime_lifecycle.has_disk_cached_shape(shape_key, cache_dir=tmp_cache, cdu_mod=cdu)
-                )
-                self.assertFalse(os.path.exists(marker), "Invalid/stale marker must be auto-unlinked")
-
-            # record_disk_cached_shape refuses empty or non-existent artifacts
-            self.assertIsNone(
-                runtime_lifecycle.record_disk_cached_shape(shape_key, artifacts=[], cache_dir=tmp_cache, cdu_mod=cdu)
-            )
-            self.assertIsNone(
-                runtime_lifecycle.record_disk_cached_shape(
-                    shape_key, artifacts=["does_not_exist-cache"], cache_dir=tmp_cache, cdu_mod=cdu
-                )
-            )
-
-        # (b) Concurrent unrelated worker writes jit_unrelated_worker...-cache while audited compile persists nothing
+        """Item 1: Unrelated concurrent worker files are never attributed during --warmup-only verification."""
         with tempfile.TemporaryDirectory() as tmp_cache:
             child_env = dict(os.environ)
             child_env["JAX_PLATFORMS"] = "cpu"
@@ -1941,9 +1810,7 @@ class TestIteration4Gate2FinalFixes(unittest.TestCase):
                 "    m, role='fn', shape_key=shape_key, cache_dir=cache_dir, blocking=True, require_persisted=True, cdu_mod=cdu\n"
                 ")\n"
                 "assert ok_req is False, f'expected require_persisted=False when audited role wrote 0 files, got {ok_req}'\n"
-                "assert not runtime_lifecycle.has_disk_cached_shape(shape_key, cache_dir=cache_dir, cdu_mod=cdu)\n"
-                "marker = runtime_lifecycle.disk_cache_shape_marker_path(shape_key, cache_dir=cache_dir, cdu_mod=cdu)\n"
-                "assert not os.path.exists(marker), 'must not write marker for unrelated worker file'\n"
+                "assert not list(Path(cache_dir).glob('.fbc_shape_*')), 'must not write legacy dot-markers'\n"
                 "print('POLLUTION_GUARD_OK')\n"
             )
             proc = subprocess.run(
@@ -2349,50 +2216,34 @@ class TestIteration4Gate2FinalFixes(unittest.TestCase):
         finally:
             bg.close(wait=True)
 
-    def test_iter5_v3_marker_rejects_and_unlinks_stale_v2_and_unverified_markers(self):
-        """Iter 5 P1-1: v3 observer-verified schema rejects & auto-unlinks v2 and unverified v3 markers."""
+    def test_iter5_normal_runs_skip_cache_observer_and_dot_markers(self):
+        """Normal runs never install the JAX cache observer or write .fbc_shape_* dot-markers."""
+        self.assertFalse(hasattr(runtime_lifecycle, "disk_cache_shape_marker_path"))
+        self.assertFalse(hasattr(runtime_lifecycle, "record_disk_cached_shape"))
+        self.assertFalse(hasattr(runtime_lifecycle, "has_disk_cached_shape"))
         with tempfile.TemporaryDirectory() as tmp_cache:
-            shape_key = ("val_complex", "cpu", "iter5_v3_schema")
-            unrelated = Path(tmp_cache) / "jit_unrelated_worker_0001-cache"
-            unrelated.write_bytes(b"other-worker")
-            marker = runtime_lifecycle.disk_cache_shape_marker_path(shape_key, cache_dir=tmp_cache, cdu_mod=cdu)
-            self.assertIsNotNone(marker)
+            calls = []
 
-            # Stale v2 marker referencing an existing unrelated file MUST be rejected and unlinked
-            Path(marker).write_text(
-                json.dumps({"version": 2, "artifacts": ["jit_unrelated_worker_0001-cache"]}),
-                encoding="utf-8",
-            )
-            self.assertFalse(
-                runtime_lifecycle.has_disk_cached_shape(shape_key, cache_dir=tmp_cache, cdu_mod=cdu)
-            )
-            self.assertFalse(os.path.exists(marker), "Stale v2 marker must be auto-unlinked")
+            def _raw_fn(x):
+                calls.append(x)
+                return x + 1
 
-            # v3 marker missing observer_verified=True MUST also be rejected and unlinked
-            for unverified_payload in (
-                {"version": 3, "artifacts": ["jit_unrelated_worker_0001-cache"]},
-                {"version": 3, "observer_verified": False, "artifacts": ["jit_unrelated_worker_0001-cache"]},
+            with patch.object(
+                runtime_lifecycle,
+                "_observe_persistent_cache_keys",
+                side_effect=AssertionError("normal runs must not observe JAX cache"),
             ):
-                Path(marker).write_text(json.dumps(unverified_payload), encoding="utf-8")
-                self.assertFalse(
-                    runtime_lifecycle.has_disk_cached_shape(shape_key, cache_dir=tmp_cache, cdu_mod=cdu)
+                wrapped = runtime_lifecycle.wrap_callable_first_compile_lock(
+                    _raw_fn,
+                    role="grad_fn",
+                    shape_key=("design", "gpu", 76, 65, True, 1),
+                    cache_dir=tmp_cache,
+                    env={"BINDCRAFT_WORKER_COUNT": "2"},
+                    cdu_mod=cdu,
                 )
-                self.assertFalse(os.path.exists(marker))
-
-            # Observer-verified v3 marker written via record_disk_cached_shape succeeds and persists schema
-            own_art = Path(tmp_cache) / "jit_own_role-cache"
-            own_art.write_bytes(b"own-hlo")
-            written = runtime_lifecycle.record_disk_cached_shape(
-                shape_key, artifacts=["jit_own_role-cache"], cache_dir=tmp_cache, cdu_mod=cdu
-            )
-            self.assertEqual(written, marker)
-            meta = json.loads(Path(marker).read_text(encoding="utf-8"))
-            self.assertEqual(meta["version"], 3)
-            self.assertIs(meta["observer_verified"], True)
-            self.assertEqual(meta["artifacts"], ["jit_own_role-cache"])
-            self.assertTrue(
-                runtime_lifecycle.has_disk_cached_shape(shape_key, cache_dir=tmp_cache, cdu_mod=cdu)
-            )
+                self.assertEqual(wrapped(41), 42)
+            self.assertEqual(calls, [41])
+            self.assertEqual(list(Path(tmp_cache).glob(".fbc_shape_*")), [])
 
     def test_iter5_design_grad_marker_never_satisfies_design_fn_and_metal_warmup_fails_honestly(self):
         """Iter 5 P1-2: grad_fn marker is distinct from fn marker; Metal warmup reports ok=False."""

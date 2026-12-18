@@ -10,9 +10,12 @@
 | `--filters FILE`, `-f` | `settings_filters/default_filters.json` | Thresholds for acceptance. |
 | `--interactive` | Off | Prompt for campaign settings. |
 | `--backend ENGINE` | pyrosetta → tmol → openmm | Explicit tmol requires tmol. Unavailable PyRosetta falls back unless strict. |
-| `--relax-backend ENGINE` | Same as `--backend` | Optional orthogonal relaxation override (`omm-cuda` AMBER GPU relax is strictly opt-in; shifts Rosetta `beta_nov16` MPNN energy filters). |
-| `--trajectory-relax-backend ENGINE` | Same as `--relax-backend` | Optional trajectory-stage-only relaxation override (`omm-cuda` accelerates trajectory clash-relaxation 25–58× while preserving `tmol` `beta_nov16` MPNN scoring). |
+| `--relax-backend ENGINE` | `auto` (`omm-cuda` for `--backend openmm` on Linux NVIDIA GPUs, native relaxation for `pyrosetta`/`tmol`) | Relaxation engine (`auto`, `omm-cuda`, `legacy`, or `backend`). The `omm-cuda` pathway runs mandatory `FASPR` side-chain repacking (`functions/FASPR` + `dun2010bbdep.bin`) followed by GPU Amber99SB (`omm-relax`). On Linux NVIDIA GPUs, `--backend openmm` uses `omm-cuda` when available and falls back to legacy Python OpenMM otherwise; pass `legacy` (or `backend`) to force legacy `ff14SB + OBC2 + FASPR`. Explicit `omm-cuda` fails fast if `FASPR` or `omm-relax` is unavailable and shifts Rosetta `beta_nov16` MPNN energies; env: `BINDCRAFT_RELAX_BACKEND`. |
+| `--trajectory-relax-backend ENGINE` | Inherits resolved `--relax-backend` | Optional trajectory-stage-only relaxation override (`backend`, `legacy`, or `omm-cuda`; `omm-cuda` runs GPU Amber99SB + FASPR trajectory clash relaxation while preserving `tmol` `beta_nov16` MPNN scoring; env: `BINDCRAFT_TRAJECTORY_RELAX_BACKEND`). |
 | `--no-pyrosetta` | Off | Exclude PyRosetta. Conflicts with explicit pyrosetta. |
+| `--pyrosetta-workers N\|auto` | `auto` on Linux CUDA, `0` on macOS | Persistent spawned CPU worker pool for parallel PyRosetta relax/scoring (`0` = synchronous; `auto` scales by effective CPUs/cgroup quota and RAM up to 40 workers / a full MPNN wave on high-core servers; env: `BINDCRAFT_PYROSETTA_WORKERS`). |
+| `--screen-all-mpnn`, `--no-screen-all-mpnn` | On with `--mol1`, off otherwise | Screen all eligible ProteinMPNN variants on each backbone instead of stopping at the first `max_mpnn_sequences` passers. Without `--mol1`, AF2 screens all sequences first and relaxes in descending `--rank-by` order (unrounded `i_pTM` with `ipSAE` tie-break, or `ipSAE` when `--rank-by ipSAE`) until `max_mpnn_sequences` pass. With `--mol1`, evaluates all filter-passers per backbone and lets post-worker batched Mol-1 choose the top `max_mpnn_sequences` (pass `--no-screen-all-mpnn` with `--mol1` for validate-only mode; env: `BINDCRAFT_SCREEN_ALL_MPNN`). |
+| `--early-exit MODE` | `safe` | Empirical trajectory early-exit policy (`safe`, `balanced`, `shadow`, or `off`; `safe` checks Step 75 with β-sheet protection, `balanced` checks Steps 35/50/75/90 and pre-MPNN, `shadow` logs decisions without stopping; see [early-exit methodology](early_exit.md); env: `BINDCRAFT_EARLY_EXIT`). |
 | `--max-attempts N` | Unbounded per invocation | Positive number of new trajectories, subject to campaign limits. |
 | `--seed N` | Unset | Seed trajectory sampling. |
 | `--verbose` | Off | Detailed timing and progress. |
@@ -20,7 +23,8 @@
 | `--plots`, `--no-plots` | Off (preset default false) | Enable or disable `save_design_trajectory_plots`. |
 | `--animations`, `--no-animations` | Off (preset default false) | Enable or disable `save_design_animations`. |
 | `--rank-by METRIC` | `i_pTM` (or `mol1` when `--mol1` is passed) | Alternatives: `ipSAE` (`Average_ipSAE`) or `mol1` (`Mol1_Interface_ipTM`; implies `--mol1` and applies 3-tier Mol-1 ranking). |
-| `--mol1` | Off | Enable optional Mol-1 co-folding validation of accepted designs via native C++/CUDA/Metal `cf-af3 --model=mol1` (zero added PyTorch dependency); defaults `--rank-by` to `mol1` unless explicitly specified. |
+| `--mol1` | Off | Enable optional Mol-1 co-folding via native C++/CUDA/Metal `cf-af3 --model=mol1` (zero added PyTorch dependency): defaults `--rank-by` to `mol1` and `--screen-all-mpnn` on so all filter-passing variants per backbone are compared in a single post-worker batched Mol-1 pass to keep the top `max_mpnn_sequences` (pass `--no-screen-all-mpnn` for validate-only mode). |
+| `--mol1-pool all\|N\|off` | `all` when `--mol1` and `--screen-all-mpnn` are active | Optional per-backbone cap on filter-passing variants compared with Mol-1 (`all`, `off`, or integer `max_mpnn_sequences <= N <= num_seqs`). Requires `--mol1` (or `--rank-by mol1`); use e.g. `--mol1-pool 6` on large targets or slow CPUs to bound Mol-1 comparisons, or `off` for validate-only mode (env: `BINDCRAFT_MOL1_POOL`). |
 | `--mol1-recycles N` | `19` (`20` trunk passes) | Trunk recycles forwarded to `cf-af3 --recycles=N` (`N >= 0`; `N+1` trunk passes). |
 | `--mol1-samples N` | `5` | Diffusion samples per design (`cf-af3 --samples=N`, `N >= 1`). `Mol1_Interface_ipTM` is mean-averaged across all `N` samples (`max_{t<K} 0.5*(chain_pair_iptm[K][t] + chain_pair_iptm[t][K])`), `Mol1_Best_Interface_ipTM` is the max across samples, and `Mol1_Binder_RMSD` / `Mol1_has_clash` are evaluated on the top-ranked `<design>.cif`. |
 | `--mol1-max-rmsd A` | `2.5` | Target-aligned binder Cα RMSD disqualification cutoff in Å on the top-ranked `<design>.cif` (`<= 0` disables pose gating). |
@@ -28,8 +32,8 @@
 | `--mol1-msa-server URL` | `cf-af3` standard (`https://api.colabfold.com`) | Custom MMseqs2 / ColabFold server URL forwarded to `cf-af3 --msa-server=URL`. |
 | `--mol1-bin PATH` | Auto-discovered (`CF_AF3_BIN` / `BINDCRAFT_MOL1_BIN`) | Explicit path to the native `cf-af3` binary (strict override; no silent fallback if non-executable). |
 | `--mol1-weights-dir DIR` | `LOCALFOLD_WEIGHTS_DIR` or `~/.cache/localfold` | Directory containing Mol-1 model weights forwarded to `cf-af3 --weights-dir=DIR`. |
-| `--mol1-force` | Off | Recompute cached Mol-1 predictions instead of reusing valid `Mol1/` outputs. |
-| `--finalize-only` | Off | Rank existing accepted designs strictly on CPU and network-free; with `--rank-by mol1`, re-gates and ranks existing `Mol1/mol1_scores.csv` rows without calling `cf-af3` or the MSA server (use `extras/rescore_accepted_with_mol1.py` to generate or replace predictions). |
+| `--mol1-force` | Off | Recompute cached Mol-1 predictions instead of reusing valid `Mol1/` outputs (use when replacing weights in place). |
+| `--finalize-only` | Off | Rank existing accepted designs strictly on CPU and network-free; with `--rank-by mol1`, re-gates and ranks existing `Mol1/mol1_scores.csv` rows without calling `cf-af3` or the MSA server (warns and leaves any pending `Mol1/Pool/` selections resumable for a normal `--mol1` run; use `extras/rescore_accepted_with_mol1.py` to generate or replace predictions on accepted designs). |
 | `--warmup-only` | Off | Single-process persistent XLA cache warmup for configured design, validation, and base target-fixed MPNN shapes; requires persistent caching enabled and exits non-zero if any requested role fails to persist (when `mpnn_fix_interface=true` without static-mask MPNN, trajectories with distinct interface-residue counts still compile lazily). |
 | `--no-fast-kernels` | Off | Select stock CUDA/Metal operations. |
 
@@ -184,6 +188,7 @@ Deprecated flags `--trajectory-cache`, `--no-trajectory-cache`, `--attempts-per-
 | `final_design_stats.csv` | 238 canonical columns, including `Rank` (provisional blank `Rank` rows written atomically as designs pass; rewritten sorted `1..N` on finalization); 13 `Mol1_*` columns are left-joined when `Mol1/mol1_scores.csv` exists |
 | `rejected_mpnn_full_stats.csv` | Design, Sequence and failure-filter columns |
 | `failure_csv.csv` | Counts by failed criterion |
+| `early_exit_shadow.jsonl` | Per-trajectory counterfactual checkpoint features, logits, and `safe`/`balanced` decisions written when running with `--early-exit shadow` |
 | `Mol1/mol1_scores.csv` | Durable, file-locked (`.mol1_scores.csv.lock`) Mol-1 validation ledger (`Mol1_Rank`, `Design`, `Sequence`, AF2 scores, 13 `Mol1_*` metrics, prediction hash, RMSD cutoff, and structure paths) |
 | `Mol1/predictions/` | Mol-1 predicted complex `.cif` structures and top-ranked / per-sample `*_summary_confidences.json` files |
 | `Mol1/target_manifest.json` | Target provenance, normalized template specification, cached target-only MSA paths, and `prediction_hash` |

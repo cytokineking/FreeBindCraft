@@ -33,6 +33,20 @@ VALID_RANK_METRICS: tuple[RankMetric, ...] = ("i_pTM", "ipSAE", "mol1")
 MOL1_DIRNAME: str = "Mol1"
 MOL1_SCORES_FILENAME: str = "mol1_scores.csv"
 
+
+def file_stat_key(path: str | os.PathLike) -> tuple[str, int, int, int, int, int]:
+    """Return a fast process-local file identity ``(realpath, dev, ino, size, mtime_ns, ctime_ns)``."""
+    real = os.path.realpath(os.fspath(path))
+    st = os.stat(real)
+    return (
+        real,
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+    )
+
 MOL1_SCORE_COLUMNS: tuple[str, ...] = (
     "Mol1_Status",
     "Mol1_Pose_Pass",
@@ -161,6 +175,7 @@ ExhaustionStopReason = Literal[
 ]
 ValidWorkerStopReason = Literal[
     "goal_reached",
+    "pool_ready",
     "max_trajectories_reached",
     "max_attempts_reached",
     "low_acceptance_rate",
@@ -172,6 +187,7 @@ StopReason = Literal[
     "low_acceptance_rate",
     "manual_finalization",
     "worker_failed",
+    "mol1_pool_failed",
     "interrupted",
     "unexpected_exit",
     "inventory_invalid",
@@ -185,12 +201,14 @@ EXHAUSTION_STOP_REASONS: frozenset[str] = frozenset({
 })
 VALID_WORKER_STOP_REASONS: frozenset[str] = frozenset({
     "goal_reached",
+    "pool_ready",
     "max_trajectories_reached",
     "max_attempts_reached",
     "low_acceptance_rate",
 })
 FAILURE_STOP_REASONS: frozenset[str] = frozenset({
     "worker_failed",
+    "mol1_pool_failed",
     "interrupted",
     "unexpected_exit",
     "inventory_invalid",
@@ -749,6 +767,7 @@ class CampaignStateRecord(TypedDict, total=False):
     rank_by: str
     target_designs: int
     accepted_designs: int
+    reserved_pool_slots: int
     ranked_designs: int
     max_trajectories: int | None
     claimed_trajectories: int
@@ -756,6 +775,8 @@ class CampaignStateRecord(TypedDict, total=False):
     completed_design_names: list[str]
     incomplete_downstream_designs: list[str]
     in_flight: dict[str, Any]
+    mol1_pool_order: list[str]
+    mol1_pools: dict[str, Any]
     invocation_id: str | None
     invocation_max_attempts: int | None
     invocation_claimed_attempts: int
@@ -1173,3 +1194,260 @@ def validate_filter_json_dict(data: Any) -> list[str]:
             if not isinstance(spec["higher"], bool):
                 errors.append(f"Filter {key!r} higher must be bool, got {spec['higher']!r}")
     return errors
+
+
+@dataclass(frozen=True)
+class MpnnSelectionPolicy:
+    """Resolved per-backbone MPNN screening, ordering, and Mol-1 pooling policy."""
+
+    screen_all_mpnn: bool
+    screen_all_first: bool
+    af2_rank_metric: str | None  # None (stock order) | "i_pTM" | "ipSAE"
+    mol1_pool_active: bool
+    mol1_pool_cap: int
+    max_mpnn_sequences: int
+    num_seqs: int
+    local_pass_limit: int
+    wide_pyro_waves: bool
+    reason: str
+
+
+def _parse_optional_env_bool(raw: object, env_name: str) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    txt = str(raw).strip().lower()
+    if not txt:
+        return None
+    if txt in ("1", "true", "yes", "on"):
+        return True
+    if txt in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value {raw!r} for {env_name}; expected true/false or 1/0.")
+
+
+def parse_mol1_pool_arg(raw: object) -> tuple[str, int | None]:
+    """Parse ``--mol1-pool`` value into ``('unset' | 'off' | 'all' | 'cap', int | None)``."""
+    if raw is None:
+        return ("unset", None)
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid --mol1-pool value {raw!r}; expected 'all', 'off', or a positive integer.")
+    if isinstance(raw, int):
+        if raw < 1:
+            raise ValueError(f"--mol1-pool must be 'all', 'off', or a positive integer, got {raw!r}.")
+        return ("cap", int(raw))
+    txt = str(raw).strip().lower()
+    if not txt:
+        return ("unset", None)
+    if txt == "all":
+        return ("all", None)
+    if txt in ("off", "none"):
+        return ("off", None)
+    try:
+        val = int(txt)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid --mol1-pool value {raw!r}; expected 'all', 'off', or a positive integer."
+        ) from exc
+    if val < 1:
+        raise ValueError(f"--mol1-pool must be 'all', 'off', or a positive integer, got {raw!r}.")
+    return ("cap", val)
+
+
+def resolve_mpnn_selection_policy(
+    *,
+    screen_all_mpnn: bool | None = None,
+    mol1_enabled: bool = False,
+    mol1_pool: str | int | None = None,
+    rank_by: str | None = None,
+    scoring_backend: str = "pyrosetta",
+    relax_backend: str | None = None,
+    async_pyrosetta_workers: int = 0,
+    async_queue_depth: int | None = None,
+    gpu_workers: int = 1,
+    filters: dict[str, Any] | None = None,
+    advanced_settings: dict[str, Any] | None = None,
+    poses_per_candidate: int = 2,
+    bypass_gates: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> MpnnSelectionPolicy:
+    """Resolve unified MPNN candidate screening, AF2 ranking, and Mol-1 pooling behavior.
+
+    Rules:
+      - ``--screen-all-mpnn`` defaults to ``True`` when ``--mol1`` is enabled and ``False`` otherwise.
+      - Without ``--mol1``:
+          * ``screen_all_mpnn=False``: stop at the first ``max_mpnn_sequences`` filter passers in stock order.
+          * ``screen_all_mpnn=True``: AF2-screen all eligible sequences, sort AF2 passers by the active
+            AF2 metric (``ipSAE`` when ``--rank-by ipSAE``, else unrounded ``i_pTM`` with ``ipSAE`` tie-break),
+            and relax in ranked order until ``max_mpnn_sequences`` pass filters.
+      - With ``--mol1``:
+          * ``screen_all_mpnn=False`` (``--no-screen-all-mpnn``) or ``--mol1-pool off``: validate-only on
+            the ``max_mpnn_sequences`` kept designs.
+          * ``screen_all_mpnn=True`` (default) on active-filter expandable runs: stage up to ``pool_cap``
+            (default ``all`` = ``num_seqs``) filter-passing variants per backbone privately in
+            ``Mol1/Pool/<traj>/`` and let post-worker batched Mol-1 select the top ``max_mpnn_sequences``.
+          * Under ``pool_cap == num_seqs`` (``all``), relaxation overlaps immediately with AF2 screening
+            from sequence 1 (no blocking pre-screen barrier and zero AF2 proxy bias). Under bounded
+            ``C < K < N``, AF2 screens all ``N`` first and relaxes highest-AF2 candidates until ``K`` pass.
+      - Wide parallel PyRosetta waves activate on single-driver native async PyRosetta whenever
+        ``wave_width > 1``, preserving exact stock selection when ``screen_all_mpnn=False``.
+    """
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    explicit_screen = screen_all_mpnn
+    if explicit_screen is None:
+        explicit_screen = _parse_optional_env_bool(
+            env_map.get("BINDCRAFT_SCREEN_ALL_MPNN"),
+            "BINDCRAFT_SCREEN_ALL_MPNN",
+        )
+
+    raw_pool = mol1_pool
+    pool_from_cli = raw_pool is not None and not (isinstance(raw_pool, str) and not raw_pool.strip())
+    if not pool_from_cli and mol1_enabled:
+        env_pool = env_map.get("BINDCRAFT_MOL1_POOL")
+        if env_pool is not None and str(env_pool).strip():
+            raw_pool = env_pool
+    pool_kind, pool_val = parse_mol1_pool_arg(raw_pool)
+
+    if pool_kind != "unset" and not mol1_enabled:
+        raise ValueError("--mol1-pool requires --mol1 (or --rank-by mol1).")
+    if explicit_screen is False and pool_kind in ("all", "cap"):
+        raise ValueError("--mol1-pool cannot be combined with --no-screen-all-mpnn.")
+
+    adv = advanced_settings if isinstance(advanced_settings, dict) else {}
+    num_seqs = max(1, int(adv.get("num_seqs", 20) or 20))
+    max_mpnn = max(1, int(adv.get("max_mpnn_sequences", 2) or 2))
+    save_all = bool(adv.get("save_all", False))
+    active_filters = has_active_filters(filters)
+
+    if pool_kind == "cap" and pool_val is not None:
+        if pool_val < max_mpnn:
+            raise ValueError(
+                f"--mol1-pool ({pool_val}) must be >= max_mpnn_sequences ({max_mpnn})."
+            )
+        if pool_val > num_seqs:
+            raise ValueError(
+                f"--mol1-pool ({pool_val}) must be <= num_seqs ({num_seqs})."
+            )
+
+    sb = str(scoring_backend or "").strip().lower()
+    rb = str(relax_backend or "").strip().lower()
+    w = max(0, int(async_pyrosetta_workers or 0))
+    p = max(1, int(poses_per_candidate or 2))
+    wave_width = w // p
+    if async_queue_depth is not None:
+        wave_width = min(wave_width, max(0, int(async_queue_depth)))
+    wide_pyro_waves = bool(
+        sb == "pyrosetta"
+        and rb != "omm-cuda"
+        and w > 0
+        and int(gpu_workers or 1) <= 1
+        and wave_width > 1
+    )
+
+    af2_metric = (
+        "ipSAE"
+        if str(rank_by or "").strip() in ("ipSAE", "Average_ipSAE")
+        else "i_pTM"
+    )
+
+    def _build(
+        *,
+        screen_all: bool,
+        screen_first: bool,
+        metric: str | None,
+        pool_active: bool,
+        pool_cap: int,
+        reason: str,
+    ) -> MpnnSelectionPolicy:
+        return MpnnSelectionPolicy(
+            screen_all_mpnn=screen_all,
+            screen_all_first=screen_first,
+            af2_rank_metric=metric,
+            mol1_pool_active=pool_active,
+            mol1_pool_cap=pool_cap,
+            max_mpnn_sequences=max_mpnn,
+            num_seqs=num_seqs,
+            local_pass_limit=(pool_cap if pool_active else max_mpnn),
+            wide_pyro_waves=wide_pyro_waves,
+            reason=reason,
+        )
+
+    if not mol1_enabled:
+        eff_screen = bool(explicit_screen) if explicit_screen is not None else False
+        return _build(
+            screen_all=eff_screen,
+            screen_first=eff_screen,
+            metric=(af2_metric if eff_screen else None),
+            pool_active=False,
+            pool_cap=max_mpnn,
+            reason=(f"explicit_screen_all_{af2_metric}" if eff_screen else "stock_default"),
+        )
+
+    if pool_kind == "off":
+        eff_screen = bool(explicit_screen) if explicit_screen is not None else False
+        return _build(
+            screen_all=eff_screen,
+            screen_first=eff_screen,
+            metric=(af2_metric if eff_screen else None),
+            pool_active=False,
+            pool_cap=max_mpnn,
+            reason="mol1_pool_explicit_off",
+        )
+
+    if explicit_screen is False:
+        return _build(
+            screen_all=False,
+            screen_first=False,
+            metric=None,
+            pool_active=False,
+            pool_cap=max_mpnn,
+            reason="mol1_validate_only_no_screen_all",
+        )
+
+    explicit_expand = (pool_kind == "all") or (pool_kind == "cap" and pool_val is not None and pool_val > max_mpnn)
+    requested_cap = num_seqs if pool_kind in ("unset", "all") else int(pool_val or max_mpnn)
+    if requested_cap <= max_mpnn:
+        return _build(
+            screen_all=False,
+            screen_first=False,
+            metric=None,
+            pool_active=False,
+            pool_cap=max_mpnn,
+            reason=f"mol1_pool_eq_cap:{requested_cap}=={max_mpnn}",
+        )
+
+    non_expand_reason = None
+    if bypass_gates:
+        non_expand_reason = "benchmark_bypass_gates"
+    elif save_all:
+        non_expand_reason = "save_all_enabled"
+    elif not active_filters:
+        non_expand_reason = "no_active_filters"
+    elif num_seqs <= max_mpnn:
+        non_expand_reason = f"num_seqs_le_cap:{num_seqs}<={max_mpnn}"
+
+    if non_expand_reason is not None:
+        if explicit_expand:
+            raise ValueError(
+                f"Cannot expand Mol-1 per-backbone pool ({non_expand_reason}); "
+                "omit --mol1-pool (or set max_mpnn_sequences=num_seqs) for diagnostic runs."
+            )
+        return _build(
+            screen_all=False,
+            screen_first=False,
+            metric=None,
+            pool_active=False,
+            pool_cap=max_mpnn,
+            reason=f"mol1_validate_only_{non_expand_reason}",
+        )
+
+    is_exhaustive = requested_cap >= num_seqs
+    return _build(
+        screen_all=True,
+        screen_first=(not is_exhaustive),
+        metric=(None if is_exhaustive else af2_metric),
+        pool_active=True,
+        pool_cap=requested_cap,
+        reason=("mol1_pool_all" if is_exhaustive else f"mol1_pool_cap_{requested_cap}"),
+    )

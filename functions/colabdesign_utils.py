@@ -62,18 +62,12 @@ def save_design_animation(af_model, output_path):
         plt.close('all')
 
 def _target_pdb_key(starting_pdb):
-    """Return a stable content-addressed cache key for a PDB path or inline PDB text."""
+    """Return a fast stat-based cache key for a PDB path, or inline PDB text verbatim."""
     starting_pdb = os.fspath(starting_pdb)
     if "\n" not in starting_pdb:
-        stat = os.stat(starting_pdb)
-        h = hashlib.sha256()
-        with open(starting_pdb, "rb") as fh:
-            while True:
-                chunk = fh.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
-        return (os.path.realpath(starting_pdb), stat.st_size, stat.st_mtime_ns, h.hexdigest())
+        from .contracts import file_stat_key
+
+        return file_stat_key(starting_pdb)
     return starting_pdb
 
 
@@ -1868,9 +1862,49 @@ def _observe_method_durations(obj, method_name, out_list):
             delattr(obj, method_name)
 
 
+@contextlib.contextmanager
+def _early_exit_step_hook_context(af_model, controller):
+    """Install pipeline-safe early-exit hook (works with both fast_design and stock ColabDesign)."""
+    if controller is None or (not controller.policy.active) or (not controller.policy.enforcing):
+        yield
+        return
+
+    prev_hook = getattr(af_model, "_fbc_early_exit_hook", None)
+    af_model._fbc_early_exit_hook = controller
+    use_fallback_step_wrap = not bool(getattr(af_model.design, "_fbc_async_design", False))
+    had_own_step = False
+    orig_step = None
+    if use_fallback_step_wrap:
+        had_own_step = "step" in getattr(af_model, "__dict__", {})
+        orig_step = af_model.__dict__["step"] if had_own_step else getattr(af_model, "step")
+
+        def _ee_wrapped_step(*args, **kwargs):
+            res = orig_step(*args, **kwargs)
+            cur_step = len(getattr(af_model, "_tmp", {}).get("log", ()))
+            if controller.wants_checkpoint(cur_step):
+                controller.check_step(af_model, cur_step)
+            return res
+
+        af_model.step = _ee_wrapped_step
+    try:
+        yield
+    finally:
+        if prev_hook is None:
+            if "_fbc_early_exit_hook" in getattr(af_model, "__dict__", {}):
+                delattr(af_model, "_fbc_early_exit_hook")
+        else:
+            af_model._fbc_early_exit_hook = prev_hook
+        if use_fallback_step_wrap:
+            if had_own_step:
+                af_model.step = orig_step
+            elif "step" in getattr(af_model, "__dict__", {}):
+                delattr(af_model, "step")
+
+
 # hallucinate a binder
-def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residues, length, seed, helicity_value, design_models, advanced_settings, design_paths, failure_csv, runtime=None, telemetry=None, bg_compiler=None):
+def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residues, length, seed, helicity_value, design_models, advanced_settings, design_paths, failure_csv, runtime=None, telemetry=None, bg_compiler=None, early_exit_controller=None):
     from . import runtime_lifecycle
+    from .early_exit import EarlyExitTriggered
     cdu_mod = sys.modules.get(__name__)
     model_pdb_path = os.path.join(design_paths["Trajectory"], design_name+".pdb")
     bypass_gates = os.environ.get("FREEBINDCRAFT_BENCH_BYPASS_DESIGN_GATES", "").strip() == "1"
@@ -1904,6 +1938,8 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
     greedy_tries = math.ceil(length * (advanced_settings["greedy_percentage"] / 100))
     early_stage_failed = False
     natural_exit_gate = None
+    stock_s1_failed = False
+    _ee_ctrl = early_exit_controller if (early_exit_controller is not None and not bypass_gates) else None
 
     ### start design algorithm based on selection
     if advanced_settings["design_algorithm"] == '2stage':
@@ -1924,12 +1960,19 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
         # 3 stage design using logits, softmax, and one hot encoding
         t_alg = time.monotonic()
         s1_durs = [] if telemetry is not None else None
-        with (
-            _observe_method_durations(af_model, "step", s1_durs),
-            runtime_lifecycle.step1_gate_context(af_model, bg_compiler, cdu_mod=cdu_mod),
-        ):
-            af_model.design_3stage(soft_iters=advanced_settings["soft_iterations"], temp_iters=advanced_settings["temporary_iterations"], hard_iters=advanced_settings["hard_iterations"], 
-                                    num_models=1, models=design_models, sample_models=advanced_settings["sample_models"], save_best=True)
+        try:
+            with (
+                _observe_method_durations(af_model, "step", s1_durs),
+                _early_exit_step_hook_context(af_model, _ee_ctrl),
+                runtime_lifecycle.step1_gate_context(af_model, bg_compiler, cdu_mod=cdu_mod),
+            ):
+                af_model.design_3stage(soft_iters=advanced_settings["soft_iterations"], temp_iters=advanced_settings["temporary_iterations"], hard_iters=advanced_settings["hard_iterations"], 
+                                        num_models=1, models=design_models, sample_models=advanced_settings["sample_models"], save_best=True)
+        except EarlyExitTriggered as _ee_exc:
+            early_stage_failed = True
+            natural_exit_gate = _ee_exc.gate_name
+            update_failures(failure_csv, 'Trajectory_early_exit')
+            print(f"[EarlyExit] {_ee_exc}")
         if telemetry is not None:
             telemetry.add_sub("af2_design_alg_s", time.monotonic() - t_alg)
             telemetry.record_step_durations("s1", s1_durs or [])
@@ -1961,11 +2004,20 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
         t_logits = time.time()
         t_s1a_mono = time.monotonic()
         s1_durs = [] if telemetry is not None else None
-        with (
-            _observe_method_durations(af_model, "step", s1_durs),
-            runtime_lifecycle.step1_gate_context(af_model, bg_compiler, cdu_mod=cdu_mod),
-        ):
-            af_model.design_logits(iters=50, e_soft=0.9, models=design_models, num_models=1, sample_models=advanced_settings["sample_models"], save_best=True)
+        _ee_aborted_4s = False
+        try:
+            with (
+                _observe_method_durations(af_model, "step", s1_durs),
+                _early_exit_step_hook_context(af_model, _ee_ctrl),
+                runtime_lifecycle.step1_gate_context(af_model, bg_compiler, cdu_mod=cdu_mod),
+            ):
+                af_model.design_logits(iters=50, e_soft=0.9, models=design_models, num_models=1, sample_models=advanced_settings["sample_models"], save_best=True)
+        except EarlyExitTriggered as _ee_exc:
+            _ee_aborted_4s = True
+            early_stage_failed = True
+            natural_exit_gate = _ee_exc.gate_name
+            update_failures(failure_csv, 'Trajectory_early_exit')
+            print(f"[EarlyExit] {_ee_exc}")
         if telemetry is not None:
             telemetry.add_sub("af2_s1a_logits50_s", time.monotonic() - t_s1a_mono)
             telemetry.record_step_durations("s1", s1_durs or [])
@@ -1973,18 +2025,21 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
 
         # determine pLDDT of best iteration according to lowest 'loss' value
         initial_plddt = get_best_plddt(af_model, length)
-        s1_passed = bool(initial_plddt > 0.65)
-        if (not s1_passed) and natural_exit_gate is None:
-            natural_exit_gate = "S1_50"
+        s1_passed = (not _ee_aborted_4s) and bool(initial_plddt > 0.65)
+        if (not _ee_aborted_4s) and (not s1_passed):
+            stock_s1_failed = True
+            if natural_exit_gate is None:
+                natural_exit_gate = "S1_50"
 
         # if best iteration has high enough confidence (or benchmark gate bypass enabled) then continue
-        if s1_passed or bypass_gates:
+        if (not _ee_aborted_4s) and (s1_passed or bypass_gates):
             if s1_passed:
                 print("Initial trajectory pLDDT good, continuing: "+str(initial_plddt))
             else:
                 print(f"[BENCH] Bypassing Stage 1 pLDDT gate ({initial_plddt} <= 0.65)")
             soft_iterations = advanced_settings["soft_iterations"]
             temporary_iterations = advanced_settings["temporary_iterations"]
+            beta_detected_flag = False
             if advanced_settings["optimise_beta"]:
                 # temporarily dump model to a hidden scratch PDB to assess secondary structure
                 # so an abrupt kill cannot leave a fake canonical trajectory PDB on disk
@@ -2013,6 +2068,7 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
 
                 # if beta sheeted trajectory is detected then choose to optimise
                 if float(beta) > 15:
+                    beta_detected_flag = True
                     soft_iterations += advanced_settings["optimise_beta_extra_soft"]
                     temporary_iterations += advanced_settings["optimise_beta_extra_temp"]
                     af_model.set_opt(num_recycles=advanced_settings["optimise_beta_recycles_design"])
@@ -2020,97 +2076,132 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
                         telemetry.beta_optimised = True
                     print("Beta sheeted trajectory detected, optimising settings")
 
-            # how many logit iterations left
-            logits_iter = soft_iterations - 50
-            if logits_iter > 0:
-                print("Stage 1: Additional Logits Optimisation")
-                af_model.clear_best()
-                t_logits2 = time.time()
-                t_s1b_mono = time.monotonic()
-                af_model.design_logits(iters=logits_iter, e_soft=1, models=design_models, num_models=1, sample_models=advanced_settings["sample_models"],
-                                    ramp_recycles=False, save_best=True)
-                if telemetry is not None:
-                    telemetry.add_sub("af2_s1b_logits_s", time.monotonic() - t_s1b_mono)
-                vprint(f"[AF2] Additional logits in {time.time()-t_logits2:.2f}s")
-                af_model._tmp["seq_logits"] = af_model.aux["seq"]["logits"]
-                logit_plddt = get_best_plddt(af_model, length)
-                print("Optimised logit trajectory pLDDT: "+str(logit_plddt))
-            else:
-                logit_plddt = initial_plddt
+            if _ee_ctrl is not None:
+                _ee_ctrl.set_beta_detected(beta_detected_flag)
+                try:
+                    _ee_ctrl.check_step(af_model, 50, force_allow_step50=True)
+                except EarlyExitTriggered as _ee_exc:
+                    _ee_aborted_4s = True
+                    early_stage_failed = True
+                    natural_exit_gate = _ee_exc.gate_name
+                    update_failures(failure_csv, 'Trajectory_early_exit')
+                    print(f"[EarlyExit] {_ee_exc}")
 
-            # perform softmax trajectory design
-            if temporary_iterations > 0:
-                print("Stage 2: Softmax Optimisation")
-                af_model.clear_best()
-                t_soft = time.time()
-                t_s2_mono = time.monotonic()
-                af_model.design_soft(temporary_iterations, e_temp=1e-2, models=design_models, num_models=1,
-                                    sample_models=advanced_settings["sample_models"], ramp_recycles=False, save_best=True)
-                if telemetry is not None:
-                    telemetry.add_sub("af2_s2_soft_s", time.monotonic() - t_s2_mono)
-                vprint(f"[AF2] Softmax stage in {time.time()-t_soft:.2f}s")
-                softmax_plddt = get_best_plddt(af_model, length)
-            else:
-                softmax_plddt = logit_plddt
-
-            s2_passed = bool(softmax_plddt > 0.65)
-            if (not s2_passed) and natural_exit_gate is None:
-                natural_exit_gate = "S2_120"
-
-            # perform one hot encoding
-            if s2_passed or bypass_gates:
-                if s2_passed:
-                    print("Softmax trajectory pLDDT good, continuing: "+str(softmax_plddt))
-                else:
-                    print(f"[BENCH] Bypassing Stage 2 pLDDT gate ({softmax_plddt} <= 0.65)")
-                if advanced_settings["hard_iterations"] > 0:
+            if not _ee_aborted_4s:
+                # how many logit iterations left
+                logits_iter = soft_iterations - 50
+                if logits_iter > 0:
+                    print("Stage 1: Additional Logits Optimisation")
                     af_model.clear_best()
-                    print("Stage 3: One-hot Optimisation")
-                    t_hard = time.time()
-                    t_s3_mono = time.monotonic()
-                    af_model.design_hard(advanced_settings["hard_iterations"], temp=1e-2, models=design_models, num_models=1,
-                                    sample_models=advanced_settings["sample_models"], dropout=False, ramp_recycles=False, save_best=True)
+                    t_logits2 = time.time()
+                    t_s1b_mono = time.monotonic()
+                    try:
+                        with _early_exit_step_hook_context(af_model, _ee_ctrl):
+                            af_model.design_logits(iters=logits_iter, e_soft=1, models=design_models, num_models=1, sample_models=advanced_settings["sample_models"],
+                                                ramp_recycles=False, save_best=True)
+                        # Idempotent stage-boundary check at Step 75 (for safe/balanced when logits_iter == 25)
+                        if _ee_ctrl is not None and len(getattr(af_model, "_tmp", {}).get("log", ())) >= 75:
+                            _ee_ctrl.check_step(af_model, 75)
+                    except EarlyExitTriggered as _ee_exc:
+                        _ee_aborted_4s = True
+                        early_stage_failed = True
+                        natural_exit_gate = _ee_exc.gate_name
+                        update_failures(failure_csv, 'Trajectory_early_exit')
+                        print(f"[EarlyExit] {_ee_exc}")
                     if telemetry is not None:
-                        telemetry.add_sub("af2_s3_hard_s", time.monotonic() - t_s3_mono)
-                    vprint(f"[AF2] One-hot stage in {time.time()-t_hard:.2f}s")
-                    onehot_plddt = get_best_plddt(af_model, length)
+                        telemetry.add_sub("af2_s1b_logits_s", time.monotonic() - t_s1b_mono)
+                    vprint(f"[AF2] Additional logits in {time.time()-t_logits2:.2f}s")
+                    if not _ee_aborted_4s:
+                        af_model._tmp["seq_logits"] = af_model.aux["seq"]["logits"]
+                        logit_plddt = get_best_plddt(af_model, length)
+                        print("Optimised logit trajectory pLDDT: "+str(logit_plddt))
                 else:
-                    onehot_plddt = softmax_plddt
+                    logit_plddt = initial_plddt
 
-                s3_passed = bool(onehot_plddt > 0.65)
-                if (not s3_passed) and natural_exit_gate is None:
-                    natural_exit_gate = "S3_125"
+            if not _ee_aborted_4s:
+                # perform softmax trajectory design
+                if temporary_iterations > 0:
+                    print("Stage 2: Softmax Optimisation")
+                    af_model.clear_best()
+                    t_soft = time.time()
+                    t_s2_mono = time.monotonic()
+                    try:
+                        with _early_exit_step_hook_context(af_model, _ee_ctrl):
+                            af_model.design_soft(temporary_iterations, e_temp=1e-2, models=design_models, num_models=1,
+                                                sample_models=advanced_settings["sample_models"], ramp_recycles=False, save_best=True)
+                    except EarlyExitTriggered as _ee_exc:
+                        _ee_aborted_4s = True
+                        early_stage_failed = True
+                        natural_exit_gate = _ee_exc.gate_name
+                        update_failures(failure_csv, 'Trajectory_early_exit')
+                        print(f"[EarlyExit] {_ee_exc}")
+                    if telemetry is not None:
+                        telemetry.add_sub("af2_s2_soft_s", time.monotonic() - t_s2_mono)
+                    vprint(f"[AF2] Softmax stage in {time.time()-t_soft:.2f}s")
+                    if not _ee_aborted_4s:
+                        softmax_plddt = get_best_plddt(af_model, length)
+                else:
+                    softmax_plddt = logit_plddt
 
-                if s3_passed or bypass_gates:
-                    # perform greedy mutation optimisation
-                    if s3_passed:
-                        print("One-hot trajectory pLDDT good, continuing: "+str(onehot_plddt))
+            if not _ee_aborted_4s:
+                s2_passed = bool(softmax_plddt > 0.65)
+                if (not s2_passed) and natural_exit_gate is None:
+                    natural_exit_gate = "S2_120"
+
+                # perform one hot encoding
+                if s2_passed or bypass_gates:
+                    if s2_passed:
+                        print("Softmax trajectory pLDDT good, continuing: "+str(softmax_plddt))
                     else:
-                        print(f"[BENCH] Bypassing Stage 3 pLDDT gate ({onehot_plddt} <= 0.65)")
-                    if advanced_settings["greedy_iterations"] > 0:
-                        print("Stage 4: PSSM Semigreedy Optimisation")
-                        t_pssm = time.time()
-                        t_s4_mono = time.monotonic()
-                        s4_durs = [] if telemetry is not None else None
-                        with _observe_method_durations(af_model, "predict", s4_durs):
-                            af_model.design_pssm_semigreedy(soft_iters=0, hard_iters=advanced_settings["greedy_iterations"], tries=greedy_tries, models=design_models, 
-                                                            num_models=1, sample_models=advanced_settings["sample_models"], ramp_models=False, save_best=True)
+                        print(f"[BENCH] Bypassing Stage 2 pLDDT gate ({softmax_plddt} <= 0.65)")
+                    if advanced_settings["hard_iterations"] > 0:
+                        af_model.clear_best()
+                        print("Stage 3: One-hot Optimisation")
+                        t_hard = time.time()
+                        t_s3_mono = time.monotonic()
+                        af_model.design_hard(advanced_settings["hard_iterations"], temp=1e-2, models=design_models, num_models=1,
+                                        sample_models=advanced_settings["sample_models"], dropout=False, ramp_recycles=False, save_best=True)
                         if telemetry is not None:
-                            telemetry.add_sub("af2_s4_greedy_s", time.monotonic() - t_s4_mono)
-                            telemetry.record_step_durations("s4", s4_durs or [])
-                        vprint(f"[AF2] PSSM semigreedy in {time.time()-t_pssm:.2f}s")
+                            telemetry.add_sub("af2_s3_hard_s", time.monotonic() - t_s3_mono)
+                        vprint(f"[AF2] One-hot stage in {time.time()-t_hard:.2f}s")
+                        onehot_plddt = get_best_plddt(af_model, length)
+                    else:
+                        onehot_plddt = softmax_plddt
+
+                    s3_passed = bool(onehot_plddt > 0.65)
+                    if (not s3_passed) and natural_exit_gate is None:
+                        natural_exit_gate = "S3_125"
+
+                    if s3_passed or bypass_gates:
+                        # perform greedy mutation optimisation
+                        if s3_passed:
+                            print("One-hot trajectory pLDDT good, continuing: "+str(onehot_plddt))
+                        else:
+                            print(f"[BENCH] Bypassing Stage 3 pLDDT gate ({onehot_plddt} <= 0.65)")
+                        if advanced_settings["greedy_iterations"] > 0:
+                            print("Stage 4: PSSM Semigreedy Optimisation")
+                            t_pssm = time.time()
+                            t_s4_mono = time.monotonic()
+                            s4_durs = [] if telemetry is not None else None
+                            with _observe_method_durations(af_model, "predict", s4_durs):
+                                af_model.design_pssm_semigreedy(soft_iters=0, hard_iters=advanced_settings["greedy_iterations"], tries=greedy_tries, models=design_models, 
+                                                                num_models=1, sample_models=advanced_settings["sample_models"], ramp_models=False, save_best=True)
+                            if telemetry is not None:
+                                telemetry.add_sub("af2_s4_greedy_s", time.monotonic() - t_s4_mono)
+                                telemetry.record_step_durations("s4", s4_durs or [])
+                            vprint(f"[AF2] PSSM semigreedy in {time.time()-t_pssm:.2f}s")
+
+                    else:
+                        early_stage_failed = True
+                        update_failures(failure_csv, 'Trajectory_one-hot_pLDDT')
+                        print("One-hot trajectory pLDDT too low to continue: "+str(onehot_plddt))
 
                 else:
                     early_stage_failed = True
-                    update_failures(failure_csv, 'Trajectory_one-hot_pLDDT')
-                    print("One-hot trajectory pLDDT too low to continue: "+str(onehot_plddt))
+                    update_failures(failure_csv, 'Trajectory_softmax_pLDDT')
+                    print("Softmax trajectory pLDDT too low to continue: "+str(softmax_plddt))
 
-            else:
-                early_stage_failed = True
-                update_failures(failure_csv, 'Trajectory_softmax_pLDDT')
-                print("Softmax trajectory pLDDT too low to continue: "+str(softmax_plddt))
-
-        else:
+        elif not _ee_aborted_4s:
             early_stage_failed = True
             update_failures(failure_csv, 'Trajectory_logits_pLDDT')
             print("Initial trajectory pLDDT too low to continue: "+str(initial_plddt))
@@ -2234,10 +2325,21 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
         if isinstance(best_log, dict):
             best_log["ipSAE"] = None
 
+    if isinstance(af_model.aux.get("log"), dict):
+        af_model.aux["log"]["exit_gate"] = exit_gate
+
+    if _ee_ctrl is not None and _ee_ctrl.policy.mode == "shadow":
+        _ee_ctrl.evaluate_shadow_from_log(
+            getattr(af_model, "_tmp", {}).get("log", []),
+            stock_s1_failed=stock_s1_failed,
+        )
+
     if telemetry is not None:
         telemetry.add_sub("traj_post_io_s", time.monotonic() - t_post_mono)
         telemetry.exit_gate = exit_gate
         telemetry.natural_exit_gate = natural_exit_gate or "FULL"
+        if _ee_ctrl is not None:
+            telemetry.early_exit = _ee_ctrl.summary_dict()
 
     return af_model
 
@@ -2250,7 +2352,26 @@ def _bind_trajectory_validation_key(prediction_model, seed, mpnn_design_name, ro
 
 
 # run prediction for binder with masked template target
-def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, target_pdb, chain, length, trajectory_pdb, prediction_models, advanced_settings, filters, design_paths, failure_csv, seed=None, use_pyrosetta=True, backend=None, telemetry=None, relax_backend=None):
+def relax_binder_complex(mpnn_design_name, prediction_models, design_paths, *, use_pyrosetta=True, backend=None, telemetry=None, relax_backend=None):
+    """Relax all saved AF2 complex models for a single AF2-passing MPNN candidate."""
+    relax_pairs = [
+        (
+            os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb"),
+            os.path.join(design_paths["MPNN/Relaxed"], f"{mpnn_design_name}_model{model_num+1}.pdb"),
+        )
+        for model_num in prediction_models
+    ]
+    t_rel = time.monotonic()
+    _relax_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": backend}
+    if relax_backend is not None:
+        _relax_kwargs["relax_backend"] = relax_backend
+    pr_relax_batch(relax_pairs, **_relax_kwargs)
+    if telemetry is not None:
+        telemetry.add_sub("mpnn_relax_s", time.monotonic() - t_rel)
+    return relax_pairs
+
+
+def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, target_pdb, chain, length, trajectory_pdb, prediction_models, advanced_settings, filters, design_paths, failure_csv, seed=None, use_pyrosetta=True, backend=None, telemetry=None, relax_backend=None, *, run_relax=True):
     prediction_stats = {}
 
     # clean sequence
@@ -2286,13 +2407,14 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
             # serializing PDBs or running calculate_ipsae so rejected candidates skip
             # discarded I/O and PAE postprocessing (unless save_all is explicitly enabled).
             prediction_metrics = copy_dict(prediction_model.aux["log"]) # contains plddt, ptm, i_ptm, pae, i_pae
+            _raw_iptm_val = float(prediction_metrics['i_ptm'])
             stats = {
                 'pLDDT': round(prediction_metrics['plddt'], 2), 
                 'pTM': round(prediction_metrics['ptm'], 2), 
                 'i_pTM': round(prediction_metrics['i_ptm'], 2), 
                 'pAE': round(prediction_metrics['pae'], 2), 
                 'i_pAE': round(prediction_metrics['i_pae'], 2),
-                'ipSAE': None
+                'ipSAE': None,
             }
             prediction_stats[model_num+1] = stats
 
@@ -2342,6 +2464,8 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
                 telemetry.counts["n_mpnn_m1_passed"] = telemetry.counts.get("n_mpnn_m1_passed", 0) + 1
 
             if pass_af2_filters or save_all:
+                if math.isfinite(_raw_iptm_val):
+                    stats['_raw_i_ptm'] = _raw_iptm_val
                 prediction_model.save_pdb(complex_pdb)
 
                 # Calculate ipSAE from full PAE matrix
@@ -2350,13 +2474,22 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
                     pae_matrix = np.array(prediction_model.aux["pae"])
                     target_len = prediction_model._target_len
                     binder_len = prediction_model._binder_len
-                    ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len)
+                    try:
+                        ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len, return_raw=True)
+                    except TypeError:
+                        ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len)
                     ipsae_score = ipsae_result['ipSAE']
+                    ipsae_raw_score = ipsae_result.get('ipSAE_raw', ipsae_score)
                 except Exception:
                     ipsae_score = None
+                    ipsae_raw_score = None
                 if telemetry is not None:
                     telemetry.add_sub("ipsae_val_s", time.monotonic() - t_ipsae)
                 stats['ipSAE'] = ipsae_score
+                if isinstance(ipsae_raw_score, (int, float, np.floating)) and not isinstance(ipsae_raw_score, bool):
+                    _raw_ipsae_val = float(ipsae_raw_score)
+                    if math.isfinite(_raw_ipsae_val):
+                        stats['_raw_ipSAE'] = _raw_ipsae_val
 
             if not pass_af2_filters:
                 break
@@ -2365,24 +2498,22 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
     if filter_failures:
         update_failures(failure_csv, filter_failures)
 
-    # AF2 filters passed, continuing with relaxation
+    # AF2 filters passed; optionally run relaxation inline (default True for direct callers).
+    # Nest ``if run_relax`` INSIDE ``if pass_af2_filters`` so screen-only passes never enter
+    # the ``elif not save_all`` failure cleanup branch.
     if pass_af2_filters:
         if telemetry is not None:
             telemetry.counts["n_mpnn_af2_passed"] = telemetry.counts.get("n_mpnn_af2_passed", 0) + 1
-        relax_pairs = [
-            (
-                os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb"),
-                os.path.join(design_paths["MPNN/Relaxed"], f"{mpnn_design_name}_model{model_num+1}.pdb"),
+        if run_relax:
+            relax_binder_complex(
+                mpnn_design_name,
+                prediction_models,
+                design_paths,
+                use_pyrosetta=use_pyrosetta,
+                backend=backend,
+                telemetry=telemetry,
+                relax_backend=relax_backend,
             )
-            for model_num in prediction_models
-        ]
-        t_rel = time.monotonic()
-        _relax_kwargs = {"use_pyrosetta": use_pyrosetta, "backend": backend}
-        if relax_backend is not None:
-            _relax_kwargs["relax_backend"] = relax_backend
-        pr_relax_batch(relax_pairs, **_relax_kwargs)
-        if telemetry is not None:
-            telemetry.add_sub("mpnn_relax_s", time.monotonic() - t_rel)
     elif not save_all:
         for model_num in prediction_models:
             complex_pdb = os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb")
@@ -2479,27 +2610,34 @@ def _construct_mpnn_model_isolated(*, backbone_noise, model_name, weights):
             random.setstate(py_state)
 
 
-def _reset_mpnn_seed_isolated(mpnn_model):
-    """Refresh MPNN JAX PRNG key via private OS entropy without mutating global RNG."""
-    explicit_seed = int(secrets.randbits(31))
+def _reset_mpnn_seed_isolated(mpnn_model, explicit_seed=None):
+    """Refresh MPNN JAX PRNG key without mutating global RNG."""
+    if explicit_seed is None:
+        seed_val = int(secrets.randbits(31))
+    else:
+        seed_val = int(explicit_seed) & 0x7FFFFFFF
     # Stock ColabDesign mk_mpnn_model.set_seed(seed) calls np.random.seed(seed) globally
     # before setting self.key = Key(seed=seed).get; update self.key directly when unmodified
     # so concurrent threads never observe global NumPy/Python RNG mutations.
     if getattr(type(mpnn_model), "set_seed", None) is mk_mpnn_model.set_seed:
-        mpnn_model.key = Key(seed=explicit_seed).get
+        mpnn_model.key = Key(seed=seed_val).get
         return
     with _MPNN_RNG_LOCK:
         np_state = np.random.get_state()
         py_state = random.getstate()
         try:
-            random.seed(secrets.randbits(64))
-            mpnn_model.set_seed(None)
+            if explicit_seed is None:
+                random.seed(secrets.randbits(64))
+                mpnn_model.set_seed(None)
+            else:
+                random.seed(seed_val)
+                mpnn_model.set_seed(seed_val)
         finally:
             np.random.set_state(np_state)
             random.setstate(py_state)
 
 
-def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residues, advanced_settings, *, clear_gpu_memory=False):
+def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residues, advanced_settings, *, clear_gpu_memory=False, mpnn_seed=None):
     from . import runtime_lifecycle
     cdu_mod = sys.modules.get(__name__)
     if clear_gpu_memory:
@@ -2509,6 +2647,8 @@ def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residue
             model_name=advanced_settings["model_path"],
             weights=advanced_settings["mpnn_weights"],
         )
+        if mpnn_seed is not None:
+            _reset_mpnn_seed_isolated(mpnn_model, explicit_seed=mpnn_seed)
     else:
         cache_key = (
             float(advanced_settings["backbone_noise"]),
@@ -2528,8 +2668,10 @@ def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residue
                     weights=advanced_settings["mpnn_weights"],
                 )
                 _MPNN_MODEL_CACHE[cache_key] = mpnn_model
+                if mpnn_seed is not None:
+                    _reset_mpnn_seed_isolated(mpnn_model, explicit_seed=mpnn_seed)
             else:
-                _reset_mpnn_seed_isolated(mpnn_model)
+                _reset_mpnn_seed_isolated(mpnn_model, explicit_seed=mpnn_seed)
 
     # check whether keep the interface generated by the trajectory or whether to redesign with MPNN
     design_chains = 'A,' + binder_chain

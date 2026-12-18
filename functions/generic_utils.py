@@ -395,6 +395,8 @@ def calculate_averages(statistics, handle_aa=False):
                                     aa_sums[aa] = aa_sums.get(aa, 0.0) + fval
                     continue
 
+                if str(stat).startswith("_"):
+                    continue
                 sums.setdefault(stat, 0.0)
                 counts.setdefault(stat, 0)
                 if (
@@ -463,10 +465,23 @@ def check_filters(mpnn_data, design_labels, filters):
                     if value > threshold:
                         unmet_conditions.append(f"{label}_{aa}")
         else:
-            # if no threshold or honest unavailable None/empty string, skip
+            # if no threshold or honest unavailable None/empty string, skip —
+            # EXCEPT when an Average_<metric> is None solely because every observed
+            # per-model value was non-finite (NaN/Inf), which must fail the filter.
             threshold = conditions["threshold"]
             value = mpnn_dict.get(label)
-            if value is None or threshold is None or (isinstance(value, str) and not value.strip()):
+            if threshold is None:
+                continue
+            if value is None or (isinstance(value, str) and not value.strip()):
+                if label.startswith("Average_"):
+                    _metric_suffix = label[len("Average_"):]
+                    _saw_nonfinite = any(
+                        isinstance(mpnn_dict.get(f"{_m}_{_metric_suffix}"), (float, np.floating))
+                        and not math.isfinite(float(mpnn_dict.get(f"{_m}_{_metric_suffix}")))
+                        for _m in range(1, 6)
+                    )
+                    if _saw_nonfinite:
+                        unmet_conditions.append(label)
                 continue
             if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
                 unmet_conditions.append(label)

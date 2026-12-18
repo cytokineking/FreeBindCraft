@@ -750,55 +750,16 @@ class TestW3PallasLayerNorm(unittest.TestCase):
                 x_sds, s_sds, o_sds, expected_kernels=2, expected_stores=[3, 1],
             )
 
-    def test_disk_cache_shape_marker_tracks_layernorm_mode(self):
-        """Disk-cache readiness marker tracks role-specific Pallas LN mode & scope without returning None on probe error."""
-        with tempfile.TemporaryDirectory() as tmpdir, \
-             patch.object(cuda_utils, "_is_cuda_backend", return_value=True), \
+    def test_layernorm_mode_and_scope_resolution(self):
+        """Role-specific Pallas LN mode & scope resolution differentiates val vs design vs stock."""
+        with patch.object(cuda_utils, "_is_cuda_backend", return_value=True), \
              patch.object(cuda_utils, "_is_cuda_device_eligible_for_pallas_ln", return_value=True):
-            cdu = SimpleNamespace(
-                jax=SimpleNamespace(
-                    default_backend=lambda: "gpu",
-                    __version__="0.11.2",
-                    devices=lambda: [SimpleNamespace(device_kind="NVIDIA RTX PRO 6000", compute_capability="12.0")],
-                    config=SimpleNamespace(jax_threefry_gpu_kernel_lowering=True),
-                )
-            )
-            m_grad_pallas = runtime_lifecycle.disk_cache_shape_marker_path(
-                ("design", 146), cache_dir=tmpdir, env={}, cdu_mod=cdu
-            )
-            m_grad_pallas_explicit = runtime_lifecycle.disk_cache_shape_marker_path(
-                ("design", 146), cache_dir=tmpdir, env={"FREEBINDCRAFT_CUDA_FUSED_LN": "1", "FREEBINDCRAFT_CUDA_LN_SCOPE": "val"}, cdu_mod=cdu
-            )
-            m_grad_scope_all = runtime_lifecycle.disk_cache_shape_marker_path(
-                ("design", 146), cache_dir=tmpdir, env={"FREEBINDCRAFT_CUDA_LN_SCOPE": "all"}, cdu_mod=cdu
-            )
-            m_grad_stock = runtime_lifecycle.disk_cache_shape_marker_path(
-                ("design", 146), cache_dir=tmpdir, env={"FREEBINDCRAFT_CUDA_FUSED_LN": "0"}, cdu_mod=cdu
-            )
-            m_val_pallas = runtime_lifecycle.disk_cache_shape_marker_path(
-                ("val", 146), cache_dir=tmpdir, env={}, cdu_mod=cdu
-            )
-            m_val_stock = runtime_lifecycle.disk_cache_shape_marker_path(
-                ("val", 146), cache_dir=tmpdir, env={"FREEBINDCRAFT_CUDA_FUSED_LN": "0"}, cdu_mod=cdu
-            )
-            self.assertIsNotNone(m_grad_pallas)
-            self.assertEqual(m_grad_pallas, m_grad_pallas_explicit)
-            self.assertNotEqual(m_grad_pallas, m_grad_scope_all)
-            self.assertNotEqual(m_grad_pallas, m_grad_stock)
-            self.assertNotEqual(m_val_pallas, m_val_stock)
-
-            # Safe fallback to 'stock' if LN mode resolution raises (NEVER disables markers by returning None!)
-            with patch.object(cuda_utils, "active_cuda_layernorm_mode", side_effect=RuntimeError("boom")):
-                m_fallback = runtime_lifecycle.disk_cache_shape_marker_path(
-                    ("design", 146), cache_dir=tmpdir, env={}, cdu_mod=cdu
-                )
-                self.assertIsNotNone(m_fallback)
-                self.assertEqual(
-                    m_fallback,
-                    runtime_lifecycle.disk_cache_shape_marker_path(
-                        ("design", 146), cache_dir=tmpdir, env={"FREEBINDCRAFT_CUDA_FUSED_LN": "0", "FREEBINDCRAFT_CUDA_LN_SCOPE": "off"}, cdu_mod=cdu
-                    ),
-                )
+            self.assertEqual(cuda_utils.active_cuda_layernorm_scope(env={}), "val")
+            self.assertEqual(cuda_utils.active_cuda_layernorm_scope(env={"FREEBINDCRAFT_CUDA_LN_SCOPE": "all"}), "all")
+            self.assertEqual(cuda_utils.active_cuda_layernorm_mode(env={}, is_cuda=True, role="val"), "pallas")
+            self.assertEqual(cuda_utils.active_cuda_layernorm_mode(env={"FREEBINDCRAFT_CUDA_FUSED_LN": "0"}, is_cuda=True, role="val"), "stock")
+            self.assertEqual(cuda_utils.active_cuda_layernorm_mode(env={}, is_cuda=True, role="design"), "stock")
+            self.assertEqual(cuda_utils.active_cuda_layernorm_mode(env={"FREEBINDCRAFT_CUDA_LN_SCOPE": "all"}, is_cuda=True, role="design"), "pallas")
 
 
 if __name__ == "__main__":

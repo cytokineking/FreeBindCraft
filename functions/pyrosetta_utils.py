@@ -429,6 +429,13 @@ def pr_relax(pdb_file, relaxed_pdb_path, use_pyrosetta=True, backend=None, *, re
 
 def _pr_relax_batch_with_scoring_backend(pairs, use_pyrosetta=True, backend=None):
     resolved_backend = resolve_scoring_backend(use_pyrosetta=use_pyrosetta, backend=backend)
+    if resolved_backend == "pyrosetta":
+        from . import pyrosetta_async
+
+        active_pyro_scope = pyrosetta_async.active_async_pyrosetta_scope()
+        if active_pyro_scope is not None and active_pyro_scope.accepts_submission():
+            active_pyro_scope.submit_relax(pairs)
+            return
     if resolved_backend == "tmol" and len(pairs) >= 2:
         tmol_utils.tmol_relax_batch_subprocess(pairs)
         return

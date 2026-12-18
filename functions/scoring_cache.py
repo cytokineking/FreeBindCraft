@@ -71,11 +71,15 @@ class ParsedPDB:
 
 
 def _pdb_stat_key(pdb_file) -> Tuple[str, int, int, int, int, int]:
-    """Return stat-based cache key for ``pdb_file`` (raises OSError if missing)."""
-    abs_path = os.path.abspath(os.fspath(pdb_file))
-    st = os.stat(abs_path)
+    """Return stat-based cache key for ``pdb_file`` (standalone-safe; raises OSError if missing)."""
+    if __package__:
+        from .contracts import file_stat_key
+
+        return file_stat_key(pdb_file)
+    real = os.path.realpath(os.fspath(pdb_file))
+    st = os.stat(real)
     return (
-        abs_path,
+        real,
         int(st.st_dev),
         int(st.st_ino),
         int(st.st_size),

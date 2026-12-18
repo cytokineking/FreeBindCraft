@@ -194,14 +194,27 @@ class TestMol1InlineHookAndCatchup(unittest.TestCase):
             self.assertEqual(summary2["attempted"], 0)
             self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 3)
 
-            # Mutating d1's accepted PDB invalidates ONLY d1's cache (Mol1_Accepted_SHA256)
+            # Mutating d1's accepted PDB pose updates RMSD/status locally from cached CIF (ZERO new GPU folds!)
             acc1 = run_dir / "Accepted" / "d1_model1.pdb"
-            acc1.write_text(acc1.read_text(encoding="utf-8") + "REMARK modified\n", encoding="utf-8")
+            t_seq = "ACDEFGHIKLMNPQRSTVWY"
+            b1_seq = "WYTPSQRNMLKIHGFEDCAK"
+            write_pdb(
+                acc1,
+                [
+                    ("A", t_seq, make_helix_coords(len(t_seq))),
+                    ("B", b1_seq, make_helix_coords(len(b1_seq), offset=(21.0, 5.0, 0.0))),  # shifted 6A -> pose_mismatch
+                ],
+            )
             summary3 = mol1_utils.run_mol1_catchup(
                 run_dir, config=cfg, starting_pdb=start_pdb, chains="A"
             )
-            self.assertEqual(summary3["attempted"], 1)
-            self.assertEqual(summary3["cached"], 2)
+            self.assertEqual(summary3["attempted"], 0)
+            self.assertEqual(summary3["cached"], 3)
+            self.assertEqual(summary3["re_gated"], 1)
+            self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 3)
+            scores3 = campaign_state.load_mol1_scores_by_design(run_dir)
+            self.assertEqual(scores3["d1"]["Mol1_Status"], "pose_mismatch")
+            self.assertEqual(scores3["d2"]["Mol1_Status"], "ok")
 
 
 class TestStandaloneRescorerAndOfflineFinalize(unittest.TestCase):
