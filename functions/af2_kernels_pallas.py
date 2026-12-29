@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Lane B1 validation-only cuEquivariance Triton ``TriangleMultiplication`` (``val_cueq``) seam.
 

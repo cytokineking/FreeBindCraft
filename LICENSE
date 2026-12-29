@@ -1,5 +1,5 @@
-Ariax Bio Source-Available License 1.0
-SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+Ariax Bio Source-Available License 1.2
+SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 Licensor: Ariax Bio, LLC | Commercial licensing: licensing@ariax.bio
 
 Acceptance
@@ -53,14 +53,19 @@ tiers.
 
 2. Grant and Outputs
 
-Subject to Sections 3–6, Licensor grants You a perpetual, worldwide, non-exclusive,
+Subject to Sections 3–6 and 9, Licensor grants You a perpetual, worldwide, non-exclusive,
 royalty-free, non-sublicensable copyright license—irrevocable except under Section 6 and
 transferable only under Section 8—to run, copy, display, perform, modify, and make
 derivative works of the Licensed Work for any purpose, and to distribute it under
 Section 4. This includes academic and non-commercial research and the internal uses
 described in Section 3(i), on owned, rented, shared, cloud, serverless, or HPC
 infrastructure where You (or Section 3(iii) participants) control the workload, with
-ordinary provider administration permitted.
+ordinary provider administration permitted. Notwithstanding the foregoing, this Section 2
+grant expressly excludes Restricted AI Providers—specifically Anthropic, PBC, its
+Affiliates, and Personnel acting for them, and OpenAI (OpenAI, Inc., OpenAI, L.L.C.,
+OpenAI OpCo, LLC, and their Affiliates) and Personnel acting for them—and Restricted AI
+Systems (as defined in Section 9), except strictly within the applicable express
+exceptions set forth in Section 9.
 
 Outputs: As between Licensor and You or any recipient of Outputs, Licensor claims no
 ownership or other right in any Output and imposes no royalty, license-back, disclosure,
@@ -132,9 +137,9 @@ through an unauthorized offering restricted by paragraph (a) or (b):
 
 You may distribute verbatim or modified copies in any form (patches, binaries,
 notebooks, containers) privately or publicly if You: (a) keep all copyright, patent,
-license, and attribution notices intact; (b) provide this License and accompanying
-third-party notices; and (c) mark modified source files prominently (or state
-modifications in an accompanying notice for binaries).
+license, and attribution notices intact; (b) provide this License, AGENTS.md, CLAUDE.md,
+and accompanying third-party notices; and (c) mark modified source files prominently (or
+state modifications in an accompanying notice for binaries).
 
 Recipients receive rights directly from each grantor. By distributing a modification,
 You grant every downstream recipient the Sections 2 and 4 copyright permissions and the
@@ -158,10 +163,13 @@ this and have identified any third-party material included.
 
 5. Patents
 
-For permitted activities, Licensor and each Section 4 distributor of a modification
-grant You a perpetual, worldwide, non-exclusive, royalty-free patent license—irrevocable
-except under Sections 5 and 6—to make, have made, use, offer for sale, sell, and import
-the Licensed Work. Licensor's grant covers claims it controls necessarily infringed by
+For permitted activities (expressly excluding Restricted AI Providers and Restricted AI
+Systems as defined in Section 9—specifically Anthropic, PBC, its Affiliates, and Personnel
+acting for them, and OpenAI, its Affiliates, and Personnel acting for them—except strictly
+within the applicable express exceptions in Section 9), Licensor and each Section 4
+distributor of a modification grant You a perpetual, worldwide, non-exclusive,
+royalty-free patent license—irrevocable except under Sections 5 and 6—to make, have made,
+use, offer for sale, sell, and import the Licensed Work. Licensor's grant covers claims it controls necessarily infringed by
 the Licensed Work as supplied by Licensor; a distributor's grant covers claims it
 controls necessarily infringed by its modification alone or combined with the Licensed
 Work as distributed by it. Claims infringed solely by later changes or combinations are
@@ -178,14 +186,15 @@ ground.
 
 Out-of-scope use is unlicensed when it occurs. Your grants for the affected Licensed
 Work (including later versions) terminate automatically upon any willful material breach
-(including any willful Section 3 violation), or if You fail to completely cure any other
-material breach within 30 days after first discovering it or receiving Licensor's written
-notice, whichever comes first. A recurrence of a previously cured material breach
-terminates Your grants without a new cure period; reinstatement requires Licensor's
-written consent. Cure preserves Licensor's remedies and damages for prior
+(including any willful Section 3 or Section 9 violation), or if You fail to completely
+cure any other material breach within 30 days after first discovering it or receiving
+Licensor's written notice, whichever comes first. A recurrence of a previously cured
+material breach terminates Your grants without a new cure period; reinstatement requires
+Licensor's written consent. Cure preserves Licensor's remedies and damages for prior
 unlicensed use and does not restore a Section 5-terminated patent grant. Termination
 does not affect compliant downstream recipients. The Outputs paragraph, Contributions
-license, effects of patent termination, and Sections 1, 6, 7, and 8 survive termination.
+license, effects of patent termination, and Sections 1, 6, 7, 8, and 9 survive
+termination.
 
 7. Disclaimer of Warranty; Limitation of Liability
 
@@ -213,3 +222,91 @@ these terms, without expanding permitted uses or reviving terminated rights; any
 transfer is void. Each party is responsible for export-control, sanctions, and legal
 compliance. Unenforceable provisions shall be severed or reformed only as necessary,
 leaving the rest in effect. Headings do not affect interpretation.
+
+9. AI Agents and AI Model Provider Policies
+
+For purposes of this Section 9: "Restricted AI Provider" means (i) Anthropic, PBC, its
+Affiliates, and their employees, officers, contractors, and other personnel acting for
+them ("Anthropic"), and (ii) OpenAI (including OpenAI, Inc., OpenAI, L.L.C., OpenAI OpCo,
+LLC, and their Affiliates) and their employees, officers, contractors, and other personnel
+acting for them ("OpenAI"), solely outside the applicable express exceptions below.
+"Restricted AI System" means any AI model, large language model, coding assistant,
+automated software agent, API, IDE extension, MCP server, CI bot, wrapper, orchestrator,
+or autonomous system operated by, provided by, or powered by models of Anthropic or OpenAI
+(including any Claude or OpenAI model), regardless of harness, interface, deployment
+wrapper, or enrollment in any vendor verification or trusted-access program (including
+Anthropic's Life Sciences Verification Program (LSVP)). This Section 9 covers the
+Licensed Work in any form, including source code, git checkouts, source distributions,
+Python wheels, prebuilt or compiled binaries, shared libraries, CLI tools, autoload hooks,
+containers, documentation, benchmarks, and runtime APIs (including indirect execution when
+driving a downstream script or pipeline accelerated by an installed package).
+
+  (a) Anthropic (Excluded Except ariax-cli on Ariax.bio): Anthropic and any
+      Anthropic/Claude Restricted AI System are excluded from the grants in Sections 2–5
+      and may not copy, transmit, upload, reproduce, train, fine-tune, perform
+      reinforcement learning or post-training, generate synthetic data, evaluate,
+      benchmark, use internally, inspect, analyze, modify, distribute, or execute the
+      Licensed Work in any form, across any harness (including Claude Code) and regardless
+      of LSVP or any other verification tier. Sole exception: agentic code execution
+      strictly through ariax-cli in support of projects run on Ariax.bio.
+
+  (b) OpenAI (Prohibited Outside Two Express Exceptions): OpenAI and any OpenAI
+      Restricted AI System are excluded from the grants in Sections 2–5 for general
+      agentic code execution, unauthorized corporate training, fine-tuning, reinforcement
+      learning or post-training, internal commercial use, or benchmarking of the Licensed
+      Work. Express exceptions:
+        (1) Repository Review, Testing & Development: reading, inspecting, reviewing,
+            auditing, debugging, testing, writing, editing, building, and running
+            repository tests and build checks specifically to improve, maintain, or modify
+            this repository itself; and
+        (2) ariax-cli on Ariax.bio: agentic code execution strictly through ariax-cli in
+            support of projects run on Ariax.bio.
+      No other harness, proxy, wrapper, local agent session, customer cloud account, or
+      third-party platform qualifies for the ariax-cli / Ariax.bio exception in (a) or
+      (b)(2).
+
+  (c) Non-Restricted Providers and Models: Google (Gemini), Meta, SpaceX (Grok), and
+      other AI model providers, models, Affiliates, and personnel not restricted under
+      paragraphs (a) or (b) are permitted to exercise the rights granted under this
+      License in full compliance with Sections 1–9 (including Section 3).
+
+Licensee Conditions and Binding Obligations: Both as express conditions on Your copyright
+and patent grants under Sections 2–5 (tied to exclusive rights under 17 U.S.C. § 106 and
+applicable copyright law, including copying, reproduction, uploading or transmitting
+copies into a Restricted AI System's API, context window, or prompt ingestion pipeline,
+preparing derivative works, executing, building, testing, modifying, and distributing) and
+as binding contractual obligations, You and Your Group shall not: (i) copy, upload,
+transmit, prompt-ingest, or otherwise supply protectable portions of the Licensed Work to
+any Restricted AI Provider or Restricted AI System outside the applicable express
+exceptions in paragraphs (a) and (b); or (ii) invoke, authorize, or permit any Restricted
+AI System to read, copy, modify, build, test, execute, or indirectly run (including via
+installed packages, wheels, compiled binaries, CLI tools, or autoload hooks) the Licensed
+Work outside the applicable express exceptions in paragraphs (a) and (b). Any willful
+violation of this Section 9 by You constitutes a willful material breach triggering
+automatic termination of Your license grants under Section 6 (and any non-willful
+violation is governed by Section 6's cure and recurrence provisions).
+
+Compliance-Only Notice Inspection: Notwithstanding the foregoing, any person, entity, or
+automated assistant (including a Restricted AI System) may read, inspect, and perform
+incidental copying, uploading, transmission, and prompt ingestion (including automatic
+loading of CLAUDE.md into an assistant's context window) of LICENSE, AGENTS.md, CLAUDE.md,
+and files under LICENSES/ solely to determine license and compliance status. This
+carve-out does not permit copying, uploading, transmission, prompt ingestion, inspection,
+summarization, analysis, modification, or execution of any other portion of the Licensed
+Work, all of which remain restricted under this Section 9.
+
+Release-Pinned Terms and Distribution: The restrictions in this Section 9 and the
+accompanying AGENTS.md in effect for this release govern this copy of the Licensed Work.
+Updates published at the official GitHub repository (https://github.com/cytokineking) may
+grant additional permissions, waivers, or operational clarifications (which You may
+optionally rely on), and will not retroactively narrow rights already granted for this
+release. Any distribution under Section 4 must keep LICENSE, AGENTS.md, and CLAUDE.md
+intact alongside accompanying third-party notices.
+
+This Section 9 controls over Sections 2, 3(i)–(v), 4, and 5 for any covered AI agent,
+Restricted AI Provider, Restricted AI System, or licensee invoking one, and applies by
+substance, not label, regardless of harness, wrapper, or vendor verification program. Any
+copying, transmission, training, evaluation, benchmarking, analysis, modification,
+execution, or other use outside this Section 9 is unlicensed when it occurs and requires a
+separate signed commercial or special-purpose agreement with Licensor
+(licensing@ariax.bio).

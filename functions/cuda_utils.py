@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Accelerated CUDA kernels and preparation helpers for JAX CUDA / ColabDesign.
 
@@ -66,14 +66,16 @@ import jax.numpy as jnp
 import numpy as np
 
 _NVIDIA_LIBS_PRELOADED = False
+_MIXED_CUDA_WARNED = False
 _CUEQ_SELFTEST_OK: bool | None = None
 _CUDNN_SELFTEST_OK: bool | None = None
 _CUDA_ACTIVE_FLASH_BACKEND: str | None = None
+_O2_CUDA_FLASH_BACKENDS: frozenset[str] = frozenset({"cueq_tri_attn", "ariax_formers"})
 _CUDA_UNCHUNKED_MAX_LEN: int = 384
 _CUDA_VAL_UNCHUNKED_MAX_LEN: int | None = None
 _CUDA_GRAD_UNCHUNKED_EXPLICIT: bool = False
 _CUDA_VAL_UNCHUNKED_EXPLICIT: bool = False
-_SELFTEST_SCHEMA_VERSION = "v3"
+_SELFTEST_SCHEMA_VERSION = "v4"
 _DEFAULT_XLA_CACHE_MAX_BYTES = 4 * 1024 ** 3  # 4 GiB bounded LRU (engages filelock)
 
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -96,12 +98,45 @@ def cuda_layernorm_val_context(active: bool = True):
         _CTX_CUDA_PALLAS_LN_VAL_ACTIVE.reset(tok)
 
 # Explicit dependency-ordered soname patterns (never globbing libnvblas or .alt variants)
-_EXPLICIT_NVIDIA_PRELOADS = (
-    ("nvjitlink", ("libnvJitLink.so.12",)),
-    ("cuda_nvrtc", ("libnvrtc-builtins.so.*", "libnvrtc.so.12")),
-    ("cuda_runtime", ("libcudart.so.12",)),
-    ("cublas", ("libcublasLt.so.12", "libcublas.so.12")),
+_EXPLICIT_NVIDIA_PRELOADS_BY_MAJOR: dict[int, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]] = {
+    13: (
+        (("cu13", "nvjitlink"), ("libnvJitLink.so.13",)),
+        (("cu13", "cuda_nvrtc"), ("libnvrtc-builtins.so.*", "libnvrtc.so.13")),
+        (("cu13", "cuda_runtime"), ("libcudart.so.13",)),
+        (("cu13", "cublas"), ("libcublasLt.so.13", "libcublas.so.13")),
+    ),
+    12: (
+        (("nvjitlink",), ("libnvJitLink.so.12",)),
+        (("cuda_nvrtc",), ("libnvrtc-builtins.so.*", "libnvrtc.so.12")),
+        (("cuda_runtime",), ("libcudart.so.12",)),
+        (("cublas",), ("libcublasLt.so.12", "libcublas.so.12")),
+    ),
+}
+# Backwards-compatible CUDA 12 preload table
+_EXPLICIT_NVIDIA_PRELOADS = tuple(
+    (subdirs[0], patterns) for subdirs, patterns in _EXPLICIT_NVIDIA_PRELOADS_BY_MAJOR[12]
 )
+
+_CUDA_MAJOR_PROBE_PKGS: dict[int, tuple[str, ...]] = {
+    13: (
+        "jax-cuda13-plugin",
+        "cuequivariance-ops-jax-cu13",
+        "cuequivariance-ops-cu13",
+        "nvidia-cuda-nvrtc-cu13",
+        "nvidia-cudnn-cu13",
+        "nvidia-cublas-cu13",
+        "nvidia-cuda-runtime-cu13",
+    ),
+    12: (
+        "jax-cuda12-plugin",
+        "cuequivariance-ops-jax-cu12",
+        "cuequivariance-ops-cu12",
+        "nvidia-cuda-nvrtc-cu12",
+        "nvidia-cudnn-cu12",
+        "nvidia-cublas-cu12",
+        "nvidia-cuda-runtime-cu12",
+    ),
+}
 
 
 def _env_disabled(name: str) -> bool:
@@ -207,17 +242,43 @@ def _is_positive_nvidia_cuda_device(device) -> bool:
     )
 
 
+def _target_cuda_device():
+    """Return the active positively verified NVIDIA CUDA device, respecting ``jax_default_device``."""
+    try:
+        default_dev = getattr(jax.config, "jax_default_device", None)
+        if default_dev is not None and _is_positive_nvidia_cuda_device(default_dev):
+            return default_dev
+    except Exception:
+        pass
+    if not _is_cuda_backend():
+        return None
+    for query in ("cuda", "gpu", None):
+        try:
+            devs = jax.devices() if query is None else jax.devices(query)
+        except Exception:
+            continue
+        for dev in devs or ():
+            if _is_positive_nvidia_cuda_device(dev):
+                return dev
+    return None
+
+
+def _active_cuda_device_key(device=None) -> str:
+    """Return stable identifier for the active CUDA device (used to key selftest caches)."""
+    try:
+        dev = device if device is not None else _target_cuda_device()
+        if dev is None:
+            return "cuda:none"
+        return f"{getattr(dev, 'device_kind', 'cuda')}:{getattr(dev, 'id', 0)}"
+    except Exception:
+        return "cuda:none"
+
+
 def _is_cuda_device_eligible_for_pallas_ln(device=None) -> bool:
     """Return True iff the actual executing CUDA device is a verified ``sm_80+`` NVIDIA GPU."""
     if not _is_cuda_backend():
         return False
-    target_dev = device
-    if target_dev is None:
-        try:
-            devices = jax.devices()
-            target_dev = devices[0] if devices else None
-        except Exception:
-            return False
+    target_dev = device if device is not None else _target_cuda_device()
     if not _is_positive_nvidia_cuda_device(target_dev):
         return False
     cc = _parse_device_compute_capability(target_dev)
@@ -225,14 +286,14 @@ def _is_cuda_device_eligible_for_pallas_ln(device=None) -> bool:
 
 
 def _cuda_compute_capability() -> tuple[int, int]:
-    """Return (major, minor) CUDA compute capability of device 0, or (0, 0) if unknown."""
+    """Return (major, minor) CUDA compute capability of the active CUDA device, or (0, 0) if unknown."""
     if not _is_cuda_backend():
         return (0, 0)
     try:
-        devices = jax.devices()
-        if not devices:
+        target_dev = _target_cuda_device()
+        if target_dev is None:
             return (0, 0)
-        return _parse_device_compute_capability(devices[0])
+        return _parse_device_compute_capability(target_dev)
     except Exception:
         pass
     return (0, 0)
@@ -243,6 +304,51 @@ def _pkg_version(pkg: str) -> str | None:
         return importlib.metadata.version(pkg)
     except Exception:
         return None
+
+
+def installed_cuda_major() -> int | None:
+    """Detect the active/installed CUDA major (12 or 13), preferring loaded JAX plugins.
+
+    Emits a single ``RuntimeWarning`` if mixed CUDA 12 and CUDA 13 JAX/NVIDIA/cuEquivariance
+    package metadata are both detected in the environment.
+    """
+    global _MIXED_CUDA_WARNED
+    has_jax_13 = bool(_pkg_version("jax-cuda13-plugin"))
+    has_jax_12 = bool(_pkg_version("jax-cuda12-plugin"))
+    has_13 = has_jax_13 or any(_pkg_version(p) for p in _CUDA_MAJOR_PROBE_PKGS[13][1:])
+    has_12 = has_jax_12 or any(_pkg_version(p) for p in _CUDA_MAJOR_PROBE_PKGS[12][1:])
+    if has_13 and has_12 and not _MIXED_CUDA_WARNED:
+        _MIXED_CUDA_WARNED = True
+        warnings.warn(
+            "Both CUDA 12 (cu12) and CUDA 13 (cu13) JAX/NVIDIA/cuEquivariance package metadata "
+            "are present in this environment; reinstall into a clean venv or uninstall the unused "
+            "CUDA extra to avoid shared-library mismatches.",
+            RuntimeWarning,
+        )
+    if "jax_plugins.xla_cuda12" in sys.modules and "jax_plugins.xla_cuda13" not in sys.modules:
+        return 12
+    if "jax_plugins.xla_cuda13" in sys.modules and "jax_plugins.xla_cuda12" not in sys.modules:
+        return 13
+    if has_jax_12 and not has_jax_13:
+        return 12
+    if has_jax_13 and not has_jax_12:
+        return 13
+    if has_13:
+        return 13
+    if has_12:
+        return 12
+    return None
+
+
+def installed_cueq_ops_jax_version() -> tuple[str, str]:
+    """Return ``(package_tag, version)`` matching the active CUDA major when available."""
+    preferred = installed_cuda_major()
+    order = (preferred, 13 if preferred == 12 else 12) if preferred in (12, 13) else (13, 12)
+    for major in order:
+        ver = _pkg_version(f"cuequivariance-ops-jax-cu{major}")
+        if ver:
+            return f"cu{major}", ver
+    return "none", "none"
 
 
 def _nvidia_driver_version() -> str | None:
@@ -288,14 +394,25 @@ def _effective_gpu_vram_gib() -> float:
     """Estimate effective per-worker VRAM budget in allocator-capped GiB for device 0 (0.0 if unknown)."""
     total_gib = 0.0
     free_gib: float | None = None
+    self_held_bytes = 0
+    dev_ordinal = 0
     from_jax_limit = False
     if _is_cuda_backend():
         try:
-            stats = jax.devices()[0].memory_stats() or {}
+            dev0 = jax.devices()[0]
+            raw_ord = getattr(dev0, "local_hardware_id", None)
+            if isinstance(raw_ord, int) and raw_ord >= 0:
+                dev_ordinal = raw_ord
+            stats = dev0.memory_stats() or {}
             b_lim = stats.get("bytes_limit")
             if b_lim and int(b_lim) > 0:
                 total_gib = float(b_lim) / (1024.0 ** 3)
                 from_jax_limit = True
+            else:
+                self_held_bytes = max(
+                    int(stats.get("bytes_in_use") or 0),
+                    int(stats.get("pool_bytes") or 0),
+                )
         except Exception:
             pass
     if total_gib <= 0.0:
@@ -342,7 +459,29 @@ def _effective_gpu_vram_gib() -> float:
             else:
                 effective_gib = total_gib
         if free_gib is not None:
-            effective_gib = min(effective_gib, free_gib)
+            from . import ariax_formers_bridge, cuda_mempool
+
+            adjusted_free_gib = free_gib
+            reclaimable_pool_bytes = self_held_bytes
+            if cuda_mempool.is_cuda_async_allocator_active():
+                reserved_bytes = cuda_mempool.cuda_default_mempool_reserved_bytes(
+                    device_ordinal=dev_ordinal
+                )
+                reclaimable_pool_bytes = max(reclaimable_pool_bytes, int(reserved_bytes or 0))
+            vmm_mapped_bytes = 0
+            if ariax_formers_bridge.is_cuda_ariax_active():
+                vmm_mapped_bytes = cuda_mempool.ariax_external_tape_mapped_bytes(
+                    device_ordinal=dev_ordinal
+                )
+            reclaimable_bytes = max(0, int(reclaimable_pool_bytes or 0)) + max(
+                0, int(vmm_mapped_bytes or 0)
+            )
+            if reclaimable_bytes > 0:
+                adjusted_free_gib = min(
+                    total_gib,
+                    free_gib + (float(reclaimable_bytes) / (1024.0 ** 3)),
+                )
+            effective_gib = min(effective_gib, adjusted_free_gib)
     else:
         effective_gib = total_gib
 
@@ -436,11 +575,11 @@ def _nvidia_package_roots() -> list[str]:
 
 
 def _preload_nvidia_pip_libs() -> int:
-    """Preload explicit pip-installed NVIDIA CUDA shared libraries into global symbol table.
+    """Preload explicit pip-installed NVIDIA CUDA 12/13 shared libraries into global symbol table.
 
-    `installation/linux-activate.sh` strips ambient `LD_LIBRARY_PATH` so pip CUDA 12
+    `installation/linux-activate.sh` strips ambient `LD_LIBRARY_PATH` so pip CUDA
     wheels win over host toolkits. `cuequivariance_ops_jax` dynamically opens
-    `libcue_ops.so`, which links against `libnvrtc.so.12` and friends; loading an
+    `libcue_ops.so`, which links against `libnvrtc.so.{12,13}` and friends; loading an
     explicit safe soname list with `RTLD_GLOBAL` satisfies the loader without
     mutating `LD_LIBRARY_PATH` or exposing interposers such as `libnvblas.so`.
     """
@@ -448,32 +587,40 @@ def _preload_nvidia_pip_libs() -> int:
     if _NVIDIA_LIBS_PRELOADED:
         return 0
 
+    major = installed_cuda_major()
+    majors_to_try = (major,) if major in _EXPLICIT_NVIDIA_PRELOADS_BY_MAJOR else (13, 12)
     roots = _nvidia_package_roots()
     loaded = 0
     nvrtc_loaded = False
     rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
-    for sub, patterns in _EXPLICIT_NVIDIA_PRELOADS:
-        for pat in patterns:
-            matched_one = False
-            for root in roots:
-                lib_dir = os.path.join(root, "nvidia", sub, "lib")
-                if not os.path.isdir(lib_dir):
-                    continue
-                for so_path in sorted(glob.glob(os.path.join(lib_dir, pat))):
-                    base = os.path.basename(so_path)
-                    if ".alt" in base or not os.path.isfile(so_path):
-                        continue
-                    try:
-                        ctypes.CDLL(so_path, mode=rtld_global)
-                        loaded += 1
-                        if base.startswith("libnvrtc.so"):
-                            nvrtc_loaded = True
-                        matched_one = True
+    for cuda_major in majors_to_try:
+        for subdirs, patterns in _EXPLICIT_NVIDIA_PRELOADS_BY_MAJOR[cuda_major]:
+            for pat in patterns:
+                matched_one = False
+                for root in roots:
+                    for sub in subdirs:
+                        lib_dir = os.path.join(root, "nvidia", sub, "lib")
+                        if not os.path.isdir(lib_dir):
+                            continue
+                        for so_path in sorted(glob.glob(os.path.join(lib_dir, pat))):
+                            base = os.path.basename(so_path)
+                            if ".alt" in base or not os.path.isfile(so_path):
+                                continue
+                            try:
+                                ctypes.CDLL(so_path, mode=rtld_global)
+                                loaded += 1
+                                if base.startswith("libnvrtc.so"):
+                                    nvrtc_loaded = True
+                                matched_one = True
+                                break
+                            except OSError:
+                                continue
+                        if matched_one:
+                            break
+                    if matched_one:
                         break
-                    except OSError:
-                        continue
-                if matched_one:
-                    break
+        if nvrtc_loaded:
+            break
     if nvrtc_loaded:
         _NVIDIA_LIBS_PRELOADED = True
     return loaded
@@ -481,12 +628,27 @@ def _preload_nvidia_pip_libs() -> int:
 
 def cuda_device_info() -> dict:
     """Return metadata for the active CUDA GPU and installed cuEquivariance runtime."""
+    major = installed_cuda_major()
+    ops_tag, ops_ver = installed_cueq_ops_jax_version()
+    core_order = (major, 13 if major == 12 else 12) if major in (12, 13) else (13, 12)
+    core_ver = None
+    for m in core_order:
+        core_ver = _pkg_version(f"cuequivariance-ops-cu{m}")
+        if core_ver:
+            break
+    from . import ariax_formers_bridge
+
     info = {
         "is_cuda": _is_cuda_backend(),
+        "cuda_major": major,
         "device_kind": None,
         "compute_capability": None,
         "cueq_version": _pkg_version("cuequivariance-jax"),
-        "cueq_ops_version": _pkg_version("cuequivariance-ops-jax-cu12"),
+        "cueq_ops_tag": ops_tag,
+        "cueq_ops_version": None if ops_ver == "none" else ops_ver,
+        "cueq_ops_core_version": core_ver,
+        "ariax_formers_version": ariax_formers_bridge.ariax_formers_version(),
+        "ariax_formers_active": ariax_formers_bridge.is_cuda_ariax_active(),
     }
     if info["is_cuda"]:
         try:
@@ -520,7 +682,7 @@ def cuda_subbatch_threshold(*, validation_only: bool = False) -> int:
         return 384
     from .cuda_policy import cuda_subbatch_threshold as _policy_threshold
 
-    cueq_active = _CUDA_ACTIVE_FLASH_BACKEND == "cueq_tri_attn"
+    cueq_active = _CUDA_ACTIVE_FLASH_BACKEND in _O2_CUDA_FLASH_BACKENDS
     prep_installed = _is_cuda_unchunked_prep_installed()
 
     if cueq_active and prep_installed:
@@ -565,37 +727,42 @@ def _get_global_config(cfg):
     return getattr(model_cfg, "global_config", None)
 
 
-def _stamp_cuda_global_config(cfg, *, subbatch_size: int | None, fbc_val_only: bool) -> None:
-    """Set ``subbatch_size`` and ``fbc_val_only`` on a deep-copied AF2 config."""
+def _stamp_cuda_global_config(
+    cfg,
+    *,
+    subbatch_size: int | None,
+    fbc_val_only: bool,
+    contiguous_prefix_mask: bool | None = None,
+) -> None:
+    """Set ``subbatch_size``, ``fbc_val_only``, and optional ``contiguous_prefix_mask`` on a deep-copied AF2 config."""
     gc = _get_global_config(cfg)
     if gc is None:
         return
     if isinstance(gc, dict):
         gc["subbatch_size"] = subbatch_size
         gc["fbc_val_only"] = bool(fbc_val_only)
+        if contiguous_prefix_mask is not None:
+            gc["contiguous_prefix_mask"] = bool(contiguous_prefix_mask)
         return
     unlocked = getattr(gc, "unlocked", None)
     if callable(unlocked) and getattr(gc, "is_locked", False):
         with unlocked():
             gc.subbatch_size = subbatch_size
             gc.fbc_val_only = bool(fbc_val_only)
+            if contiguous_prefix_mask is not None:
+                gc.contiguous_prefix_mask = bool(contiguous_prefix_mask)
     else:
         gc.subbatch_size = subbatch_size
         gc.fbc_val_only = bool(fbc_val_only)
+        if contiguous_prefix_mask is not None:
+            gc.contiguous_prefix_mask = bool(contiguous_prefix_mask)
 
 
 def _pad_kv_multiple8(k, v, mask, bias):
-    """Pad S_kv to a multiple of 8 with mask=False for SM100f (cc 10.x) kernels."""
-    s_kv = int(k.shape[3])
-    rem = s_kv % 8
-    if rem == 0:
-        return k, v, mask, bias
-    pad = 8 - rem
-    k = jnp.pad(k, ((0, 0), (0, 0), (0, 0), (0, pad), (0, 0)))
-    v = jnp.pad(v, ((0, 0), (0, 0), (0, 0), (0, pad), (0, 0)))
-    mask = jnp.pad(mask, ((0, 0), (0, 0), (0, 0), (0, 0), (0, pad)), constant_values=False)
-    bias = jnp.pad(bias, ((0, 0), (0, 0), (0, 0), (0, 0), (0, pad)))
-    return k, v, mask, bias
+    """Delegate to production ``cuda_triattn_sm90._pad_kv_multiple8``."""
+    from . import cuda_triattn_sm90
+
+    return cuda_triattn_sm90._pad_kv_multiple8(k, v, mask, bias)
 
 
 def _pad_odd_for_cudnn(q, k, v, mask_bool, nonbatched_bias):
@@ -621,14 +788,15 @@ def _cos_sim(a, b) -> float:
 
 
 def _numpy_tri_attn_ref(q_np, k_np, v_np, b_np, mask_np, scale: float, w_loss):
-    """Pure-NumPy float64 reference forward + analytic backward for triangle attention.
+    """Pure-NumPy float64 reference forward + analytic backward for guarded triangle attention.
 
     Shapes:
       q_np, k_np, v_np: [N, H, S, D]
       b_np: [1, H, S, S]
       mask_np: [N, 1, 1, S] bool
-      w_loss: [N, H, S, D] float64 linear loss weights (0 on masked rows)
+      w_loss: [N, H, S, D] float64 linear loss weights (may be nonzero on all-masked rows)
     Loss: sum(out * w_loss) (catches sign flips and scale errors, unlike sum(out**2))
+    All-masked rows produce identically zero output and zero cotangent propagation.
     """
     qf = np.asarray(q_np, dtype=np.float64)
     kf = np.asarray(k_np, dtype=np.float64)
@@ -637,15 +805,16 @@ def _numpy_tri_attn_ref(q_np, k_np, v_np, b_np, mask_np, scale: float, w_loss):
     mf = np.asarray(mask_np, dtype=bool)
     wf = np.asarray(w_loss, dtype=np.float64)
 
+    has_valid = np.any(mf, axis=-1, keepdims=True)
     logits = np.einsum("nhqd,nhkd->nhqk", qf * scale, kf) + bf
     logits = np.where(mf, logits, -1e9)
     m = np.max(logits, axis=-1, keepdims=True)
     e = np.exp(logits - m)
     p = e / np.sum(e, axis=-1, keepdims=True)
-    out = np.einsum("nhqk,nhkd->nhqd", p, vf)
+    out = np.where(has_valid, np.einsum("nhqk,nhkd->nhqd", p, vf), 0.0)
 
+    dout = np.where(has_valid, wf, 0.0)
     loss = float(np.sum(out * wf))
-    dout = wf
     dv = np.einsum("nhqk,nhqd->nhkd", p, dout)
     dp = np.einsum("nhqd,nhkd->nhqk", dout, vf)
     ds = p * (dp - np.sum(p * dp, axis=-1, keepdims=True))
@@ -654,6 +823,34 @@ def _numpy_tri_attn_ref(q_np, k_np, v_np, b_np, mask_np, scale: float, w_loss):
     dk = np.einsum("nhqk,nhqd->nhkd", ds, qf) * scale
     db = np.sum(ds, axis=0, keepdims=True)
     return loss, out, (dq, dk, dv, db)
+
+
+def _cueq_triangle_attention_guarded(
+    q,
+    k,
+    v,
+    tri_bias,
+    tri_mask,
+    scale: float,
+    *,
+    pad_kv8: bool = False,
+    cuex_mod=None,
+):
+    """Delegate to production ``cuda_triattn_sm90.cueq_triangle_attention_guarded``."""
+    from . import cuda_triattn_sm90
+
+    if cuex_mod is None:
+        import cuequivariance_jax as cuex_mod  # type: ignore[no-redef]
+    return cuda_triattn_sm90.cueq_triangle_attention_guarded(
+        cuex_mod,
+        q,
+        k,
+        v,
+        tri_bias,
+        tri_mask,
+        scale=scale,
+        pad_kv8=pad_kv8,
+    )
 
 
 def _ensure_private_dir(path: str) -> None:
@@ -672,25 +869,63 @@ def _selftest_cache_dir() -> str | None:
     return os.path.join(base, "freebindcraft", f"cuda_selftest_{_SELFTEST_SCHEMA_VERSION}")
 
 
-def _selftest_fingerprint(backend_name: str, pad_kv8: bool) -> str:
+def _ensure_writable_triton_cache_dir() -> None:
+    """Ensure ``TRITON_CACHE_DIR`` points to a writable directory when unset (e.g. read-only ``$HOME``)."""
+    if os.environ.get("TRITON_CACHE_DIR", "").strip():
+        return
+    candidates: list[str] = []
+    jax_cache = os.environ.get("JAX_COMPILATION_CACHE_DIR", "").strip()
+    if jax_cache and "://" not in jax_cache:
+        candidates.append(os.path.join(jax_cache, "triton"))
+    st_dir = _selftest_cache_dir()
+    if st_dir:
+        candidates.append(os.path.join(st_dir, "triton"))
+    candidates.append(os.path.join(tempfile.gettempdir(), f"freebindcraft_triton_{os.getuid()}"))
+    for cand in candidates:
+        try:
+            _ensure_private_dir(cand)
+            if os.access(cand, os.W_OK):
+                os.environ["TRITON_CACHE_DIR"] = cand
+                return
+        except OSError:
+            continue
+
+
+def _selftest_fingerprint(
+    backend_name: str,
+    pad_kv8: bool = False,
+    *,
+    extra: dict[str, object] | None = None,
+) -> str:
     info = cuda_device_info()
-    key = {
+    major = info.get("cuda_major")
+    cu_suffix = f"cu{major}" if major in (12, 13) else "cu12"
+    jax_cuda_plugin = (
+        _pkg_version(f"jax-cuda{major}-plugin")
+        if major in (12, 13)
+        else (_pkg_version("jax-cuda12-plugin") or _pkg_version("jax-cuda13-plugin"))
+    )
+    key: dict[str, object] = {
         "schema": _SELFTEST_SCHEMA_VERSION,
         "backend": backend_name,
+        "cuda_major": major,
         "pad_kv8": bool(pad_kv8),
         "device_kind": info.get("device_kind"),
         "cc": info.get("compute_capability"),
         "driver": _nvidia_driver_version(),
         "jax": _pkg_version("jax"),
         "jaxlib": _pkg_version("jaxlib"),
-        "jax_cuda12_plugin": _pkg_version("jax-cuda12-plugin"),
-        "nvrtc": _pkg_version("nvidia-cuda-nvrtc-cu12"),
-        "cudnn": _pkg_version("nvidia-cudnn-cu12"),
+        "jax_cuda_plugin": jax_cuda_plugin,
+        "nvrtc": _pkg_version(f"nvidia-cuda-nvrtc-{cu_suffix}") or _pkg_version("nvidia-cuda-nvrtc"),
+        "cudnn": _pkg_version(f"nvidia-cudnn-{cu_suffix}") or _pkg_version("nvidia-cudnn"),
         "cueq": _pkg_version("cuequivariance"),
         "cueq_jax": info.get("cueq_version"),
-        "cueq_ops_core": _pkg_version("cuequivariance-ops-cu12"),
+        "cueq_ops_tag": info.get("cueq_ops_tag"),
+        "cueq_ops_core": info.get("cueq_ops_core_version"),
         "cueq_ops": info.get("cueq_ops_version"),
     }
+    if extra:
+        key.update(extra)
     return json.dumps(key, sort_keys=True)
 
 
@@ -783,17 +1018,14 @@ def _verify_cueq_tri_attn(pad_kv8: bool) -> bool:
             k_j = jnp.asarray(rng.standard_normal((1, n_rows, n_heads, s_len, d_head)) * 0.2, dtype=jnp.bfloat16)
             v_j = jnp.asarray(rng.standard_normal((1, n_rows, n_heads, s_len, d_head)) * 0.2, dtype=jnp.bfloat16)
             b_j = jnp.asarray(rng.standard_normal((1, 1, n_heads, s_len, s_len)) * 0.1, dtype=jnp.bfloat16)
+            # Nonzero cotangent on BOTH live and dead rows actively exercises dead-row VJP isolation.
             w_np = rng.standard_normal((n_rows, n_heads, s_len, d_head)).astype(np.float32) * 0.5
-            w_np[n_valid:] = 0.0
             w_j = jnp.asarray(w_np[None, ...], dtype=jnp.float32)
 
             def _cueq_loss(qq, kk, vv, bb):
-                kk_i, vv_i, m_i, bb_i = (
-                    _pad_kv_multiple8(kk, vv, mask_j, bb.astype(qq.dtype))
-                    if pad_kv8
-                    else (kk, vv, mask_j, bb)
+                out = _cueq_triangle_attention_guarded(
+                    qq, kk, vv, bb, mask_j, scale=scale, pad_kv8=pad_kv8, cuex_mod=cuex
                 )
-                out, _, _ = cuex.triangle_attention(qq, kk_i, vv_i, bb_i, m_i, scale=scale)
                 return jnp.sum(out.astype(jnp.float32) * w_j), out
 
             (y, full_out), grads = jax.jit(
@@ -810,15 +1042,16 @@ def _verify_cueq_tri_attn(pad_kv8: bool) -> bool:
                 w_loss=w_np,
             )
             y_val = float(y)
-            out_valid = np.asarray(full_out[0, :n_valid], dtype=np.float32)
-            max_abs_err = float(np.max(np.abs(out_valid - ref_out[:n_valid])))
+            max_abs_err = float(np.max(np.abs(np.asarray(full_out[0], dtype=np.float32) - ref_out)))
             out_finite = bool(jnp.all(jnp.isfinite(full_out)))
             grad_finite = all(bool(jnp.all(jnp.isfinite(g))) for g in grads)
+            dead_zero = float(np.max(np.abs(np.asarray(full_out[0, n_valid:], dtype=np.float32)))) == 0.0
             grad_cos = [_cos_sim(np.asarray(g[0], dtype=np.float32), rg) for g, rg in zip(grads, ref_grads)]
             case_ok = (
                 bool(jnp.isfinite(y))
                 and out_finite
                 and grad_finite
+                and dead_zero
                 and max_abs_err <= 5e-2
                 and abs(y_val - ref_y) <= max(2e-2, 5e-2 * abs(ref_y))
                 and all(c > 0.995 for c in grad_cos)
@@ -827,7 +1060,7 @@ def _verify_cueq_tri_attn(pad_kv8: bool) -> bool:
                 ok = False
                 fail_diag = (
                     f"d_head={d_head} y={y_val:.4f} ref_y={ref_y:.4f} max_abs_err={max_abs_err:.4e} "
-                    f"out_finite={out_finite} grad_finite={grad_finite} "
+                    f"out_finite={out_finite} grad_finite={grad_finite} dead_zero={dead_zero} "
                     f"grad_cos={[round(c, 5) for c in grad_cos]}"
                 )
                 break
@@ -1030,21 +1263,29 @@ def enable_cuda_flash_attention(
     orig_unbound = getattr(orig_call, "__wrapped__", orig_call)
     use_qkvg = not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_QKVG")
 
-    if chosen == "cueq_tri_attn":
-        ta_cls = getattr(modules, "TriangleAttention", None)
-        if ta_cls is not None and not getattr(ta_cls, "_fbc_cuda_tri_attn_ctx_patched", False):
-            orig_ta_call = ta_cls.__call__
-            orig_ta_unbound = getattr(orig_ta_call, "__wrapped__", orig_ta_call)
+    ta_cls = getattr(modules, "TriangleAttention", None)
+    if ta_cls is not None and not getattr(ta_cls, "_fbc_cuda_tri_attn_ctx_patched", False):
+        orig_ta_call = ta_cls.__call__
+        orig_ta_unbound = getattr(orig_ta_call, "__wrapped__", orig_ta_call)
 
-            def _patched_cuda_tri_attn_ctx(self, pair_act, pair_mask):
-                tok = _CTX_IN_TRIANGLE_ATTENTION.set(True)
-                try:
+        def _patched_cuda_tri_attn_ctx(self, pair_act, pair_mask):
+            tok = _CTX_IN_TRIANGLE_ATTENTION.set(True)
+            remat_mod = sys.modules.get("functions.af2_remat_policy")
+            scope_cm = (
+                remat_mod.tri_attn_checkpoint_scope(self.global_config)
+                if remat_mod is not None
+                else contextlib.nullcontext()
+            )
+            try:
+                with scope_cm:
                     return orig_ta_unbound(self, pair_act, pair_mask)
-                finally:
-                    _CTX_IN_TRIANGLE_ATTENTION.reset(tok)
+            finally:
+                _CTX_IN_TRIANGLE_ATTENTION.reset(tok)
 
-            ta_cls.__call__ = hk_module.wrap_method("__call__", _patched_cuda_tri_attn_ctx, lambda c=ta_cls: c)
-            ta_cls._fbc_cuda_tri_attn_ctx_patched = True
+        ta_cls.__call__ = hk_module.wrap_method("__call__", _patched_cuda_tri_attn_ctx, lambda c=ta_cls: c)
+        ta_cls._fbc_cuda_tri_attn_ctx_patched = True
+
+    from . import cuda_triattn_sm90
 
     def _patched_cuda_attn_call(self, q_data, m_data, bias, nonbatched_bias=None):
         key_dim = self.config.get("key_dim", int(q_data.shape[-1]))
@@ -1071,7 +1312,7 @@ def enable_cuda_flash_attention(
         eff_min_batch = 1 if allow_small_tri_shard else min_batch
         use_fast = (
             nonbatched_bias is not None
-            and q_data.dtype == jnp.bfloat16
+            and q_data.dtype in (jnp.bfloat16, jnp.float16)
             and m_data.dtype == q_data.dtype
             and kd == vd
             and 16 <= kd <= 128
@@ -1095,6 +1336,28 @@ def enable_cuda_flash_attention(
 
         bsz, n_qo, c_in = int(q_data.shape[0]), int(q_data.shape[1]), int(q_data.shape[2])
         n_kv = int(m_data.shape[1])
+
+        has_prefix_mask, effective_kv_perm = cuda_triattn_sm90.resolve_call_mask_layout(
+            self.global_config, bias, n_kv=n_kv,
+        )
+        tri_backend, batch_chunk = cuda_triattn_sm90.resolve_tri_attn_dispatch(
+            bsz=bsz,
+            n_qo=n_qo,
+            n_kv=n_kv,
+            num_head=num_head,
+            kd=kd,
+            dtype=q_data.dtype,
+            has_nonbatched_bias=(nonbatched_bias is not None),
+            bias_shape=tuple(int(d) for d in bias.shape),
+            nonbatched_bias_shape=tuple(int(d) for d in nonbatched_bias.shape),
+            has_prefix_mask=has_prefix_mask,
+            has_kv_perm=(effective_kv_perm is not None),
+            validation_mode=cuda_triattn_sm90._is_validation_mode_config(self.global_config),
+        )
+        use_sm90 = tri_backend == "cudnn_sm90"
+        if not use_sm90 and q_data.dtype != jnp.bfloat16:
+            return orig_unbound(self, q_data, m_data, bias, nonbatched_bias=nonbatched_bias)
+
         q_weights = hk.get_parameter(
             "query_w", shape=(c_in, num_head, kd),
             dtype=q_data.dtype, init=glorot_uniform(),
@@ -1115,6 +1378,7 @@ def enable_cuda_flash_attention(
         scale = float(kd) ** (-0.5)
         gate_pre = None
 
+        use_bhsd_layout = (not use_sm90) and (chosen == "cueq_tri_attn")
         if use_qkvg and (q_data is m_data) and self.config.gating:
             gating_weights = hk.get_parameter(
                 "gating_w", shape=(c_in, num_head, vd),
@@ -1131,13 +1395,13 @@ def enable_cuda_flash_attention(
                 q_data.reshape((bsz * n_qo, c_in)), w_all,
             ).reshape((bsz, n_qo, 4, num_head, kd))
             gate_pre = qkvg[:, :, 3] + gating_bias
-            if chosen == "cueq_tri_attn":
+            if use_bhsd_layout:
                 qkv = jnp.transpose(qkvg[:, :, :3], (2, 0, 3, 1, 4))  # [3, bsz, H, S, D]
                 q, k, v = qkv[0][None, ...], qkv[1][None, ...], qkv[2][None, ...]
             else:
                 q, k, v = qkvg[:, :, 0], qkvg[:, :, 1], qkvg[:, :, 2]
         else:
-            if chosen == "cueq_tri_attn":
+            if use_bhsd_layout:
                 q = jnp.einsum("bqa,ahc->bhqc", q_data, q_weights)[None, ...]
                 k = jnp.einsum("bka,ahc->bhkc", m_data, k_weights)[None, ...]
                 v = jnp.einsum("bka,ahc->bhkc", m_data, v_weights)[None, ...]
@@ -1146,20 +1410,44 @@ def enable_cuda_flash_attention(
                 k = jnp.einsum("bka,ahc->bkhc", m_data, k_weights)
                 v = jnp.einsum("bka,ahc->bkhc", m_data, v_weights)
 
-        if chosen == "cueq_tri_attn":
+        remat_mod = sys.modules.get("functions.af2_remat_policy")
+        if use_sm90:
+            tri_bias = nonbatched_bias[None, ...]  # [1, H, S_qo, S_kv]
+            tri_mask = (bias > -1e4)[:, 0, 0, :]  # [bsz_or_1, S_kv]
+            weighted_avg = cuda_triattn_sm90.cudnn_sm90_triangle_attention_guarded(
+                q, k, v, tri_bias, tri_mask,
+                scale=scale,
+                kv_perm=effective_kv_perm,
+                implementation="cudnn",
+                batch_chunk=batch_chunk,
+            )
+            if remat_mod is not None and remat_mod.should_tag_tri_attn_checkpoint(self.global_config):
+                from jax.ad_checkpoint import checkpoint_name
+
+                weighted_avg = checkpoint_name(weighted_avg, remat_mod.CUDA_TRI_ATTN_CHECKPOINT_NAME)
+                remat_mod.mark_tri_attn_checkpoint_tagged()
+        elif chosen == "cueq_tri_attn":
             tri_bias = nonbatched_bias[None, None, ...]  # [1, 1, H, S_qo, S_kv]
-            if pad_kv8:
-                tri_bias = tri_bias.astype(q.dtype)
             tri_mask = (bias > -1e4)[None, ...]  # [1, bsz_or_1, 1, 1, S_kv]
             if tri_mask.shape[1] == 1 and bsz > 1:
                 tri_mask = jnp.broadcast_to(tri_mask, (1, bsz, 1, 1, n_kv))
-            if pad_kv8:
-                k, v, tri_mask, tri_bias = _pad_kv_multiple8(k, v, tri_mask, tri_bias)
-            out, _, _ = cuex.triangle_attention(q, k, v, tri_bias, tri_mask, scale=scale)
+            out = cuda_triattn_sm90.cueq_triangle_attention_guarded(
+                cuex, q, k, v, tri_bias, tri_mask,
+                scale=scale,
+                pad_kv8=pad_kv8,
+                batch_chunk=batch_chunk,
+            )
             weighted_avg = jnp.transpose(out[0], (0, 2, 1, 3))  # [bsz, S_qo, H, D]
+            if remat_mod is not None:
+                remat_mod.mark_tri_attn_checkpoint_tagged()
         else:
             mask_bool = bias > -1e4  # [bsz_or_1, 1, 1, S_kv]
             weighted_avg = _cudnn_padded_attention(q, k, v, mask_bool, nonbatched_bias, scale)
+            if remat_mod is not None and remat_mod.should_tag_tri_attn_checkpoint(self.global_config):
+                from jax.ad_checkpoint import checkpoint_name
+
+                weighted_avg = checkpoint_name(weighted_avg, remat_mod.CUDA_TRI_ATTN_CHECKPOINT_NAME)
+                remat_mod.mark_tri_attn_checkpoint_tagged()
 
         if self.config.gating:
             if gate_pre is not None:
@@ -1503,7 +1791,7 @@ def enable_cuda_unchunked_prep(
             if isinstance(gc_cur, dict)
             else bool(getattr(gc_cur, "bfloat16", False))
         )
-        use_cueq_bf16 = _CUDA_ACTIVE_FLASH_BACKEND == "cueq_tri_attn" and is_bf16
+        use_cueq_bf16 = _CUDA_ACTIVE_FLASH_BACKEND in _O2_CUDA_FLASH_BACKENDS and is_bf16
         flash_chunks_on = use_cueq_bf16 and not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS")
         total_len = int(sum(self._lengths))
 
@@ -1558,13 +1846,29 @@ def enable_cuda_unchunked_prep(
             # Never mutate ColabDesign's shared global CONFIG_MULTIMER singleton in place,
             # and build callables cleanly from private deep-copied configs so policy
             # transitions and split fwd/grad subbatching never alias or drift.
+            inputs_dict = getattr(self, "_inputs", None)
+            prefix_mask_flag: bool | None = None
+            if isinstance(inputs_dict, Mapping) and "seq_mask" in inputs_dict:
+                from . import cuda_triattn_sm90
+
+                prefix_mask_flag = cuda_triattn_sm90.is_contiguous_prefix_mask(inputs_dict["seq_mask"])
             base_cfg = self._cfg
             cfg_grad = copy.deepcopy(base_cfg)
-            _stamp_cuda_global_config(cfg_grad, subbatch_size=grad_sb, fbc_val_only=validation_only)
+            _stamp_cuda_global_config(
+                cfg_grad,
+                subbatch_size=grad_sb,
+                fbc_val_only=validation_only,
+                contiguous_prefix_mask=prefix_mask_flag,
+            )
             prepared = self._get_model(cfg_grad)
             if fwd_sb != grad_sb:
                 cfg_fwd = copy.deepcopy(base_cfg)
-                _stamp_cuda_global_config(cfg_fwd, subbatch_size=fwd_sb, fbc_val_only=validation_only)
+                _stamp_cuda_global_config(
+                    cfg_fwd,
+                    subbatch_size=fwd_sb,
+                    fbc_val_only=validation_only,
+                    contiguous_prefix_mask=prefix_mask_flag,
+                )
                 prepared_fwd = self._get_model(cfg_fwd)
                 if "fn" in prepared_fwd:
                     prepared["fn"] = prepared_fwd["fn"]
@@ -1651,8 +1955,17 @@ def enable_cuda_compilation_cache() -> str | None:
         xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
         base = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
         jaxlib_v = (_pkg_version("jaxlib") or "unknown").replace("/", "_")
-        cueq_v = (_pkg_version("cuequivariance-ops-jax-cu12") or "none").replace("/", "_")
-        cache_dir = os.path.join(base, "freebindcraft", "jax_xla_cache", f"jaxlib-{jaxlib_v}_cueq-{cueq_v}")
+        ops_tag, ops_ver = installed_cueq_ops_jax_version()
+        cueq_v = (ops_ver if ops_tag in ("cu12", "none") else f"{ops_tag}-{ops_ver}").replace("/", "_")
+        from . import ariax_formers_bridge
+
+        afm_choice, _ = ariax_formers_bridge.resolve_cuda_kernel_backend(cc=_cuda_compute_capability())
+        afm_suffix = (
+            f"_{ariax_formers_bridge.ariax_formers_cache_tag(platform='cuda')}"
+            if afm_choice == "ariax"
+            else ""
+        )
+        cache_dir = os.path.join(base, "freebindcraft", "jax_xla_cache", f"jaxlib-{jaxlib_v}_cueq-{cueq_v}{afm_suffix}")
 
     is_remote_uri = "://" in cache_dir
     try:
@@ -1739,17 +2052,17 @@ def _is_last_axis_spec(spec, ndim: int, *, allow_empty: bool = False) -> bool:
 
 
 def active_cuda_layernorm_scope(env: Mapping[str, str] | None = None) -> str:
-    """Resolve Pallas BF16 LayerNorm dispatch scope: ``'val'`` (default), ``'all'``, or ``'off'``."""
+    """Resolve Pallas BF16 LayerNorm dispatch scope: ``'all'`` (default), ``'val'``, or ``'off'``."""
     environ = os.environ if env is None else env
-    raw = str(environ.get("FREEBINDCRAFT_CUDA_LN_SCOPE", "val")).strip().lower()
-    if raw in ("", "val", "validation", "val_only", "val-only"):
-        return "val"
-    if raw == "all":
+    raw = str(environ.get("FREEBINDCRAFT_CUDA_LN_SCOPE", "all")).strip().lower()
+    if raw in ("", "all"):
         return "all"
+    if raw in ("val", "validation", "val_only", "val-only"):
+        return "val"
     if raw in _FALSE_VALUES or raw in ("none", "stock", "disabled"):
         return "off"
     warnings.warn(
-        f"Invalid FREEBINDCRAFT_CUDA_LN_SCOPE={raw!r}; expected 'val', 'all', or 'off'. Disabling Pallas LN.",
+        f"Invalid FREEBINDCRAFT_CUDA_LN_SCOPE={raw!r}; expected 'all', 'val', or 'off'. Disabling Pallas LN.",
         RuntimeWarning,
     )
     return "off"
@@ -1777,10 +2090,11 @@ def active_cuda_layernorm_mode(
     """Resolve effective CUDA LayerNorm backend (``'pallas'`` or ``'stock'``).
 
     Shared single source of truth for LayerNorm dispatch, startup reporting,
-    and persistent disk-cache shape marker signatures. Defaults to
-    validation-only (``FREEBINDCRAFT_CUDA_LN_SCOPE=val``) so design ``grad``
-    and design forward-only calls remain on stock XLA LayerNorm unless
-    ``FREEBINDCRAFT_CUDA_LN_SCOPE=all`` is explicitly opted into.
+    and persistent disk-cache shape marker signatures. Defaults to ``'all'``
+    (``FREEBINDCRAFT_CUDA_LN_SCOPE=all``) across both design ``grad_fn`` and
+    validation now that Blackwell SM120 backward tuning and Hopper/low-VRAM
+    guards are active; set ``FREEBINDCRAFT_CUDA_LN_SCOPE=val`` or ``off`` to
+    restrict or disable.
     """
     environ = os.environ if env is None else env
     if (
@@ -1832,7 +2146,13 @@ def _resolve_input_exec_device(x):
     return None
 
 
-def cuda_layernorm_forward(ln_module, x: jnp.ndarray, *, interpret: bool | None = None):
+def cuda_layernorm_forward(
+    ln_module,
+    x: jnp.ndarray,
+    *,
+    interpret: bool | None = None,
+    require_selftest: bool | None = None,
+):
     """Fused single-pass CUDA BF16 LayerNorm via Pallas Triton.
 
     Preserves ``common_modules.LayerNorm``'s exact Haiku parameter contract
@@ -1840,12 +2160,11 @@ def cuda_layernorm_forward(ln_module, x: jnp.ndarray, *, interpret: bool | None 
     ``scale_init``/``offset_init``, and ``_temp_create_scale``/``_temp_create_offset``
     flags). Always uses single-pass centered variance in FP32 (even when AF2
     callers pass ``use_fast_variance=True``) to avoid catastrophic cancellation
-    on near-constant high-magnitude BF16 rows. Under the default
-    ``FREEBINDCRAFT_CUDA_LN_SCOPE=val`` policy, dispatches ONLY inside an active
-    ``cuda_layernorm_val_context(True)`` (validation-only, ``backprop=False``)
-    so design ``grad`` and design forward-only calls remain 100% stock XLA.
-    Returns ``None`` whenever disabled or ineligible so ``common_modules.LayerNorm``
-    falls back cleanly to stock.
+    on near-constant high-magnitude BF16 rows. Defaults to ``FREEBINDCRAFT_CUDA_LN_SCOPE=all``
+    (active in both design ``grad_fn`` and validation); when set to ``val``,
+    dispatches ONLY inside an active ``cuda_layernorm_val_context(True)``.
+    Returns ``None`` whenever disabled, ineligible, or failing selftest so
+    ``common_modules.LayerNorm`` falls back cleanly to stock.
     """
     scope = active_cuda_layernorm_scope()
     if scope == "off":
@@ -1892,6 +2211,13 @@ def cuda_layernorm_forward(ln_module, x: jnp.ndarray, *, interpret: bool | None 
     if not math.isfinite(eps) or eps <= 0.0:
         return None
 
+    from . import pallas_ln_cuda
+
+    use_interpret = pallas_ln_cuda.resolve_interpret_mode(interpret)
+    do_selftest = (not use_interpret) if require_selftest is None else bool(require_selftest)
+    if do_selftest and not pallas_ln_cuda.cuda_pallas_ln_selftest_ok(device=exec_dev):
+        return None
+
     import haiku as hk
 
     param_shape = (c,)
@@ -1902,10 +2228,8 @@ def cuda_layernorm_forward(ln_module, x: jnp.ndarray, *, interpret: bool | None 
     if create_offset:
         offset = hk.get_parameter("offset", param_shape, jnp.float32, init=ln_module.offset_init)
 
-    from . import pallas_ln_cuda
-
     return pallas_ln_cuda.pallas_layernorm_bf16(
-        x, scale=scale, offset=offset, eps=eps, interpret=interpret
+        x, scale=scale, offset=offset, eps=eps, interpret=use_interpret
     )
 
 
@@ -1944,6 +2268,75 @@ def enable_cuda_fused_layernorm(*, require_cuda: bool = True, interpret: bool | 
     return True
 
 
+def active_cuda_fused_transition_mode(
+    fast_kernels: bool = True,
+    *,
+    allow_interpret: bool = False,
+    env: Mapping[str, str] | None = None,
+    is_cuda: bool | None = None,
+    device=None,
+) -> str:
+    """Resolve effective CUDA ``modules.Transition`` mode (``'pallas_mode_a'``, ``'flat_2d'``, or ``'stock'``)."""
+    from . import pallas_transition_cuda
+
+    return pallas_transition_cuda.active_cuda_fused_transition_mode(
+        fast_kernels=fast_kernels,
+        allow_interpret=allow_interpret,
+        env=env,
+        is_cuda=is_cuda,
+        device=device,
+    )
+
+
+def enable_cuda_fused_transition(
+    *,
+    require_cuda: bool = True,
+    interpret: bool | None = None,
+    require_selftest: bool | None = None,
+) -> bool:
+    """Route eligible AF2 ``modules.Transition`` calls to Mode-A Pallas Triton with flat-2D fallback.
+
+    Idempotently patches ``colabdesign.af.alphafold.model.modules.Transition.__call__``
+    (shared by both monomer ``modules`` and multimer ``modules_multimer``).
+    Fails closed (no-op returning False) on non-CUDA backends or when disabled via
+    ``FREEBINDCRAFT_CUDA_FAST_KERNELS=0`` / ``FREEBINDCRAFT_CUDA_FUSED_TRANSITION=0``.
+    """
+    allow_interp = (not require_cuda) and (interpret is True)
+    if active_cuda_fused_transition_mode(fast_kernels=True, allow_interpret=allow_interp) == "stock":
+        return False
+
+    from haiku._src import module as hk_module
+    from colabdesign.af.alphafold.model import modules
+    from . import pallas_transition_cuda
+
+    cls = getattr(modules, "Transition", None)
+    if cls is None:
+        return False
+    if getattr(cls, "_fbc_trans_patched", False):
+        return False
+    if getattr(cls, "_fbc_cuda_trans_patched", False):
+        return True
+
+    orig_call = cls.__call__
+    orig_unbound = getattr(orig_call, "__wrapped__", orig_call)
+
+    def _patched_cuda_trans_call(self, act, mask):
+        out = pallas_transition_cuda.cuda_transition_forward(
+            self,
+            act,
+            mask,
+            interpret=interpret,
+            require_selftest=require_selftest,
+        )
+        if out is not None:
+            return out
+        return orig_unbound(self, act, mask)
+
+    cls.__call__ = hk_module.wrap_method("__call__", _patched_cuda_trans_call, lambda c=cls: c)
+    cls._fbc_cuda_trans_patched = True
+    return True
+
+
 def enable_cuda_fast_kernels() -> dict:
     """Enable accelerated CUDA AF2 kernels automatically on supported NVIDIA GPUs.
 
@@ -1961,11 +2354,76 @@ def enable_cuda_fast_kernels() -> dict:
     if cache_dir:
         enabled["xla_cache"] = True
 
+    # Under opt-in cuda_async + PREALLOCATE=false, raise the default mempool release
+    # threshold from 0 to the worker VRAM budget to avoid +2.5-5% unmap/re-fault storms.
+    from . import af2_weights_bf16, cuda_mempool
+
+    if cuda_mempool.is_cuda_async_allocator_active():
+        raw_thr = str(os.environ.get(cuda_mempool.CUDA_ASYNC_RELEASE_THRESHOLD_ENV, "") or "").strip()
+        if raw_thr.isdigit() and int(raw_thr) > 1:
+            cuda_mempool.configure_cuda_async_mempool_release_threshold()
+        else:
+            eff_gib = _effective_gpu_vram_gib()
+            cuda_mempool.configure_cuda_async_mempool_release_threshold(
+                threshold_bytes=int(eff_gib * (1024.0 ** 3)) if eff_gib > 0.0 else None
+            )
+
+    # Install idempotent BF16 Evoformer weight residency & direct-np.load patches.
+    try:
+        af2_weights_bf16.install_bf16_weight_residency_patches()
+    except Exception:
+        pass
+
+    global _CUDA_ACTIVE_FLASH_BACKEND
     if _env_disabled("FREEBINDCRAFT_CUDA_FAST_KERNELS"):
+        from . import af2_kernels_pallas, ariax_formers_bridge, val_scan
+
+        ariax_formers_bridge.set_cuda_ariax_active(False, "fast_kernels_disabled")
+        _CUDA_ACTIVE_FLASH_BACKEND = None
+        af2_kernels_pallas.reset_pallas_validation_state()
+        val_scan.set_val_single_trunk_scan_active(False)
+        return enabled
+
+    # Primary v3.0.0 path: ariax-formers native CUDA Evoformer + StructureModule engine
+    # (sm_80, sm_86, sm_89, sm_90a, sm_120a) with automatic fallback to FreeBindCraft's
+    # v2.8 cuEquivariance+Pallas stack on unsupported architectures (e.g., B200 sm_100a)
+    # or when --kernel-backend legacy is requested.
+    from . import ariax_formers_bridge
+
+    ariax_res = ariax_formers_bridge.activate_cuda_ariax_formers(cc=_cuda_compute_capability())
+    if ariax_res.get("active"):
+        _CUDA_ACTIVE_FLASH_BACKEND = "ariax_formers"
+        enabled["ariax_formers"] = ariax_res.get("version") or True
+        enabled["flash_attn"] = "ariax_formers"
+        enabled["kernel_backend"] = "ariax"
+        if ariax_res.get("arch"):
+            enabled["ariax_arch"] = ariax_res["arch"]
+        if ariax_res.get("external_tape"):
+            enabled["external_tape"] = True
+
+        from .af2_graph_patches import enable_af2_graph_patches
+
+        # Keep pure-JAX graph pruning (extra_msa_skip, template_zero_skip, dead PRNG,
+        # dead dropout) while suppressing af2_sm_patches so ariax-formers owns SM natively.
+        graph_enabled = enable_af2_graph_patches(include_fast_opm=False, skip_sm_opt=True)
+        if graph_enabled:
+            enabled.update(graph_enabled)
+
+        # Preserve FreeBindCraft's VRAM-tiered unchunked caps & fbc_val_only tagging.
+        if not _env_disabled("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP"):
+            max_len = enable_cuda_unchunked_prep(force_install=True)
+            if max_len > 384:
+                enabled["unchunked_prep"] = max_len
+            if not _env_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS"):
+                enabled["flash_chunks"] = True
+        else:
+            enable_cuda_unchunked_prep(max_len=384, val_max_len=384, force_install=True)
+
         from . import af2_kernels_pallas, val_scan
 
         af2_kernels_pallas.reset_pallas_validation_state()
-        val_scan.set_val_single_trunk_scan_active(False)
+        if val_scan.enable_val_single_trunk_scan(require_cuda=True):
+            enabled["val_scan"] = True
         return enabled
 
     flash_backend = None
@@ -1981,6 +2439,11 @@ def enable_cuda_fast_kernels() -> dict:
     if active_cuda_layernorm_mode(fast_kernels=True) == "pallas":
         if enable_cuda_fused_layernorm():
             enabled["fused_ln"] = "pallas"
+
+    trans_mode = active_cuda_fused_transition_mode(fast_kernels=True)
+    if trans_mode != "stock":
+        if enable_cuda_fused_transition():
+            enabled["fused_transition"] = trans_mode
 
     if (
         not _env_disabled("FREEBINDCRAFT_AF2_GRAPH_PATCHES")
@@ -2028,5 +2491,11 @@ def enable_cuda_fast_kernels() -> dict:
     )
     if val_enabled:
         enabled.update(val_enabled)
+
+    from . import af2_remat_policy
+
+    remat_mode = af2_remat_policy.enable_af2_remat_policy_if_opted_in()
+    if remat_mode is not None:
+        enabled["remat_policy"] = remat_mode
 
     return enabled

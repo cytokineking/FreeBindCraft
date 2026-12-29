@@ -1,23 +1,19 @@
 {
-  "version": "0.11.9+fbc5",
+  "version": "0.11.9+fbc8",
   "repository": "https://github.com/cytokineking/metaljax",
-  "source_commit": "932f88b137684bd4b601d99fac279f82316cd1df",
+  "source_commit": "d953c946deaf50aa434cc87406b4f075744bbe85",
   "upstream_base": "7546eb93aa60c6570efdca95836276d03fe70a94",
-  "tag": "v0.11.9-fbc5",
+  "tag": "v0.11.9-fbc8",
   "jax": "0.11.2",
   "jaxlib": "0.11.2",
   "wheel": {
-    "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc5/metaljax-0.11.9+fbc5-py3-none-macosx_26_0_arm64.whl",
-    "sha256": "714b8eee01851d99b32516047281251a4cf839e403f3b61476057f1bd3793fe4"
+    "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc8/metaljax-0.11.9+fbc8-py3-none-macosx_26_0_arm64.whl",
+    "sha256": "4c3767ea111b92d4cc82c68ee6ca76752f635c91123361e4f61805ee786f225c"
   },
   "stock_wheel": {
     "filename": "metaljax-0.11.9-py3-none-macosx_14_0_arm64.whl",
     "sha256": "05ed087f0e8b307aaea0763e45f03e2123ea358de2c117c93e4dca25c882db7f",
     "url": "https://files.pythonhosted.org/packages/17/b3/c7deaa5599ba600bcd8d2647fcb34e9ea424a2f628f34f1a62de5ca08260/metaljax-0.11.9-py3-none-macosx_14_0_arm64.whl"
-  },
-  "source_archive": {
-    "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc5/metaljax-0.11.9-fbc5-source.tar.gz",
-    "sha256": "1ddfa54313bb8ed27a2cd91d071f2ce06f0db4bdf020a46634319b721e49f4a9"
   },
   "mlx_sdk": {
     "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc1/metaljax-fbc1-mlx-sdk.tar.gz",
@@ -32,7 +28,7 @@
     "url": "https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc1/bazel-8.7.0-darwin-arm64",
     "sha256": "575f20fb23955e02f73519befd180df635b4ed0960c60f0e70fcc8d74014a713"
   },
-  "plugin_sha256": "c531652740a043f8370341634063eb22961ad2de8d481ee58b847052b4659696",
+  "plugin_sha256": "baeb4592404e773f72a4b3d1b05aaac3976ea1fdfd024d95459c3dddc873c5c5",
   "hatchling": "1.32.4",
   "publication_status": "published",
   "defaults": {

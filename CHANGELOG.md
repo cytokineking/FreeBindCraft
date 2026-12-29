@@ -3,7 +3,198 @@
 Notable release changes for FreeBindCraft, summarized for protein binder design workflows.
 For detailed hardware benchmarks, methodology, caveats, and raw provenance, see
 [benchmark methods and campaign data](performance_data/README.md) and the
-[benchmark record](performance_data/internal/benchmark-record.md).
+[benchmark record](performance_data/provenance/benchmark-record.md).
+
+## v3.0.0 (2026-12-29)
+
+Integrates the standalone [**`ariax-formers`**](https://github.com/cytokineking/ariax-formers) AlphaFold2 engine across all three
+accelerator families—**NVIDIA CUDA GPUs** (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a`),
+**Google Cloud TPUs** (all three generations `v5e`, `v5p`, and `v6e` auto-enabled with the
+10-op Mosaic stack), and **Apple Silicon** (bundled `MetalJAX 0.11.9+fbc8` full native Metal
+trunk + high-memory flush-threshold unlock, with zero-regression `MetalJAX 0.11.9+fbc7`
+fallback)—delivering up to **`2.41×`** over same-host `v2.8.0` on CUDA (**`18.95×`** over
+FreeBindCraft `v1.0.7` with stock AF2 kernels and OpenMM; **`20–27×`** projected with early exit),
+**`1.19–1.53×`** over `v2.8.0` on Apple M5 Max (`1.45–1.81×` across `512–1,280 aa` unchunked with
+`0` swap), **`+9.6%` to `+14.4%`** end-to-end `C406` (`1.52–1.62×` AF2) across all Cloud TPU
+generations, up to **`70%`** lower peak campaign VRAM, and **`1,536-residue`** unchunked design on
+80–96 GB GPUs (`1,280 aa` verified on M5 Max).
+
+- **Unified `ariax-formers` bridge & `--kernel-backend` control (`functions/ariax_formers_bridge.py`):**
+  - Adds `--kernel-backend auto|ariax|legacy|off` (and `FREEBINDCRAFT_KERNEL_BACKEND`) across
+    CLI, multi-worker coordinators (`functions/design_workers.py`), CUDA, Cloud TPU, and Metal
+    with zero heavy top-level imports.
+  - Integrates exclusively through `ariax-formers`'s public `ariax_formers.af2`, `metal`,
+    and `tpu` APIs with explicit Tier-1 ownership (`__ariax_formers_explicit_api__ = 1` in
+    `functions/__init__.py`) and activates native CUDA 48-block Evoformer, 4-block Extra-MSA,
+    2-block Template-Pair, and 8-layer IEEE-FP32 StructureModule via host-side Tier-1
+    `PackedModelSlabs` injection covering all FreeBindCraft call paths (`val_scan.py`,
+    `af2_padding.py`, `af2_loss_patches.py`, `colabdesign_utils.py`, `cuda_batched_val.py`).
+  - Automatically falls back to `cuEquivariance==0.14.0` + Pallas legacy kernels on unsupported
+    CUDA architectures (e.g., Blackwell datacenter B200 `sm_100a`), when `ariax-formers` is not
+    installed, or when `--kernel-backend legacy` / `AFM_DISABLE=1` is set.
+- **Elastic `cuda_async`, VMM external activation tape, headroom budgeting & Hopper guard:**
+  - Automatically pairs `AFM_EXTERNAL_TAPE=1` with `XLA_PYTHON_CLIENT_PREALLOCATE=false`,
+    `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async`, eager FFI dispatch (`AFM_CMDBUF=0`), and
+    `AFM_EXTERNAL_TAPE_RESERVE_GIB` computed from total GPU VRAM, complex length, scoring
+    backend (`tmol` / `openmm`), and staggered multi-worker rungs so external GPU helpers and
+    co-tenant MPS workers run cleanly down to 16 GB cards (`RTX A4000`).
+  - Automatically sets `AFM_SM90_EXTRA_FAST=0` on Hopper (`cc == (9, 0)`) unless explicitly
+    overridden, avoiding upstream SM90 invalid-argument failures during `256 < L < 512` monomer
+    validation while keeping native CUDA Extra-MSA active across all lengths.
+  - Cuts peak campaign VRAM up to **`−70%`** (`80.0 → 24.4 GiB` on RTX PRO 6000 `P218`,
+    `66.7 → 23.3 GiB` on H100 SXM `P218`, `25.7 → 15.3 GiB` on RTX 5090 `U146`) and lifts
+    verified unchunked AF2 multimer design ceilings to **`512 aa`** (16 GB), **`768 aa`**
+    (24 GB RTX 4090 & 32 GB RTX 5090), **`1,024 aa`** (48 GB L40S), and **`1,536 aa`** on
+    80–96 GB (A100 PCIe, H100 SXM `9.6 s/step`, RTX PRO 6000 `11.6 s/step`).
+- **Strictly equal-work 13-platform fleet results (`119` arms, `0` audit issues):**
+  - **RTX PRO 6000 (`96 GB · sm_120a`):** `U146` **`285.7 /hr`** (`openmm*` MPS `w=3`,
+    **`1.90×`** vs. same-host `v2.8.0`'s `150.4 /hr`, **`18.95×`** vs. `v1.0.7`'s `15.1 /hr`),
+    **`216.9 /hr`** (`tmol` MPS `w=3`, **`14.38×`**), **`192.0 /hr`** (`openmm*` non-MPS,
+    **`1.87×`**), **`128.2 /hr`** (`tmol` non-MPS, **`1.68×`**); `P218` **`88.9 / 115.1* /hr`**
+    (**`1.69–1.89×`**); `C406` **`34.6 / 44.0* /hr`** (**`2.07–2.41×`** vs. `v2.8.0`,
+    **`9.65–12.25×`** vs. `v1.0.7`).
+  - **H100 SXM (`80 GB · sm_90a`):** `U146` **`268.9 /hr`** (`openmm*` MPS `w=3`,
+    **`1.99×`** vs. `v2.8.0`, **`17.12×`** vs. `v1.0.7`), **`180.4 /hr`** (`tmol` MPS `w=3`),
+    **`193.5 /hr`** (`openmm*` non-MPS, **`2.11×`**); `P218` **`69.7 / 120.2* /hr`**
+    (**`1.65–2.17×`**); `C406` **`32.2 / 43.6* /hr`** (**`1.98–2.31×`** vs. `v2.8.0`,
+    **`9.87–13.39×`** vs. `v1.0.7`).
+  - **RTX 5090 / RTX 4090 / L40S / A100 PCIe / RTX A4000:** Consistent **`1.39–2.33×`** gains
+    over same-host `v2.8.0` across all 5 architectures (`RTX 5090` `182.3* /hr` U146 &
+    `36.3* /hr` C406; `RTX 4090` `153.1* /hr` U146 & `24.2* /hr` C406; `L40S` `101.0* /hr` U146
+    & `19.7* /hr` C406; `A100 PCIe` `108.1* /hr` U146 & `15.2* /hr` C406; `RTX A4000`
+    `43.5* /hr` U146 & `5.5* /hr` C406;
+    [v3.0.0 equal-work fleet CSV](performance_data/figures/fleet_throughput_v30.csv) ·
+    [v3.0.0 benchmarks](performance_data/README.md#improvements-in-v300)).
+- **Full 10-op Cloud TPU Mosaic (`functions/ariax_tpu_bridge.py`, all 3 TPU gens auto-enabled):**
+  - Wires all 10 `ariax-formers` Cloud TPU Mosaic kernels (`pallas_ln_bf16`, `fused_pair_residual`,
+    `opm_mosaic`, `msa_row_ln_proj_bias`, `triattn_fused_v2_resident`, `trimul_3stage_resident`,
+    `pair_transition_mosaic`, `evo_pair_boundary_resident`, `fast_ipa_fp32`, and
+    `w3_remat_tiers`) plus `FREEBINDCRAFT_TPU_ALIGN32=1`, eliminating Gen-5 cold-compile blowup
+    (`58.5–86.7 s`) and promoting `v5e`, `v5p`, and `v6e` to automatic `ariax` dispatch.
+  - Same-host equal-work results: **`TPU v5p-8`** `U146` `72.4 → 76.2 /hr` (`+5.2%`),
+    `P218` `44.5 → 48.4 /hr` (`+8.8%`), `C406` `27.3 → 31.0 /hr` (**`+13.6%`**, AF2 **`1.52×`**,
+    **`9.5×`** FreeBindCraft `v1.0.7` H100); **`TPU v6e-4`** `U146` `74.2 → 75.7 /hr` (`+2.0%`, AF2 `1.47×`),
+    `C406` `24.9 → 28.3 /hr` (**`+13.9%`**, AF2 **`1.60×`**, **`8.7×`** FreeBindCraft `v1.0.7` H100);
+    **`TPU v6e-1`** `P218` `15.7 → 16.4 /hr` (`+4.7%`), `C406` `8.04 → 8.81 /hr` (**`+9.6%`**);
+    **`TPU v5e-1`** `P218` `13.5 → 13.8 /hr` (`+2.8%`), `C406` `5.43 → 6.21 /hr` (**`+14.4%`**,
+    AF2 **`1.62×`**); `C406 ΔpLDDT = 0.00009–0.00018`, `padded_tail_grad = 0.00000`.
+- **Full Apple Silicon `MetalJAX 0.11.9+fbc8` native trunk & high-memory flush-threshold unlock (`functions/ariax_metal_bridge.py`, `functions/metal_memory_policy.py`):**
+  - Upgrades pinned Apple Silicon runtime (`installation/metaljax/release.json`,
+    `installation/apple-silicon-requirements.txt`, `extras/check_apple_installation.py`) to
+    **`MetalJAX 0.11.9+fbc8`** (`caps=0xdffffbff`, `caps_v2=0xfffedffffbff`), activating all 7
+    native Metal full-trunk hooks (`metal_slab_injector`, `evo_trunk_grad_m8`,
+    `extra_msa_pair_only`, `template_stack_m7`, `flash_ipa_fp32`, `lowercache_m7`, `pool_rng_m8`)
+    automatically when `MetalJAX` exposes `caps & (0x4000 | 0x8000)`, paired with
+    `resolve_m6_flush_env()` (`FREEBINDCRAFT_METAL_M6_FLUSH_UNLOCK`, 84/70 GiB flush thresholds
+    on 128 GiB Macs). Existing `MetalJAX 0.11.9+fbc7` (`caps=0x3ff`) installs stay cleanly gated
+    on `v2.8.0`'s `fbc7` `T=4` stack (`0.0%` regression, with a graceful upgrade warning in
+    `extras/check_apple_installation.py`).
+  - Same-host Apple M5 Max (`128 GiB`, `MetalJAX 0.11.9+fbc8`) results: `U146` `30.6 → 36.3 /hr`
+    (**`1.19×`**, **`2.3×`** FreeBindCraft `v1.0.7` H100, paired `seed=1`), `P218` `13.5 → 20.2 /hr` (**`1.49×`**),
+    `C406` `4.66 → 7.14 /hr` (**`1.53×`**, **`2.2×`** FreeBindCraft `v1.0.7` H100), and verified unchunked
+    `512–1,280 aa` design scaling **`1.45–1.81×`** (`50.2 s/step` at **`1,280 aa`**, `0` swap).
+    Parity: `design_p218 1.82×` (`Δloss 0.00098`), `val_p218 1.61×` (`model_2 ΔpLDDT 0.00011`),
+    `t4_u146 1.87×`, `19/19` live Metal unit tests passing.
+- **Installer/Docker packaging, 3-way parity & smoke verification:**
+  - `install_linux.sh`, `install_apple_silicon.sh`, and `Dockerfile` install
+    [`ariax-formers`](https://github.com/cytokineking/ariax-formers) (`ariax-formers>=0.1.0`)
+    from PyPI automatically (`--no-ariax-formers` opt-out, `--ariax-formers SPEC` /
+    `FREEBINDCRAFT_ARIAX_FORMERS_SPEC` override), prebuilding CUDA kernels on Linux while
+    keeping `cuequivariance*==0.14.0` as fallback.
+  - Harmonizes `LICENSE` (`Ariax Bio Source-Available License 1.2`, `LicenseRef-AriaxBio-SAL-1.2`,
+    Section 9), `AGENTS.md`, `CLAUDE.md`, `.claude/settings.json`, `docs/AI_POLICY_RATIONALE.md`,
+    and `LICENSES/` across repository, container, and source SPDX headers.
+  - Verified via 3-way CUDA parity vs. stock `--no-fast-kernels` (`0.00001–0.00051` pLDDT and
+    `0.00003–0.00029` `i_pTM` on 3-helix PD-L1 complex validation—`3.4×` closer `i_pTM` at `r=3`
+    than legacy kernels—`0.00043` pLDDT on `r=0` Ubiquitin monomer, `0.00000` graph-patch
+    isolation delta), Cloud TPU parity (`C406 ΔpLDDT = 0.00009–0.00018`,
+    `padded_tail_grad = 0.00000`), Apple Silicon native Metal parity (`model_2 ΔpLDDT = 0.00011`,
+    `Δloss = 0.00098`), and live filtered PD-L1 acceptance smoke testing.
+
+## v2.8.0 (2026-12-23)
+
+Delivers multi-architecture NVIDIA CUDA kernel acceleration (Ampere through Blackwell),
+first-class Google Cloud TPU support (`v5e` / `v6e` / `v5p`) with a vendored JAX/Pallas
+Mol-1 backend (`mol1_tpu`), the Apple Silicon `MetalJAX 0.11.9+fbc7` batched design and
+validation stack, an epitope-aligned Mol-1 interface pose gate with 18-column 4-tier
+ranking, and an 84% reduction in redundant unit tests alongside full 14-SKU fleet
+throughput benchmarks.
+
+- **Multi-architecture NVIDIA CUDA optimizations (Ampere → Blackwell):**
+  - Adds BF16 Evoformer/ExtraMSA parameter casting (`functions/af2_weights_bf16.py`),
+    custom Pallas/Triton fused LayerNorm and Mode-A `PairTransition` kernels
+    (`functions/af2_kernels_pallas.py`), Hopper SM90 WGMMA `TriangleAttention`
+    (`functions/cuda_triattn_sm90.py`, unlocking **1,280-residue** unchunked/chunked
+    design on 80 GB H100 via `chunk_b=256`), in-process `jax.vmap` batched complex/monomer
+    validation (`functions/cuda_batched_val.py`), CUDA policy dispatch
+    (`functions/cuda_policy.py`), and `cuda_async` memory pool support
+    (`functions/cuda_mempool.py`).
+  - Lifts same-host **RTX PRO 6000** Ubiquitin `146 aa` throughput to **`143.0 /hr`**
+    (`openmm*` MPS `w=3`, **`9.48×`** vs. `v1.0.7`'s `15.1 /hr`, **`+13.7%`** over
+    same-host `v2.7.0`'s `125.8 /hr`), **`112.5 /hr`** (`tmol` MPS `w=3`, **`7.46×`**),
+    **`102.5 /hr`** (`openmm*` non-MPS, **`6.80×`**), and **`72.8 /hr`** (`tmol` non-MPS,
+    **`4.83×`**, **`+5.5%`** over `v2.7.0`).
+  - Lifts same-host **H100 SXM** to **`137.1 /hr`** (`openmm*` MPS `w=3`, **`8.73×`** vs.
+    `v1.0.7`'s `15.7 /hr`, **`+5.4%`** over `v2.7.0`) and **`18.9 /hr`** (`openmm*`,
+    **`5.79×`**) / **`16.5 /hr`** (`tmol`, **`5.07×`**) on 406-residue CA2—the fastest
+    single-GPU CA2 throughput in the fleet.
+  - Benchmarked with direct same-SKU `v1.0.7` baselines across **8 NVIDIA GPUs**
+    (`RTX PRO 6000`, `H100 SXM`, `RTX 5090`, `L40S`, `L40`, `RTX 4090`, `A100 PCIe`,
+    `RTX A4000`): **`2.83–9.48×`** on U146 and **`3.29–5.79×`** on C406
+    ([fleet ledger CSV](performance_data/figures/fleet_throughput_v28.csv) ·
+    [v2.8.0 fleet benchmarks](performance_data/README.md#improvements-in-v280)).
+- **Google Cloud TPU support (`v5e`, `v6e`, `v5p`) & vendored `mol1_tpu`:**
+  - Adds end-to-end Cloud TPU execution (`functions/tpu_policy.py`, `functions/tpu_env.py`,
+    Pallas TPU `TriangleAttention`, automatic per-chip worker scheduling via `--gpus`, and
+    async CPU `tmol` relaxation; OpenMM is cleanly blocked on TPU).
+  - Measured across 5 Cloud TPU configurations (6 slice layouts, async CPU `tmol`):
+    - Single chip: **`19.5 /hr`** U146 / **`5.5 /hr`** C406 on `v5e-1` (`1.45×` C406 fast
+      kernels), **`25.3 /hr`** / **`8.0 /hr`** on `v6e-1` (`1.52×` C406 fast kernels), and
+      **`24.8 /hr`** / **`8.8 /hr`** on `v5p` 1-chip (`1.67×` C406 fast kernels).
+    - 4-chip slices: **`54.2 /hr`** U146 (`62.9 /hr` warm) / **`16.9 /hr`** C406 on
+      `v5e-4`, **`74.3 /hr`** U146 (`87.7 /hr` warm) / **`24.9 /hr`** C406 on `v6e-4`, and
+      **`72.1 /hr`** U146 / **`27.4 /hr`** C406 (`28.6 /hr` warm) on `v5p-8`—the fastest
+      CA2 throughput across all tested hardware.
+  - Vendors JAX/Pallas `functions/mol1_tpu/` and wires `extras/install_colabfold_af3.sh --tpu`
+    for `cf-af3 --model=mol1` on Cloud TPU VMs—including 128-row chunked MSA embedding &
+    MSA stack, compact `uint8`/`bool` 20-pass MSA buffers, deterministic XLA depth
+    bucketing, optional `FREEBINDCRAFT_MOL1_TPU_MAX_MSA` cap, and `--job` `modelSeeds`
+    support so deep MSAs fit cleanly on 16 GiB `v5e-1` without XLA cache thrashing;
+    verified live on `v6e-1` scoring PD-L1 at **`30.1 s/design`**, catching a real
+    `pose_mismatch` (`iB-RMSD = 16.83 Å`, `Fnat = 0.14`) alongside a passing `ok` design
+    (`iB-RMSD = 1.59 Å`, `Fnat = 0.93`, `ipTM = 0.9411`), plus zero-refold
+    `--finalize-only --no-mol1-pose-gate` re-gating.
+- **Apple Silicon `MetalJAX 0.11.9+fbc7` acceleration stack:**
+  - Upgrades default Apple Silicon setup (`install_apple_silicon.sh`,
+    `extras/check_apple_installation.py`) to `MetalJAX 0.11.9+fbc7` (`caps=0x3ff`), adds
+    native solo-worker `T=4` batched design (`functions/metal_batched_design.py`, `N <= 256`
+    on `≥ 64 GiB` Macs; disable via `FREEBINDCRAFT_METAL_DESIGN_BATCH=0`), and native
+    batched validation (`functions/metal_batched_val.py`, `B=2` complex / `B=10` monomer).
+  - On a 128 GiB Apple M5 Max (`macOS 27.0.1`, `0` swap pageouts), reaches **`31.2 /hr`**
+    external U146 (`30.3 /hr` batch-2 warm; `31.9 /hr` warm scalar, **`2.07×`** vs.
+    `--no-fast-kernels`'s `15.4 /hr` and **`~1.97×`** vs. `v2.1.0 fbc5`'s `16.2 /hr`),
+    **`13.5 /hr`** PD-L1 (`218 aa`), and **`4.7 /hr`** CA2 (`406 aa`, **`>3×`** vs.
+    `--no-fast-kernels` which timed out at `3,600 s` after 1/2 trajectories).
+- **Mol-1 epitope-aligned interface pose gate & 18-column 4-tier ranking:**
+  - Replaces global target-aligned binder Cα RMSD gating with a strict epitope-aligned
+    interface pose gate (`functions/mol1_utils.py`): freezes target epitope (`< 10 Å`),
+    binder interface (`< 8 Å`), and native residue contacts (`< 5 Å`) on the reference AF2
+    complex, superimposes on target epitope backbone (`N, CA, C, O`), and requires
+    **`Mol1_iB_RMSD <= 2.5` Å** (`--mol1-max-rmsd`), **`Mol1_Fnat >= 0.50`**, and
+    **`Mol1_Epitope_RMSD <= 2.5` Å** alongside `Mol1_has_clash == 0`.
+  - Upgrades `Mol1/mol1_scores.csv` from 12 to 18 columns (migrating legacy rows
+    automatically and recomputing interface metrics offline from cached CIFs while
+    preserving legacy `ok` verdicts when cached CIFs are absent), enforces strict 4-tier
+    ranking (`ok` → `unverified_pose` → `pose_mismatch` → `clash` → `failed`), and adds
+    `--no-mol1-pose-gate` for clash-only ranking.
+- **Release hardening, license notices, and test-suite overhaul:**
+  - Resolved RC P0/P1 seams (D2H sync regression in design loops, CI coverage gaps, and
+    updated `THIRD_PARTY_LICENSES.md` notices for vendored TPU/CUDA/Metal components).
+  - Streamlined redundant unit tests by **84.1%** (`66 → 21` test
+    files, `887 → 141` tests, `−45,808` lines removed) while preserving and tightening
+    repository contract linting (`13/13`), pure-stdlib tests (`34/34`), CPU-JAX seam and
+    5.3 GB real-weight AF2 parity tests (`99/99`), live Apple Silicon Metal GPU parity
+    (`5/5`), and `tmol` physics/FreeSASA tests (`8/8`).
 
 ## v2.7.0 (2026-12-18)
 
@@ -278,7 +469,7 @@ on 16–48 GB workstation GPUs.
     **4.33×** faster than `v1.0.7`'s `1,181.3 s` OpenMM run), and on 4-length PD-L1 from
     `86.9` to `47.3 s` (**−45.6%**). A separate confirmatory paired run on a second RTX
     PRO 6000 Server host also showed `7/7` faster `v2.3.0` external throughput (`+1.7%`
-    to `+10.9%`; full host/driver provenance in the [benchmark record](performance_data/internal/benchmark-record.md)).
+    to `+10.9%`; full host/driver provenance in the [benchmark record](performance_data/provenance/benchmark-record.md)).
     In a 20-complex check, in-memory scoring matched standalone
     rescoring of the same relaxed PDBs within **≤ 0.01 REU** (**≤ 0.04 REU** after
     `Bio.PDB` re-alignment).

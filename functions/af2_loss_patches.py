@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Lane A3 AF2 model/loss compilation hooks and static empty-extra-MSA seam.
 
@@ -55,7 +55,15 @@ def install_model_loss_hooks(cdu_mod=None) -> bool:
         if isinstance(res, dict) and "prev_fn" not in res:
             runner = res.get("runner")
             if runner is not None and callable(getattr(runner, "apply", None)):
-                res["prev_fn"] = cdu.jax.jit(cdu._build_prev_only_callable(self, runner))
+                from . import ariax_formers_bridge
+
+                raw_prev_fn = cdu._build_prev_only_callable(self, runner)
+                res["prev_fn"] = ariax_formers_bridge.wrap_af2_jitted_callable(
+                    raw_prev_fn,
+                    cfg=getattr(runner, "config", cfg),
+                    stopped_recycle=True,
+                    jax_mod=cdu.jax,
+                )
                 res["_fbc_prev_fn_compiled"] = False
         return res
 

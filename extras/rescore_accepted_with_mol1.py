@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Standalone pure-stdlib Mol-1 rescoring and ranking CLI for existing FreeBindCraft runs.
 
@@ -55,8 +55,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help=f"Diffusion steps per sample (default: {mol1_utils.DEFAULT_MOL1_STEPS})")
     p.add_argument("--seed", "--mol1-seed", dest="seed", type=int, default=mol1_utils.DEFAULT_MOL1_SEED,
                    help=f"Random seed (default: {mol1_utils.DEFAULT_MOL1_SEED})")
-    p.add_argument("--max-rmsd", "--mol1-max-rmsd", dest="max_rmsd", type=float, default=mol1_utils.DEFAULT_MOL1_MAX_RMSD,
-                   help=f"Target-aligned binder CA RMSD cutoff in A (<= 0 disables; default: {mol1_utils.DEFAULT_MOL1_MAX_RMSD})")
+    p.add_argument("--max-rmsd", "--mol1-max-rmsd", dest="max_rmsd", type=float, default=None,
+                   help=f"Epitope-aligned binder interface backbone RMSD (iB-RMSD) ceiling in A (<= 0 disables pose gate; default: {mol1_utils.DEFAULT_MOL1_MAX_RMSD})")
+    p.add_argument("--pose-gate", "--mol1-pose-gate", dest="pose_gate", action=argparse.BooleanOptionalAction, default=None,
+                   help="Enable or disable the Mol-1 epitope-aligned interface pose gate (default: on; steric clash veto remains active)")
     p.add_argument("--no-template", "--mol1-no-template", dest="no_template", action="store_true", default=False,
                    help="Disable target structural template conditioning")
     p.add_argument("--no-msa", "--mol1-no-msa", dest="no_msa", action="store_true", default=False,
@@ -193,8 +195,8 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"Mol-1 rescore: total={summary['total']} attempted={summary['attempted']} "
                 f"scored={summary['scored']} cached={summary['cached']} re_gated={summary['re_gated']} "
-                f"ok={summary['ok']} pose_mismatch={summary['pose_mismatch']} "
-                f"clash={summary['clash']} failed={summary['failed']}",
+                f"ok={summary['ok']} unverified_pose={summary.get('unverified_pose', 0)} "
+                f"pose_mismatch={summary['pose_mismatch']} clash={summary['clash']} failed={summary['failed']}",
                 flush=True,
             )
 

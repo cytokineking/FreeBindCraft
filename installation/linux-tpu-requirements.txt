@@ -1,0 +1,47 @@
+# Python 3.12 Linux/x86_64 Google Cloud TPU profile (v5e, v6e Trillium, v5p Megacore).
+# Qualified stack: CPython 3.12, jax[tpu]==0.11.2, libtpu==0.0.48.1 (avoid jax 0.12.1 / libtpu 0.0.53.3).
+# OpenMM/pdbfixer are intentionally omitted: Cloud TPU VMs use async CPU tmol or async CPU PyRosetta.
+-f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+absl-py==2.5.1
+biopython==1.88
+chex==0.1.92
+cloudpickle==3.1.2
+colabdesign @ git+https://github.com/sokrypton/ColabDesign.git@8fd167defd1b0f98e29f00584ff4f3987e6935dc
+dm-haiku==0.0.17
+dm-tree==0.1.10
+einops==0.8.2
+etils==1.14.0
+ffmpeg-python==0.2.0
+filelock==4.2.12
+flax==0.12.10
+freesasa==2.2.1
+fsspec==2026.9.0
+gcsfs==2026.12.0
+immutabledict==4.3.1
+jax[tpu]==0.11.2
+jaxlib==0.11.2
+jmp==0.0.4
+joblib==1.6.0
+libtpu==0.0.48.1
+matplotlib==3.11.2
+ml-collections==1.1.0
+ml-dtypes==0.6.0
+msgpack==1.2.3
+networkx==3.7
+numpy==2.5.4
+opt-einsum==3.4.0
+optax==0.2.8
+orbax-checkpoint==0.12.7
+pandas==3.0.6
+pillow==13.0.0
+protobuf==7.36.2
+psutil==7.2.2
+pyyaml==6.0.3
+requests==2.34.2
+scipy==1.18.1
+seaborn==0.13.2
+simplejson==4.2.0
+tabulate==0.10.0
+tensorstore==0.1.85
+tqdm==4.70.1
+zstandard==0.25.0

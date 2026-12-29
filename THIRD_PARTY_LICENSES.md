@@ -2,8 +2,11 @@
 
 FreeBindCraft incorporates, builds upon, or downloads upstream software, bundled tools,
 data files, and runtime libraries under their respective original licenses, preserved
-below. Ariax Bio, LLC's original material designated in this release is governed by
-[LICENSE](LICENSE) (`LicenseRef-AriaxBio-SAL-1.0`); earlier grants continue on their own
+below (also collected with standalone upstream license texts under
+[LICENSES/THIRD_PARTY_NOTICES.md](LICENSES/THIRD_PARTY_NOTICES.md)). Ariax Bio, LLC's
+original material designated in this release is governed by
+[LICENSE](LICENSE) (`LicenseRef-AriaxBio-SAL-1.2`, including [AGENTS.md](AGENTS.md) and
+[CLAUDE.md](CLAUDE.md) under Section 9); earlier grants continue on their own
 terms for the material they covered, and third-party and upstream components retain
 their original licenses regardless of whether they are bundled, downloaded at install
 time, or invoked at runtime.
@@ -191,14 +194,16 @@ THE SOFTWARE.
 
 | Component | Repository / Source | License |
 | --- | --- | --- |
+| `ariax-formers` (`>=0.1.0`) *(CUDA, Cloud TPU, Apple Silicon)* | https://github.com/cytokineking/ariax-formers | Ariax Bio Source-Available License 1.2 (`LicenseRef-AriaxBio-SAL-1.2`, `Copyright (c) 2026 Ariax Bio, LLC`; free for academic research, internal commercial R&D/production, and non-hosted contracted design; commercial license required for third-party hosted/API services) |
 | `tmol` & `tmol-ops-cu12` (`1.0.0`) | https://github.com/RosettaCommons/tmol | BSD-3-Clause (`Copyright (c) 2026, Institute for Protein Design, University of Washington`; retain full copyright notice, conditions, and disclaimer when redistributing) |
 | `sc-rs` (`functions/sc`) | https://github.com/cytokineking/sc-rs | MIT (`installation/sc-rs-Cargo.lock` lists statically linked Rust crate dependencies and their upstream notices) |
 | `FreeSASA` | https://github.com/mittinatten/freesasa | MIT |
 | `PDBFixer` | https://github.com/openmm/pdbfixer | MIT |
 | `PyTorch` | https://pytorch.org | BSD-3-Clause |
 | `JAX` | https://github.com/jax-ml/jax | Apache-2.0 |
-| `MetalJAX` (`metaljax 0.11.9+fbc5`) *(Apple Silicon)* | https://github.com/cytokineking/metaljax (upstream: https://github.com/eterevsky/metaljax) | Apache-2.0 (`Copyright (c) Oleg Eterevsky`; includes OpenXLA/PJRT under Apache-2.0 and vendored Apple `MLX` under MIT; preserve wheel `LICENSE`, `LICENSES/MLX-MIT.txt`, and `THIRD_PARTY_NOTICES` when redistributing) |
+| `MetalJAX` (`metaljax 0.11.9+fbc8`) *(Apple Silicon)* | https://github.com/cytokineking/metaljax (upstream: https://github.com/eterevsky/metaljax) | Apache-2.0 (`Copyright (c) Oleg Eterevsky`; includes OpenXLA/PJRT under Apache-2.0 and vendored Apple `MLX` under MIT; preserve wheel `LICENSE`, `LICENSES/MLX-MIT.txt`, and `THIRD_PARTY_NOTICES` when redistributing) |
 | `MLX` (vendored in `metaljax`) *(Apple Silicon)* | https://github.com/ml-explore/mlx | MIT (`Copyright (c) 2023 Apple Inc.`) |
+| `libtpu` (`0.0.48.1`) *(Linux Cloud TPU)* | https://storage.googleapis.com/jax-releases/libtpu_releases.html | Google Cloud TPU runtime binary wheel (downloaded via `installation/linux-tpu-requirements.txt`; not bundled in FreeBindCraft; subject to Google Cloud TPU runtime terms) |
 | `cuEquivariance` (`cuequivariance`, `cuequivariance-jax`) | https://github.com/NVIDIA/cuEquivariance | Apache-2.0 (`Copyright (c) NVIDIA CORPORATION & AFFILIATES`) |
 | `cuEquivariance Ops` (`cuequivariance-ops-cu12`, `cuequivariance-ops-jax-cu12`, `0.14.0`) *(Linux CUDA)* | https://pypi.org/project/cuequivariance-ops-cu12/ | License Agreement for NVIDIA Math Libraries Software Development Kits (`LicenseRef-NvidiaProprietary`; proprietary binary wheels with package `Third_party_attr.txt` notices and redistribution conditions; automatic Tier-2 cuDNN/stock runtime fallback if omitted) |
 | NVIDIA CUDA runtime wheels (`nvidia-*-cu12`, `cuda-bindings`) & base container image *(Linux CUDA)* | https://developer.nvidia.com/cuda-toolkit | NVIDIA CUDA Toolkit / Math Libraries End User License Agreements (`LicenseRef-NvidiaProprietary`) |
@@ -227,25 +232,27 @@ permitted under Section 4 of [LICENSE](LICENSE)):
    CUDA runtime wheels carry specific SDK redistribution terms and `Third_party_attr.txt`
    attribution obligations; either verify compliance for your distribution or omit
    proprietary NVIDIA wheels and let recipients install them directly.
-3. **Preserve upstream notices:** Retain `/app/LICENSE`, `/app/THIRD_PARTY_LICENSES.md`,
-   DeepMind's `/app/params/LICENSE` (`CC-BY-4.0`), and full BSD-3-Clause / MIT / LGPL /
-   GPL notices for installed runtime packages.
+3. **Preserve upstream notices:** Retain `/app/LICENSE`, `/app/AGENTS.md`, `/app/CLAUDE.md`,
+   `/app/LICENSES/`, `/app/THIRD_PARTY_LICENSES.md`, DeepMind's `/app/params/LICENSE`
+   (`CC-BY-4.0`), and full BSD-3-Clause / MIT / LGPL / GPL notices for installed runtime
+   packages.
 
 ---
 
-## 8. Optional Mol-1 Co-Folding Runtime (`cf-af3`) and Model Weights
+## 8. Optional Mol-1 Co-Folding Runtime (`cf-af3`, Vendored TPU Engine) and Model Weights
 
-FreeBindCraft's optional Mol-1 validation and ranking path (`--mol1`, `--rank-by mol1`)
-invokes an external, user-installed `cf-af3` executable built from upstream `colabfold-cuda`
-or `colabfold-metal` (optionally set up via `extras/install_colabfold_af3.sh`). Neither the
-`cf-af3` binary nor Mol-1 model weights are bundled in FreeBindCraft or installed by default;
-both are strictly opt-in and retain their own upstream licenses:
+FreeBindCraft's optional Mol-1 validation and ranking path (`--mol1`, `--rank-by mol1`) supports:
+1. On **Linux NVIDIA CUDA** and **Apple Silicon Metal**, an external user-installed native `cf-af3` executable built from upstream `colabfold-cuda` or `colabfold-metal` (optionally set up via `extras/install_colabfold_af3.sh`).
+2. On **Google Cloud TPU** (`v5e`, `v6e`, `v5p`), a vendored pure-JAX + Pallas Mosaic Cloud TPU inference backend (`functions/mol1_tpu/`) paired with an external user-installed pure-CPU `af3-featurise` / `fetch-weights` front-end built from `sokrypton/colabfold-cpp` via `extras/install_colabfold_af3.sh --tpu`.
 
-- **`sokrypton/colabfold-cuda` and `sokrypton/colabfold-metal` (`cf-af3` runtime):**
-  - Sources: https://github.com/sokrypton/colabfold-cuda (Linux NVIDIA CUDA) and
-    https://github.com/sokrypton/colabfold-metal (Apple Silicon Metal).
-  - License: **Beerware License (Revision 42)** (`Sergey Ovchinnikov`; verbatim notice
-    preserved in Section 5 above).
+Neither the native `cf-af3` / `af3-featurise` binaries nor Mol-1 model weights are bundled in FreeBindCraft or installed by default; upstream components and derived algorithms retain their own original licenses and notices:
+
+- **`sokrypton/colabfold-cuda`, `sokrypton/colabfold-metal`, and `sokrypton/colabfold-cpp`:**
+  - Sources: https://github.com/sokrypton/colabfold-cuda (Linux NVIDIA CUDA),
+    https://github.com/sokrypton/colabfold-metal (Apple Silicon Metal), and
+    https://github.com/sokrypton/colabfold-cpp (CPU `af3-featurise` / `fetch-weights` used on Cloud TPU).
+  - License: **Beerware License (Revision 42)** (`Sergey Ovchinnikov`; verbatim notice preserved in Section 5 above).
+  - **Vendored Cloud TPU port (`functions/mol1_tpu/`):** `functions/mol1_tpu/model.py`, `functions/mol1_tpu/scoring.py`, `functions/mol1_tpu/weights.py`, and `functions/mol1_tpu/cli.py` port and transcribe the `cf-af3 --model=mol1` execution graph, confidence scoring, OXT/mmCIF formatting, and `af3-any-model` weight decoding logic from `sokrypton/colabfold-cuda` (retaining Sergey Ovchinnikov's Beerware License notice in Section 5 above) and implement Molence Bio's Apache-2.0 Mol-1 model architecture. Ariax Bio, LLC's original Cloud TPU JAX/Pallas Mosaic port and orchestration layer are governed by [LICENSE](LICENSE), without restricting upstream rights in derived upstream code or architecture.
 - **Mol-1 model code and checkpoint weights (Molence Bio):**
   - Source: https://github.com/molence/Mol-1
   - Technical report: https://arxiv.org/abs/2612.08103 (*Mol-1: Open Frontier Biomolecular Intelligence*, Molence Research Team, 2026).

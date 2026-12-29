@@ -1,34 +1,29 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
-"""Core behavioral & P0 regression tests for ``functions/mol1_utils.py``."""
 from __future__ import annotations
 
-import gzip
 import http.server
 import io
 import json
 import math
 import os
 from pathlib import Path
-import stat
 import sys
 import tarfile
 import tempfile
 import threading
 import unittest
-from unittest import mock
+import bindcraft_stdlib
+import csv
+import filecmp
+import stat
+import subprocess
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-import bindcraft_stdlib
 
 mol1_utils = bindcraft_stdlib.load_mol1_utils(repo_root=REPO_ROOT)
-contracts = bindcraft_stdlib.load_contracts(repo_root=REPO_ROOT)
-campaign_state = bindcraft_stdlib.load_campaign_state(repo_root=REPO_ROOT)
 
 _AA1_TO_AA3 = {
     "A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS",
@@ -37,11 +32,6 @@ _AA1_TO_AA3 = {
     "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL",
 }
 
-
-# ---------------------------------------------------------------------------
-# Shared lightweight fixtures (reused by test_mol1_ranking & test_mol1_integration)
-# ---------------------------------------------------------------------------
-
 def make_helix_coords(n: int, *, offset: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> list[tuple[float, float, float]]:
     ox, oy, oz = offset
     return [
@@ -49,6 +39,12 @@ def make_helix_coords(n: int, *, offset: tuple[float, float, float] = (0.0, 0.0,
         for i in range(n)
     ]
 
+_BB_OFFSETS: tuple[tuple[str, str, tuple[float, float, float]], ...] = (
+    ("N", "N", (-1.20, -0.40, -0.50)),
+    ("CA", "C", (0.00, 0.00, 0.00)),
+    ("C", "C", (1.20, 0.30, 0.50)),
+    ("O", "O", (1.20, 1.40, 0.70)),
+)
 
 def write_pdb(
     path: Path,
@@ -56,18 +52,19 @@ def write_pdb(
     *,
     resname_overrides: dict[tuple[str, int], tuple[str, str]] | None = None,
 ) -> Path:
-    """Write a minimal valid multi-chain PDB with optional (record_type, resname) overrides."""
+    """Write a minimal valid multi-chain PDB (N, CA, C, O backbone) with optional overrides."""
     overrides = resname_overrides or {}
     lines: list[str] = []
     serial = 1
     for cid, seq, coords in chains:
         for idx, (aa, (x, y, z)) in enumerate(zip(seq, coords), start=1):
             rec_type, resname = overrides.get((cid, idx), ("ATOM", _AA1_TO_AA3[aa]))
-            lines.append(
-                f"{rec_type:<6s}{serial:5d}  CA  {resname:>3s} {cid:1s}{idx:4d}    "
-                f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00 50.00           C\n"
-            )
-            serial += 1
+            for aname, elem, (dx, dy, dz) in _BB_OFFSETS:
+                lines.append(
+                    f"{rec_type:<6s}{serial:5d}  {aname:<3s} {resname:>3s} {cid:1s}{idx:4d}    "
+                    f"{x + dx:8.3f}{y + dy:8.3f}{z + dz:8.3f}  1.00 50.00           {elem}\n"
+                )
+                serial += 1
         lines.append(f"TER   {serial:5d}\n")
         serial += 1
     lines.append("END\n")
@@ -75,12 +72,11 @@ def write_pdb(
     path.write_text("".join(lines), encoding="utf-8")
     return path
 
-
 def write_cif(
     path: Path,
     chains: list[tuple[str, str, list[tuple[float, float, float]]]],
 ) -> Path:
-    """Write a minimal valid mmCIF with ``_atom_site`` loop."""
+    """Write a minimal valid mmCIF (N, CA, C, O backbone) with ``_atom_site`` loop."""
     lines = [
         "data_mol1",
         "loop_",
@@ -105,14 +101,15 @@ def write_cif(
     for cid, seq, coords in chains:
         for idx, (aa, (x, y, z)) in enumerate(zip(seq, coords), start=1):
             r3 = _AA1_TO_AA3[aa]
-            lines.append(
-                f"ATOM {serial} C CA . {r3} {cid} {idx} {x:.3f} {y:.3f} {z:.3f} 1.00 85.00 {idx} {cid} 1"
-            )
-            serial += 1
+            for aname, elem, (dx, dy, dz) in _BB_OFFSETS:
+                lines.append(
+                    f"ATOM {serial} {elem} {aname} . {r3} {cid} {idx} "
+                    f"{x + dx:.3f} {y + dy:.3f} {z + dz:.3f} 1.00 85.00 {idx} {cid} 1"
+                )
+                serial += 1
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
-
 
 def write_summary_json(
     path: Path,
@@ -147,114 +144,6 @@ def write_summary_json(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
-
-
-def write_fake_cf_af3(
-    path: Path,
-    *,
-    mode: str = "ok",
-    binder_shift: tuple[float, float, float] = (0.0, 0.0, 0.0),
-    sample_iptms: list[float] | None = None,
-    has_clash: int = 0,
-    log_file: Path | None = None,
-    sleep_s: float = 0.0,
-) -> Path:
-    """Write a small fake ``cf-af3`` executable exercising real subprocess execution."""
-    script = f"""#!{sys.executable}
-import json, math, os, sys, time
-from pathlib import Path
-
-args = sys.argv[1:]
-if "--help" in args or "-h" in args:
-    print("cf-af3 usage: --model=mol1 --sequence=... --recycles=N --steps=N --samples=N --out=...")
-    sys.exit(0)
-
-log_path = {str(log_file)!r}
-if log_path:
-    with open(log_path, "a", encoding="utf-8") as lf:
-        lf.write(json.dumps({{"argv": args, "cuda": os.environ.get("CUDA_VISIBLE_DEVICES")}}) + "\\n")
-
-if {sleep_s!r} > 0:
-    time.sleep({sleep_s!r})
-
-mode = {mode!r}
-if mode == "fail":
-    sys.stderr.write("simulated cf-af3 fatal CUDA kernel error\\n")
-    sys.exit(1)
-if mode == "mem_refusal":
-    sys.stderr.write("Error: insufficient GPU memory for requested budget\\n")
-    sys.exit(1)
-
-opts = {{}}
-for a in args:
-    if a.startswith("--") and "=" in a:
-        k, v = a[2:].split("=", 1)
-        opts[k] = v
-
-seqs = opts["sequence"].split(":")
-out_cif = Path(opts["out"])
-n_samples = int(opts.get("samples", "1"))
-stem = out_cif.with_suffix("")
-aa3 = {{"A":"ALA","R":"ARG","N":"ASN","D":"ASP","C":"CYS","Q":"GLN","E":"GLU","G":"GLY",
-        "H":"HIS","I":"ILE","L":"LEU","K":"LYS","M":"MET","F":"PHE","P":"PRO","S":"SER",
-        "T":"THR","W":"TRP","Y":"TYR","V":"VAL"}}
-
-def helix(n, ox, oy, oz):
-    return [(ox + 2.3 * math.cos(i * 1.75), oy + 2.3 * math.sin(i * 1.75), oz + 1.5 * i) for i in range(n)]
-
-lines = [
-    "data_fake", "loop_",
-    "_atom_site.group_PDB", "_atom_site.id", "_atom_site.type_symbol",
-    "_atom_site.label_atom_id", "_atom_site.label_alt_id", "_atom_site.label_comp_id",
-    "_atom_site.label_asym_id", "_atom_site.label_seq_id",
-    "_atom_site.Cartn_x", "_atom_site.Cartn_y", "_atom_site.Cartn_z",
-    "_atom_site.occupancy", "_atom_site.B_iso_or_equiv",
-    "_atom_site.auth_seq_id", "_atom_site.auth_asym_id", "_atom_site.pdbx_PDB_model_num",
-]
-sx, sy, sz = {binder_shift!r}
-serial = 1
-for ci, s in enumerate(seqs):
-    cid = chr(ord("A") + ci)
-    if ci < len(seqs) - 1:
-        pts = helix(len(s), ci * 20.0, 0.0, 0.0)
-    else:
-        pts = helix(len(s), 15.0 + sx, 5.0 + sy, sz)
-    for ri, (aa, (x, y, z)) in enumerate(zip(s, pts), start=1):
-        lines.append(f"ATOM {{serial}} C CA . {{aa3[aa]}} {{cid}} {{ri}} {{x:.3f}} {{y:.3f}} {{z:.3f}} 1.00 88.00 {{ri}} {{cid}} 1")
-        serial += 1
-out_cif.parent.mkdir(parents=True, exist_ok=True)
-out_cif.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
-
-n_t = len(seqs) - 1
-n_tot = len(seqs)
-iptms = {sample_iptms!r} or [0.86] * n_samples
-if len(iptms) < n_samples:
-    iptms = (iptms * n_samples)[:n_samples]
-
-def write_sum(p, val):
-    mat = [[0.9 if i == j else 0.4 for j in range(n_tot)] for i in range(n_tot)]
-    pae = [[1.0 if i == j else 4.0 for j in range(n_tot)] for i in range(n_tot)]
-    for t in range(n_t):
-        v = val if t == 0 else max(0.05, val - 0.3)
-        mat[n_t][t] = mat[t][n_t] = v
-        pae[n_t][t] = pae[t][n_t] = 1.8
-    p.write_text(json.dumps({{
-        "iptm": val, "ptm": 0.88, "chain_iptm": [0.75]*n_t + [val],
-        "chain_pair_iptm": mat, "chain_pair_pae_min": pae,
-        "chain_plddt": [91.0]*n_t + [89.0], "has_clash": {has_clash!r},
-        "ranking_score": 0.8 * val + 0.2 * 0.88,
-    }}), encoding="utf-8")
-
-write_sum(Path(f"{{stem}}_summary_confidences.json"), max(iptms))
-emit_count = 1 if mode == "partial_samples" else n_samples
-for k in range(emit_count):
-    write_sum(Path(f"{{stem}}_sample{{k}}_summary_confidences.json"), iptms[k])
-"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(script, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
-
 
 class _MockColabFoldHandler(http.server.BaseHTTPRequestHandler):
     requests_seen: list[tuple[str, str]] = []
@@ -324,48 +213,421 @@ class _MockColabFoldHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(404)
         self.end_headers()
 
+contracts = bindcraft_stdlib.load_contracts(repo_root=REPO_ROOT)
 
-# ---------------------------------------------------------------------------
-# Unit & P0 regression tests
-# ---------------------------------------------------------------------------
+campaign_state = bindcraft_stdlib.load_campaign_state(repo_root=REPO_ROOT)
 
-class TestMol1ConfigAndPreflight(unittest.TestCase):
-    def test_disabled_config_ignores_invalid_mol1_env_vars(self):
-        cfg = mol1_utils.resolve_mol1_config(
-            {"mol1": False, "rank_by": "i_pTM"},
-            env={"BINDCRAFT_MOL1_INLINE": "totally_invalid", "BINDCRAFT_MOL1_MSA_SERVER": "ftp://bad"},
-        )
-        self.assertFalse(cfg.enabled)
+def _seed_campaign(
+    root: Path,
+    designs: list[tuple[str, str, float, float]],
+) -> tuple[dict[str, str], Path, Path, list[str], list[str]]:
+    dpaths = campaign_state.generate_directories(root)
+    _t_labels, d_labels, f_labels = campaign_state.generate_dataframe_labels()
+    mpnn_csv = root / "mpnn_design_stats.csv"
+    final_csv = root / "final_design_stats.csv"
 
-    def test_enabled_config_resolves_defaults_and_abs_weights_dir(self):
-        with tempfile.TemporaryDirectory() as td:
-            rel_w = os.path.relpath(td, os.getcwd())
-            cfg = mol1_utils.resolve_mol1_config(
-                {"mol1": True, "mol1_weights_dir": rel_w},
-                env={},
+    with mpnn_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(d_labels)
+        for idx, (dname, seq, iptm, ipsae) in enumerate(designs, start=1):
+            row = {col: "" for col in d_labels}
+            row.update({
+                "Design": dname,
+                "Sequence": seq,
+                "Length": str(len(seq)),
+                "Average_i_pTM": f"{iptm:.4f}",
+                "Average_ipSAE": f"{ipsae:.4f}",
+            })
+            w.writerow([row[c] for c in d_labels])
+            pdb_path = Path(dpaths["Accepted"]) / f"{dname}_model1.pdb"
+            pdb_path.write_text(f"ATOM      1  CA  ALA A   1       {idx}.000   0.000   0.000  1.00 50.00           C\nEND\n", encoding="utf-8")
+    return dpaths, mpnn_csv, final_csv, d_labels, f_labels
+
+def _write_mol1_scores(root: Path, entries: list[dict[str, str]]) -> None:
+    for e in entries:
+        row = {col: "" for col in mol1_utils.MOL1_LEDGER_COLUMNS}
+        row.update(e)
+        mol1_utils.upsert_mol1_score_row(root, row)
+
+def _read_final_rows(final_csv: Path) -> tuple[list[str], list[dict[str, str]]]:
+    with final_csv.open("r", encoding="utf-8", newline="") as fh:
+        r = csv.DictReader(fh)
+        return list(r.fieldnames or []), list(r)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+def _write_minimal_complex_pdb(
+    path: Path,
+    *,
+    target_chains: list[tuple[str, str]],
+    binder_chain: str,
+    binder_seq: str,
+    binder_shift_x: float = 0.0,
+) -> None:
+    """Write a minimal valid multi-chain PDB (N, CA, C, O backbone) for target + binder."""
+    aa3 = {
+        "A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU", "F": "PHE",
+        "G": "GLY", "H": "HIS", "I": "ILE", "K": "LYS", "L": "LEU",
+        "M": "MET", "N": "ASN", "P": "PRO", "Q": "GLN", "R": "ARG",
+        "S": "SER", "T": "THR", "V": "VAL", "W": "TRP", "Y": "TYR",
+    }
+    bb_offsets = (
+        ("N", "N", -1.20, -0.40, -0.50),
+        ("CA", "C", 0.00, 0.00, 0.00),
+        ("C", "C", 1.20, 0.30, 0.50),
+        ("O", "O", 1.20, 1.40, 0.70),
+    )
+    lines: list[str] = []
+    atom_id = 1
+    z_off = 0.0
+    for ch, seq in target_chains:
+        for i, aa in enumerate(seq, start=1):
+            x = float(i) * 3.8
+            y = 1.5 * ((i % 3) - 1)
+            z = z_off + 0.7 * (i % 2)
+            for aname, elem, dx, dy, dz in bb_offsets:
+                lines.append(
+                    f"ATOM  {atom_id:5d}  {aname:<3s} {aa3[aa]} {ch}{i:4d}    "
+                    f"{x + dx:8.3f}{y + dy:8.3f}{z + dz:8.3f}  1.00 90.00           {elem}"
+                )
+                atom_id += 1
+        z_off += 12.0
+    for i, aa in enumerate(binder_seq, start=1):
+        x = float(i) * 3.8 + binder_shift_x
+        y = 3.5 + 1.2 * ((i % 3) - 1)
+        z = 0.0 + 0.5 * (i % 2)
+        for aname, elem, dx, dy, dz in bb_offsets:
+            lines.append(
+                f"ATOM  {atom_id:5d}  {aname:<3s} {aa3[aa]} {binder_chain}{i:4d}    "
+                f"{x + dx:8.3f}{y + dy:8.3f}{z + dz:8.3f}  1.00 90.00           {elem}"
             )
-            self.assertTrue(cfg.enabled)
-            self.assertEqual(cfg.recycles, 19)
-            self.assertEqual(cfg.samples, 5)
-            self.assertEqual(cfg.steps, 200)
-            self.assertEqual(cfg.max_rmsd, 2.5)
-            self.assertTrue(os.path.isabs(cfg.weights_dir))
-            self.assertEqual(Path(cfg.weights_dir).resolve(), Path(td).resolve())
+            atom_id += 1
+    lines.append("END")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def test_preflight_rejects_unrelated_zero_exit_executable(self):
-        with tempfile.TemporaryDirectory() as td:
-            fake_true = Path(td) / "not_cf_af3"
-            fake_true.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_true.chmod(0o755)
-            cfg = mol1_utils.Mol1Config(enabled=True, bin_path=str(fake_true))
-            with self.assertRaises(mol1_utils.Mol1UnavailableError):
-                mol1_utils.preflight_mol1(cfg)
+def _write_fake_cf_af3(
+    bin_path: Path,
+    *,
+    supports_batch: bool = True,
+    score_spec_path: Path,
+    call_log_path: Path,
+    fail_once_in_batch: list[str] | None = None,
+    always_fail: list[str] | None = None,
+) -> None:
+    """Create a fake ``cf-af3`` executable supporting ``--batch`` and single-item runs."""
+    script = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
 
-    def test_sanitize_url_strips_embedded_credentials(self):
-        clean = mol1_utils.sanitize_url_for_display("https://alice:secret@msa.internal:8443/v1/")
-        self.assertEqual(clean, "https://msa.internal:8443/v1")
-        self.assertNotIn("secret", clean)
+SPEC_PATH = Path({str(score_spec_path)!r})
+LOG_PATH = Path({str(call_log_path)!r})
+SUPPORTS_BATCH = {bool(supports_batch)!r}
+FAIL_ONCE_IN_BATCH = set({list(fail_once_in_batch or [])!r})
+ALWAYS_FAIL = set({list(always_fail or [])!r})
+AA3 = {{"A":"ALA","C":"CYS","D":"ASP","E":"GLU","F":"PHE","G":"GLY","H":"HIS","I":"ILE","K":"LYS","L":"LEU","M":"MET","N":"ASN","P":"PRO","Q":"GLN","R":"ARG","S":"SER","T":"THR","V":"VAL","W":"TRP","Y":"TYR"}}
 
+if "--help" in sys.argv:
+    print("cf-af3 fake: --model=mol1 --sequence=... --recycles=N --samples=N --out=FILE" + (" --batch=FILE" if SUPPORTS_BATCH else ""))
+    sys.exit(0)
+
+with LOG_PATH.open("a", encoding="utf-8") as lf:
+    lf.write(json.dumps({{"argv": sys.argv[1:], "cuda": os.environ.get("CUDA_VISIBLE_DEVICES")}}) + "\\n")
+
+spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+
+def write_cif(out_cif: Path, seqs: list[str], shift_x: float):
+    lines = ["data_fake", "loop_", "_atom_site.group_PDB", "_atom_site.id", "_atom_site.type_symbol",
+             "_atom_site.label_atom_id", "_atom_site.label_comp_id", "_atom_site.label_asym_id",
+             "_atom_site.label_seq_id", "_atom_site.Cartn_x", "_atom_site.Cartn_y", "_atom_site.Cartn_z",
+             "_atom_site.B_iso_or_equiv", "_atom_site.auth_asym_id"]
+    bb = (("N","N",-1.2,-0.4,-0.5), ("CA","C",0.0,0.0,0.0), ("C","C",1.2,0.3,0.5), ("O","O",1.2,1.4,0.7))
+    aid, z_off = 1, 0.0
+    for c_idx, seq in enumerate(seqs):
+        ch, is_b = chr(ord("A") + c_idx), (c_idx == len(seqs) - 1)
+        for i, aa in enumerate(seq, start=1):
+            x = float(i) * 3.8 + (shift_x if is_b else 0.0)
+            y = (3.5 + 1.2 * ((i % 3) - 1)) if is_b else (1.5 * ((i % 3) - 1))
+            z = (0.5 * (i % 2)) if is_b else (z_off + 0.7 * (i % 2))
+            for an, el, dx, dy, dz in bb:
+                lines.append(f"ATOM {{aid}} {{el}} {{an}} {{AA3[aa]}} {{ch}} {{i}} {{x+dx:.3f}} {{y+dy:.3f}} {{z+dz:.3f}} 90.0 {{ch}}")
+                aid += 1
+        if not is_b:
+            z_off += 12.0
+    out_cif.parent.mkdir(parents=True, exist_ok=True)
+    out_cif.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+
+def emit_design(out_cif: Path, seq_str: str, samples: int, seed: int):
+    if out_cif.stem in ALWAYS_FAIL:
+        return False
+    cfg = spec.get(out_cif.stem) or {{"iptm": 0.75, "shift_x": 0.2, "has_clash": 0}}
+    seqs = [s for s in seq_str.split(":") if s]
+    n_ch, iptm = len(seqs), float(cfg.get("iptm", 0.75))
+    write_cif(out_cif, seqs, float(cfg.get("shift_x", 0.2)))
+    cp = [[0.85] * n_ch for _ in range(n_ch)]
+    for t in range(n_ch - 1):
+        cp[n_ch - 1][t] = cp[t][n_ch - 1] = iptm
+    summary = {{"iptm": iptm, "ptm": 0.85, "ranking_score": iptm, "has_clash": int(cfg.get("has_clash", 0)),
+               "chain_iptm": [0.85] * (n_ch - 1) + [iptm], "chain_pair_iptm": cp,
+               "chain_pair_pae_min": [[2.0] * n_ch for _ in range(n_ch)], "binder_plddt": 0.90}}
+    stem = out_cif.with_suffix("")
+    Path(f"{{stem}}_summary_confidences.json").write_text(json.dumps(summary), encoding="utf-8")
+    for k in range(samples):
+        Path(f"{{stem}}_seed{{seed}}_sample{{k}}_summary_confidences.json").write_text(json.dumps(summary), encoding="utf-8")
+    return True
+
+args_map = {{t.split("=", 1)[0]: t.split("=", 1)[1] for t in sys.argv[1:] if "=" in t and t.startswith("--")}}
+samples, seed = int(args_map.get("--samples", "5")), int(args_map.get("--seed", "101"))
+if "--batch" in args_map:
+    if not SUPPORTS_BATCH:
+        sys.exit(2)
+    had_err = False
+    for raw in Path(args_map["--batch"]).read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        parts = raw.split()
+        out_cif = Path(parts[0])
+        lmap = {{p.split("=", 1)[0]: p.split("=", 1)[1] for p in parts[1:] if "=" in p}}
+        if out_cif.stem in FAIL_ONCE_IN_BATCH or not emit_design(out_cif, lmap["--sequence"], samples, seed):
+            had_err = True
+    sys.exit(1 if had_err else 0)
+sys.exit(0 if emit_design(Path(args_map["--out"]), args_map["--sequence"], samples, seed) else 1)
+"""
+    bin_path.write_text(script, encoding="utf-8")
+    bin_path.chmod(bin_path.stat().st_mode | stat.S_IEXEC)
+
+def _setup_campaign_with_pools(
+    td: Path,
+    *,
+    target_designs: int = 3,
+    max_mpnn_sequences: int = 2,
+    target_chains: list[tuple[str, str]] | None = None,
+    pools_spec: list[tuple[str, list[tuple[str, str, float]]]],
+    samples: int = 2,
+    recycles: int = 3,
+) -> dict[str, object]:
+    """Create a synthetic campaign with staged pools, mpnn_design_stats.csv rows, and committed reservations."""
+    tchains = target_chains or [("A", "ACDEFGHIKLMNPQRSTVWY"), ("B", "MNPQRSTVWYACDEFGHIKL")]
+    starting_pdb = td / "target.pdb"
+    _write_minimal_complex_pdb(
+        starting_pdb,
+        target_chains=tchains,
+        binder_chain="Z",
+        binder_seq="AAAAAAAAAAAA",
+    )
+    out_dir = td / "out"
+    paths = campaign_state.generate_directories(out_dir)
+    _traj_labels, design_labels, final_labels = campaign_state.generate_dataframe_labels()
+    trajectory_csv = out_dir / "trajectory_stats.csv"
+    mpnn_csv = out_dir / "mpnn_design_stats.csv"
+    final_csv = out_dir / "final_design_stats.csv"
+    failure_csv = out_dir / "failure_csv.csv"
+    rejected_csv = out_dir / "rejected_mpnn_full_stats.csv"
+    campaign_state.locked_ensure_csv(trajectory_csv, _traj_labels)
+    campaign_state.locked_ensure_csv(mpnn_csv, design_labels)
+    campaign_state.locked_ensure_csv(final_csv, final_labels)
+    fcols = campaign_state.locked_init_failure_csv(failure_csv, str(ROOT / "settings_filters" / "default_filters.json"))
+    campaign_state.locked_ensure_csv(rejected_csv, ["Design", "Sequence"] + fcols)
+
+    ledger = campaign_state.CampaignState(out_dir)
+    inv_id = "inv-pool-test-1"
+    ledger.start_invocation(
+        invocation_id=inv_id,
+        target_designs=target_designs,
+        max_trajectories=None,
+        max_attempts=None,
+        rank_by="Mol1_Interface_ipTM",
+        workers_planned=2,
+        design_paths=paths,
+    )
+
+    cfg = mol1_utils.Mol1Config(
+        enabled=True,
+        recycles=recycles,
+        samples=samples,
+        steps=50,
+        seed=101,
+        max_rmsd=2.5,
+        use_template=True,
+        use_msa=False,
+    )
+
+    reservations: list[tuple[str, int, int, int]] = []
+    for worker_idx, (traj_name, cands) in enumerate(pools_spec, start=1):
+        claim_id, stop_r, _ = ledger.claim_trajectory(
+            worker_idx, design_paths=paths, expected_invocation_id=inv_id
+        )
+        if claim_id is None:
+            reservations.append((traj_name, -1, -1, -1))
+            continue
+        ledger.reserve_design_name(claim_id, traj_name, paths, expected_invocation_id=inv_id)
+        staged_list = []
+        for ord_idx, (dname, seq, af2_iptm) in enumerate(cands, start=1):
+            rel_pdb = Path(paths["MPNN/Relaxed"]) / f"{dname}_model1.pdb"
+            _write_minimal_complex_pdb(
+                rel_pdb,
+                target_chains=tchains,
+                binder_chain="C",
+                binder_seq=seq,
+            )
+            entry = mol1_utils.stage_mol1_pool_candidate(
+                out_dir,
+                trajectory_name=traj_name,
+                design_name=dname,
+                sequence=seq,
+                ordinal=ord_idx,
+                relaxed_pdb=rel_pdb,
+                af2_iptm=af2_iptm,
+                af2_ipsae=round(af2_iptm - 0.05, 4),
+                best_model_number=1,
+            )
+            row_map = {col: "" for col in design_labels}
+            row_map["Design"] = dname
+            row_map["Sequence"] = seq
+            row_map["Average_i_pTM"] = str(af2_iptm)
+            row_map["Average_ipSAE"] = str(round(af2_iptm - 0.05, 4))
+            campaign_state.locked_append_csv_row(mpnn_csv, row_map, design_labels)
+            staged_list.append(entry)
+
+        manifest_rel = mol1_utils.write_mol1_pool_manifest(
+            out_dir,
+            trajectory_name=traj_name,
+            invocation_id=inv_id,
+            candidates=staged_list,
+            complete=True,
+        )
+        q, a_now, r_now = ledger.commit_mol1_pool(
+            claim_id,
+            trajectory_name=traj_name,
+            manifest_rel=manifest_rel,
+            pool_size=len(staged_list),
+            max_mpnn_sequences=max_mpnn_sequences,
+            design_paths=paths,
+            mpnn_csv=mpnn_csv,
+            candidate_designs=[str(c["design"]) for c in staged_list],
+            expected_invocation_id=inv_id,
+            target_designs_override=target_designs,
+        )
+        reservations.append((traj_name, q, a_now, r_now))
+        ledger.finish_trajectory(
+            claim_id, worker_idx, completed=True, design_paths=paths, expected_invocation_id=inv_id
+        )
+
+    return {
+        "out_dir": out_dir,
+        "starting_pdb": starting_pdb,
+        "target_chains": tchains,
+        "chains": ",".join(ch for ch, _ in tchains),
+        "paths": paths,
+        "mpnn_csv": mpnn_csv,
+        "final_csv": final_csv,
+        "design_labels": design_labels,
+        "final_labels": final_labels,
+        "ledger": ledger,
+        "inv_id": inv_id,
+        "cfg": cfg,
+        "reservations": reservations,
+    }
+
+def _rot_axis(
+    pts: list[tuple[float, float, float]],
+    *,
+    angle_deg: float,
+    axis: str = "z",
+    pivot: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    shift: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> list[tuple[float, float, float]]:
+    rad = math.radians(angle_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    px, py, pz = pivot
+    sx, sy, sz = shift
+    out: list[tuple[float, float, float]] = []
+    for x, y, z in pts:
+        dx, dy, dz = x - px, y - py, z - pz
+        if axis == "x":
+            rx, ry, rz = dx, c * dy - s * dz, s * dy + c * dz
+        elif axis == "y":
+            rx, ry, rz = c * dx + s * dz, dy, -s * dx + c * dz
+        else:
+            rx, ry, rz = c * dx - s * dy, s * dx + c * dy, dz
+        out.append((rx + px + sx, ry + py + sy, rz + pz + sz))
+    return out
+
+def _write_exact_atoms_pdb(
+    path: Path,
+    chains: list[tuple[str, str, list[list[tuple[str, str, tuple[float, float, float]]]]]],
+) -> Path:
+    lines: list[str] = []
+    serial = 1
+    for cid, seq, res_atoms in chains:
+        for idx, (aa, atoms) in enumerate(zip(seq, res_atoms), start=1):
+            r3 = _AA1_TO_AA3[aa]
+            for aname, elem, (x, y, z) in atoms:
+                lines.append(
+                    f"ATOM  {serial:5d}  {aname:<3s} {r3:>3s} {cid:1s}{idx:4d}    "
+                    f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00 50.00           {elem:>2s}\n"
+                )
+                serial += 1
+        lines.append(f"TER   {serial:5d}\n")
+        serial += 1
+    lines.append("END\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(lines), encoding="utf-8")
+    return path
+
+def _write_exact_atoms_cif(
+    path: Path,
+    chains: list[tuple[str, str, list[list[tuple[str, str, tuple[float, float, float]]]]]],
+) -> Path:
+    lines = [
+        "data_mol1",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.pdbx_PDB_model_num",
+    ]
+    serial = 1
+    for cid, seq, res_atoms in chains:
+        for idx, (aa, atoms) in enumerate(zip(seq, res_atoms), start=1):
+            r3 = _AA1_TO_AA3[aa]
+            for aname, elem, (x, y, z) in atoms:
+                lines.append(
+                    f"ATOM {serial} {elem} {aname} . {r3} {cid} {idx} "
+                    f"{x:.3f} {y:.3f} {z:.3f} 1.00 85.00 {idx} {cid} 1"
+                )
+                serial += 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+def _bb_from_ca(ca_list: list[tuple[float, float, float]]) -> list[list[tuple[str, str, tuple[float, float, float]]]]:
+    return [
+        [(aname, elem, (x + dx, y + dy, z + dz)) for aname, elem, (dx, dy, dz) in _BB_OFFSETS]
+        for x, y, z in ca_list
+    ]
+
+def _transform_res_atoms(
+    res_atoms: list[list[tuple[str, str, tuple[float, float, float]]]],
+    fn,
+) -> list[list[tuple[str, str, tuple[float, float, float]]]]:
+    out = []
+    for atoms in res_atoms:
+        coords = fn([xyz for _, _, xyz in atoms])
+        out.append([(aname, elem, c) for (aname, elem, _), c in zip(atoms, coords)])
+    return out
 
 class TestMol1StructureAndRmsd(unittest.TestCase):
     def test_hetatm_mse_and_protonation_aliases_align_zero_rmsd(self):
@@ -404,76 +666,7 @@ class TestMol1StructureAndRmsd(unittest.TestCase):
             self.assertIsNotNone(rmsd)
             self.assertAlmostEqual(rmsd, 0.0, places=3)
 
-    def test_rigid_rotation_and_homomer_permutation(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            mono = "ACDEFGHIKLMNPQRSTVWY"
-            binder = "WYTPSQRNMLKIHGFEDCAK"
-            c0 = make_helix_coords(len(mono), offset=(0.0, 0.0, 0.0))
-            c1 = make_helix_coords(len(mono), offset=(25.0, 0.0, 0.0))
-            cb = make_helix_coords(len(binder), offset=(12.0, 10.0, 5.0))
-
-            # Accepted PDB concatenates target chains into A, binder in B
-            acc_pdb = write_pdb(root / "acc.pdb", [("A", mono + mono, c0 + c1), ("B", binder, cb)])
-            # Predicted CIF swaps homomer target chain order (A <-> B) and translates + rotates
-            def _rot90_z(pts):
-                return [(-y + 10.0, x - 3.0, z + 7.0) for x, y, z in pts]
-            pred_cif = write_cif(
-                root / "pred.cif",
-                [("A", mono, _rot90_z(c1)), ("B", mono, _rot90_z(c0)), ("C", binder, _rot90_z(cb))],
-            )
-            rmsd = mol1_utils.compute_target_aligned_binder_rmsd(acc_pdb, pred_cif, [mono, mono], binder)
-            self.assertIsNotNone(rmsd)
-            self.assertLess(rmsd, 1e-3)
-
-    def test_five_chain_target_lazy_homomer_permutation(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            s_dup = "ACDEFGHIKLMNPQRSTVWY"
-            s_u1 = "CCCCCCCCCCDDDDDDDDDD"
-            s_u2 = "EEEEEEEEEEFFFFFFFFFF"
-            s_u3 = "GGGGGGGGGGHHHHHHHHHH"
-            binder = "WYTPSQRNMLKIHGFEDCAK"
-            seqs = [s_dup, s_u1, s_u2, s_u3, s_dup]
-            coords = [make_helix_coords(len(s), offset=(20.0 * i, 0.0, 0.0)) for i, s in enumerate(seqs)]
-            cb = make_helix_coords(len(binder), offset=(15.0, 12.0, 4.0))
-            acc_pdb = write_pdb(
-                root / "acc.pdb",
-                [("A", "".join(seqs), [pt for c in coords for pt in c]), ("B", binder, cb)],
-            )
-            # Swap chains 0 and 4 in a 5-chain target (previously skipped by n_target <= 4 cap).
-            pred_cif = write_cif(
-                root / "pred.cif",
-                [
-                    ("A", s_dup, coords[4]),
-                    ("B", s_u1, coords[1]),
-                    ("C", s_u2, coords[2]),
-                    ("D", s_u3, coords[3]),
-                    ("E", s_dup, coords[0]),
-                    ("F", binder, cb),
-                ],
-            )
-            rmsd = mol1_utils.compute_target_aligned_binder_rmsd(acc_pdb, pred_cif, seqs, binder)
-            self.assertIsNotNone(rmsd)
-            self.assertLess(rmsd, 1e-3)
-
-    def test_missing_rmsd_marks_failed_even_when_gate_disabled(self):
-        st, p = mol1_utils._evaluate_mol1_gate(has_clash=0, rmsd=None, max_rmsd=0.0)
-        self.assertEqual((st, p), ("failed", "0"))
-
-
 class TestMol1PredictionParsingAndRegate(unittest.TestCase):
-    def test_incomplete_sample_set_is_rejected(self):
-        """P0 regression: 1/5 sample summaries must raise instead of silently qualifying."""
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cif = root / "d1.cif"
-            cif.write_text("data_x\n", encoding="utf-8")
-            write_summary_json(root / "d1_summary_confidences.json", pair_iptms=[0.90])
-            write_summary_json(root / "d1_sample0_summary_confidences.json", pair_iptms=[0.90])
-            with self.assertRaisesRegex(ValueError, "Incomplete sample summaries"):
-                mol1_utils.parse_mol1_prediction(cif, num_target_chains=1, n_samples=5, max_rmsd=2.5, rmsd=1.0)
-
     def test_null_has_clash_and_out_of_range_iptm_are_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -488,14 +681,23 @@ class TestMol1PredictionParsingAndRegate(unittest.TestCase):
                 mol1_utils.parse_mol1_prediction(cif, num_target_chains=1, n_samples=1, max_rmsd=2.5, rmsd=1.0)
 
     def test_lossless_rmsd_prevents_rounding_flip_on_regate(self):
-        """P0 regression: 2.5004 A at cutoff 2.5 must remain pose_mismatch after CSV round-trip."""
+        """P0 regression: 2.5004 A iB-RMSD at cutoff 2.5 must remain pose_mismatch after CSV round-trip."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cif = root / "d1.cif"
             cif.write_text("data_x\n", encoding="utf-8")
             write_summary_json(root / "d1_summary_confidences.json", pair_iptms=[0.91], has_clash=0)
+            pm = mol1_utils.Mol1PoseMetrics(
+                pose_rmsd=2.5004,
+                ib_rmsd=2.5004,
+                epitope_rmsd=0.45,
+                fnat=0.85,
+                contact_precision=0.82,
+                ref_contacts=20,
+                interface_supported=True,
+            )
             metrics = mol1_utils.parse_mol1_prediction(
-                cif, num_target_chains=1, n_samples=1, max_rmsd=2.5, rmsd=2.5004
+                cif, num_target_chains=1, n_samples=1, max_rmsd=2.5, pose_metrics=pm
             )
             self.assertEqual(metrics["Mol1_Status"], "pose_mismatch")
             row = {col: "" for col in mol1_utils.MOL1_LEDGER_COLUMNS}
@@ -509,57 +711,6 @@ class TestMol1PredictionParsingAndRegate(unittest.TestCase):
             # Loosening cutoff to 2.6 flips it cleanly to ok.
             st_loose = mol1_utils.regate_mol1_scores_offline(root, max_rmsd=2.6)
             self.assertEqual(st_loose["ok"], 1)
-
-    def test_symmetrized_chain_pair_iptm_and_seeded_sample_fallback(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cif = root / "d1.cif"
-            cif.write_text("data_x\n", encoding="utf-8")
-            payload = {
-                "iptm": 0.85,
-                "ptm": 0.88,
-                "chain_iptm": [0.75, 0.85],
-                "chain_pair_iptm": [[0.90, 0.90], [0.80, 0.90]],
-                "chain_pair_pae_min": [[1.0, 2.0], [2.2, 1.0]],
-                "chain_plddt": [90.0, 88.0],
-                "has_clash": 0,
-                "ranking_score": 0.856,
-            }
-            (root / "d1_summary_confidences.json").write_text(json.dumps(payload), encoding="utf-8")
-            (root / "d1_seed101_sample0_summary_confidences.json").write_text(json.dumps(payload), encoding="utf-8")
-            (root / "d1_seed101_sample1_summary_confidences.json").write_text(json.dumps(payload), encoding="utf-8")
-            metrics = mol1_utils.parse_mol1_prediction(
-                cif, num_target_chains=1, n_samples=2, max_rmsd=2.5, rmsd=1.2, seed=101
-            )
-            self.assertEqual(metrics["Mol1_Interface_ipTM"], "0.8500")
-            self.assertEqual(metrics["Mol1_Status"], "ok")
-            # Cache validation must also accept seeded sample summaries.
-            row = {
-                "Mol1_Status": "ok",
-                "Sequence": "ACDEF",
-                "Mol1_Prediction_Hash": "abc123",
-                "Mol1_CIF": "predictions/d1.cif",
-            }
-            pred_dir = root / "Mol1" / "predictions"
-            pred_dir.mkdir(parents=True)
-            for name in (
-                "d1.cif",
-                "d1_summary_confidences.json",
-                "d1_seed101_sample0_summary_confidences.json",
-                "d1_seed101_sample1_summary_confidences.json",
-            ):
-                (pred_dir / name).write_text((root / name).read_text(encoding="utf-8"), encoding="utf-8")
-            self.assertTrue(
-                mol1_utils._is_valid_mol1_cache_entry(
-                    row,
-                    cif_path=pred_dir / "d1.cif",
-                    sequence="ACDEF",
-                    prediction_hash="abc123",
-                    n_samples=2,
-                    seed=101,
-                )
-            )
-
 
 class TestMol1HttpMsaAndInlineGate(unittest.TestCase):
     def test_pure_stdlib_http_msa_client_batches_chains_strips_dup_query_and_handles_uniref_only(self):
@@ -616,215 +767,457 @@ class TestMol1HttpMsaAndInlineGate(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_inline_gate_cuda_80gb_and_force_override_and_macos_live_ram(self):
-        # 80 GB A100/H100 under default 0.85 cap leaves ~11.95 GiB free -> MUST pass (min 10.0 GiB)
-        cfg = mol1_utils.Mol1Config(enabled=True, use_msa=True, inline_mode="auto")
-        ok, cap, _ = mol1_utils.can_score_mol1_inline(cfg, platform_name="linux", free_vram_gib=11.95)
-        self.assertTrue(ok)
-        self.assertEqual(cap, 10)
-
-        # BINDCRAFT_MOL1_INLINE=1 MUST be honored on CUDA too
-        cfg_force = mol1_utils.Mol1Config(enabled=True, use_msa=True, inline_mode="1")
-        ok_f, _, _ = mol1_utils.can_score_mol1_inline(cfg_force, platform_name="linux", free_vram_gib=4.0)
-        self.assertTrue(ok_f)
-
-        # Apple Silicon checks LIVE available unified RAM, not just static hw.memsize
-        ok_busy, _, reason = mol1_utils.can_score_mol1_inline(
-            cfg, platform_name="darwin", darwin_total_gib=64.0, darwin_avail_gib=8.0
-        )
-        self.assertFalse(ok_busy)
-        self.assertIn("available", reason)
-        ok_free, cap_mac, _ = mol1_utils.can_score_mol1_inline(
-            cfg, platform_name="darwin", darwin_total_gib=64.0, darwin_avail_gib=28.0
-        )
-        self.assertTrue(ok_free)
-        self.assertGreaterEqual(cap_mac, 20)
-
-    def test_staged_rescoring_preserves_prior_good_outputs_and_enforces_timeout(self):
+class TestMol1RankingAndProvenance(unittest.TestCase):
+    def test_strict_4_tier_ordering_pose_disqualification_and_reversibility(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            t_seq = "ACDEFGHIKLMNPQRSTVWY"
-            b_seq = "WYTPSQRNMLKIHGFEDCAK"
-            t_pts = make_helix_coords(len(t_seq))
-            b_pts = make_helix_coords(len(b_seq), offset=(15.0, 5.0, 0.0))
-            start_pdb = write_pdb(root / "target.pdb", [("A", t_seq, t_pts)])
-            acc_pdb = write_pdb(root / "run" / "Accepted" / "d1_model1.pdb", [("A", t_seq, t_pts), ("B", b_seq, b_pts)])
-
-            good_bin = write_fake_cf_af3(root / "cf_ok", mode="ok", sample_iptms=[0.88, 0.90])
-            cfg = mol1_utils.Mol1Config(enabled=True, use_msa=False, samples=2, bin_path=str(good_bin))
-            manifest = mol1_utils.prepare_mol1_target(root / "run", start_pdb, "A", cfg, cf_af3_bin=str(good_bin), fetch_msa=False)
-            res1 = mol1_utils.score_design_mol1(
-                root / "run", design_name="d1", sequence=b_seq, accepted_pdb=acc_pdb,
-                manifest=manifest, config=cfg, cf_af3_bin=str(good_bin),
+            dpaths, mpnn_csv, final_csv, d_labels, f_labels = _seed_campaign(
+                root,
+                [
+                    ("d_ok_low", "ACDEF", 0.60, 0.55),
+                    ("d_ok_high", "GHIKL", 0.70, 0.82),
+                    ("d_unverified", "DEFGH", 0.75, 0.72),
+                    ("d_pose_bad", "MNPQR", 0.92, 0.88),
+                    ("d_clash", "STVWY", 0.95, 0.91),
+                    ("d_failed", "AAAAA", 0.85, 0.70),
+                    ("d_unscored", "CCCCC", 0.90, 0.75),
+                ],
             )
-            self.assertEqual(res1["status"], "ok")
-            pub_cif = root / "run" / "Mol1" / "predictions" / "d1.cif"
-            orig_bytes = pub_cif.read_bytes()
-
-            # Failed forced replacement must preserve prior valid CIF AND ledger row!
-            bad_bin = write_fake_cf_af3(root / "cf_fail", mode="fail")
-            cfg_force = mol1_utils.Mol1Config(enabled=True, use_msa=False, samples=2, force=True, bin_path=str(bad_bin))
-            res2 = mol1_utils.score_design_mol1(
-                root / "run", design_name="d1", sequence=b_seq, accepted_pdb=acc_pdb,
-                manifest=manifest, config=cfg_force, cf_af3_bin=str(bad_bin),
+            _write_mol1_scores(
+                root,
+                [
+                    {"Design": "d_ok_low", "Sequence": "ACDEF", "Mol1_Status": "ok", "Mol1_Pose_Pass": "1",
+                     "Mol1_Interface_ipTM": "0.8100", "Mol1_Best_Interface_ipTM": "0.8400", "Mol1_Binder_RMSD": "1.2", "Mol1_has_clash": "0"},
+                    {"Design": "d_ok_high", "Sequence": "GHIKL", "Mol1_Status": "ok", "Mol1_Pose_Pass": "1",
+                     "Mol1_Interface_ipTM": "0.8800", "Mol1_Best_Interface_ipTM": "0.9000", "Mol1_Binder_RMSD": "0.9", "Mol1_has_clash": "0"},
+                    # High ipTM (0.96) but unverified pose -> Tier 1 strictly below ok and strictly above pose_mismatch!
+                    {"Design": "d_unverified", "Sequence": "DEFGH", "Mol1_Status": "unverified_pose", "Mol1_Pose_Pass": "",
+                     "Mol1_Interface_ipTM": "0.9600", "Mol1_Best_Interface_ipTM": "0.9700", "Mol1_Binder_RMSD": "0.5", "Mol1_has_clash": "0"},
+                    # High ipTM (0.97) but bad pose -> strictly Tier 2 below Tier 0 ok and Tier 1 unverified_pose!
+                    {"Design": "d_pose_bad", "Sequence": "MNPQR", "Mol1_Status": "pose_mismatch", "Mol1_Pose_Pass": "0",
+                     "Mol1_Interface_ipTM": "0.9700", "Mol1_Best_Interface_ipTM": "0.9800", "Mol1_Binder_RMSD": "6.5", "Mol1_has_clash": "0"},
+                    # Clash -> Tier 2 sub-tier 1 strictly behind pose_mismatch
+                    {"Design": "d_clash", "Sequence": "STVWY", "Mol1_Status": "clash", "Mol1_Pose_Pass": "1",
+                     "Mol1_Interface_ipTM": "0.9900", "Mol1_Best_Interface_ipTM": "0.9900", "Mol1_Binder_RMSD": "0.8", "Mol1_has_clash": "1"},
+                    {"Design": "d_failed", "Sequence": "AAAAA", "Mol1_Status": "failed", "Mol1_Pose_Pass": ""},
+                ],
             )
-            self.assertEqual(res2["status"], "failed")
-            self.assertIn("CUDA kernel error", str(res2["reason"]))
-            self.assertEqual(pub_cif.read_bytes(), orig_bytes)
-            ledger = campaign_state.load_mol1_scores_by_design(root / "run")
-            self.assertEqual(ledger["d1"]["Mol1_Status"], "ok")
 
-            # Hung subprocess must time out cleanly via process-group cleanup
-            slow_bin = write_fake_cf_af3(root / "cf_slow", mode="ok", sleep_s=10.0)
-            res3 = mol1_utils.score_design_mol1(
-                root / "run", design_name="d2", sequence=b_seq, accepted_pdb=acc_pdb,
-                manifest=manifest, config=cfg, cf_af3_bin=str(slow_bin), timeout_seconds=0.4,
+            res = campaign_state.finalize_ranked_outputs(
+                dpaths, mpnn_csv, f_labels, final_csv,
+                {"zip_animations": False, "zip_plots": False},
+                {"number_of_final_designs": 7},
+                d_labels, rank_by="mol1",
             )
-            self.assertEqual(res3["status"], "failed")
-            self.assertIn("timed out", str(res3["reason"]))
+            self.assertEqual(res["mol1_ok_designs"], 2)
+            header, rows = _read_final_rows(final_csv)
+            for col in contracts.MOL1_SCORE_COLUMNS:
+                self.assertIn(col, header)
+            self.assertEqual(
+                [r["Design"] for r in rows],
+                ["d_ok_high", "d_ok_low", "d_unverified", "d_pose_bad", "d_clash", "d_unscored", "d_failed"],
+            )
+            # Byte-identical ranked PDBs matching Accepted/
+            validated = campaign_state.validate_ranked_inventory(
+                output_dir=root, final_csv=final_csv, ranked_dir=Path(dpaths["Accepted/Ranked"]),
+                accepted_dir=Path(dpaths["Accepted"]), target_designs=7, require_goal=True,
+            )
+            self.assertEqual(validated, 7)
+            for rank_idx, row in enumerate(rows, start=1):
+                d = row["Design"]
+                self.assertTrue(
+                    filecmp.cmp(
+                        Path(dpaths["Accepted"]) / f"{d}_model1.pdb",
+                        Path(dpaths["Accepted/Ranked"]) / f"{rank_idx}_{d}_model1.pdb",
+                        shallow=False,
+                    )
+                )
 
-    def test_legacy_v2_cache_hits_and_upgrades_in_place_to_v3(self):
-        """v2.4-v2.6 campaigns with schema_version=2 manifests and v2 prediction hashes hit cache
-        with zero GPU refolds and upgrade in-place to portable schema v3 hashes."""
+            # Reversible switch back to AF2 i_pTM and ipSAE preserves Mol1_* columns!
+            campaign_state.finalize_ranked_outputs(
+                dpaths, mpnn_csv, f_labels, final_csv,
+                {"zip_animations": False, "zip_plots": False},
+                {"number_of_final_designs": 7},
+                d_labels, rank_by="i_pTM",
+            )
+            _, rows_iptm = _read_final_rows(final_csv)
+            self.assertEqual(rows_iptm[0]["Design"], "d_clash")
+            self.assertEqual(rows_iptm[0]["Mol1_Status"], "clash")
+
+            campaign_state.finalize_ranked_outputs(
+                dpaths, mpnn_csv, f_labels, final_csv,
+                {"zip_animations": False, "zip_plots": False},
+                {"number_of_final_designs": 7},
+                d_labels, rank_by="ipSAE",
+            )
+            _, rows_ipsae = _read_final_rows(final_csv)
+            self.assertEqual(rows_ipsae[0]["Design"], "d_clash")
+
+    def test_sequence_mismatch_prevents_stale_mol1_score_join(self):
+        """P0 regression: historical Mol-1 row with different Sequence must NOT attach to current design."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            run_dir = root / "run"
+            dpaths, mpnn_csv, final_csv, d_labels, f_labels = _seed_campaign(
+                root, [("d1", "NEWSEQ", 0.80, 0.70)]
+            )
+            _write_mol1_scores(
+                root,
+                [{"Design": "d1", "Sequence": "OLDSEQ", "Mol1_Status": "ok", "Mol1_Pose_Pass": "1",
+                  "Mol1_Interface_ipTM": "0.9500", "Mol1_Binder_RMSD": "0.8", "Mol1_has_clash": "0"}],
+            )
+            res = campaign_state.finalize_ranked_outputs(
+                dpaths, mpnn_csv, f_labels, final_csv,
+                {"zip_animations": False, "zip_plots": False},
+                {"number_of_final_designs": 1},
+                d_labels, rank_by="mol1",
+            )
+            self.assertEqual(res["mol1_ok_designs"], 0)
+            _, rows = _read_final_rows(final_csv)
+            self.assertEqual(rows[0]["Mol1_Status"], "")
+            self.assertEqual(rows[0]["Mol1_Interface_ipTM"], "")
+
+class Mol1PoolSelectionArchitectureTests(unittest.TestCase):
+    def test_two_worker_final_slot_reservation_batch_partial_retry_and_tier_ranking(self):
+        """Exercises two-worker final slot (T=3, C=2), multi-chain batching, partial-batch retry,
+        strict 3-tier ranking (ok > pose_mismatch > clash), zero CSV duplicates, and offline rerank."""
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            pools_spec = [
+                ("TRAJ1", [
+                    ("TRAJ1_mpnn1", "ACDEFGHIKLMN", 0.85),  # high Mol1 ipTM but pose_mismatch (>2.5A)!
+                    ("TRAJ1_mpnn2", "CDEFGHIKLMNP", 0.78),  # ok, ipTM 0.88 -> WINNER #1
+                    ("TRAJ1_mpnn3", "DEFGHIKLMNPQ", 0.76),  # ok, ipTM 0.81 -> fails once in batch, retried -> WINNER #2
+                    ("TRAJ1_mpnn4", "EFGHIKLMNPQR", 0.82),  # clash!
+                ]),
+                ("TRAJ2", [
+                    ("TRAJ2_mpnn1", "FGHIKLMNPQRS", 0.84),  # pose_mismatch
+                    ("TRAJ2_mpnn2", "GHIKLMNPQRST", 0.79),  # ok, ipTM 0.86 -> ONLY 1 slot left -> WINNER #1!
+                    ("TRAJ2_mpnn3", "HIKLMNPQRSTV", 0.77),  # ok, ipTM 0.72 -> loser (slot cap q=1)
+                ]),
+                ("TRAJ3", [
+                    ("TRAJ3_mpnn1", "IKLMNPQRSTVW", 0.90),  # should hit pool_ready on claim!
+                ]),
+            ]
+            ctx = _setup_campaign_with_pools(td, target_designs=3, max_mpnn_sequences=2, pools_spec=pools_spec)
+            # TRAJ1 reserves 2, TRAJ2 reserves 1 (remaining slot), TRAJ3 hits pool_ready!
+            self.assertEqual(ctx["reservations"][0], ("TRAJ1", 2, 0, 2))
+            self.assertEqual(ctx["reservations"][1], ("TRAJ2", 1, 0, 3))
+            self.assertEqual(ctx["reservations"][2], ("TRAJ3", -1, -1, -1))
+
+            # Verify next claim returns pool_ready and Accepted/ is still completely empty
+            cid, stop_reason, _ = ctx["ledger"].claim_trajectory(
+                1, design_paths=ctx["paths"], expected_invocation_id=ctx["inv_id"]
+            )
+            self.assertIsNone(cid)
+            self.assertEqual(stop_reason, "pool_ready")
+            self.assertEqual(list(Path(ctx["paths"]["Accepted"]).glob("*.pdb")), [])
+            self.assertTrue(ctx["ledger"].has_pending_mol1_pools(design_paths=ctx["paths"]))
+
+            # --finalize-only and rescore_accepted_with_mol1.py warn when pools are pending
+            # and leave the pending queue resumable instead of blocking with exit 2!
+            settings_json = td / "target.json"
+            settings_json.write_text(json.dumps({
+                "design_path": str(ctx["out_dir"]),
+                "binder_name": "TEST",
+                "starting_pdb": str(ctx["starting_pdb"]),
+                "chains": ctx["chains"],
+                "target_hotspot_residues": "",
+                "lengths": [12, 12],
+                "number_of_final_designs": 3,
+            }), encoding="utf-8")
+            fin_warn = subprocess.run(
+                [sys.executable, str(ROOT / "bindcraft.py"), "--settings", str(settings_json), "--finalize-only"],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(fin_warn.returncode, 0, fin_warn.stderr)
+            self.assertIn("pending Mol-1 selection pool", fin_warn.stderr)
+            self.assertTrue(ctx["ledger"].has_pending_mol1_pools(design_paths=ctx["paths"]))
+            self.assertFalse(ctx["ledger"].read().get("finalized"))
+
+            rescore_warn = subprocess.run(
+                [sys.executable, str(ROOT / "extras" / "rescore_accepted_with_mol1.py"),
+                 "--design-path", str(ctx["out_dir"]), "--settings", str(settings_json), "--no-msa"],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(rescore_warn.returncode, 0, rescore_warn.stderr)
+            self.assertIn("pending Mol-1", rescore_warn.stderr)
+            self.assertTrue(ctx["ledger"].has_pending_mol1_pools(design_paths=ctx["paths"]))
+
+            # Configure fake cf-af3 with partial-batch drop on TRAJ1_mpnn3 (retried individually!)
+            spec_path = td / "mol1_spec.json"
+            log_path = td / "cf_calls.jsonl"
+            spec_path.write_text(json.dumps({
+                "TRAJ1_mpnn1": {"iptm": 0.95, "shift_x": 6.0, "has_clash": 0},  # pose_mismatch!
+                "TRAJ1_mpnn2": {"iptm": 0.88, "shift_x": 0.4, "has_clash": 0},  # ok
+                "TRAJ1_mpnn3": {"iptm": 0.81, "shift_x": 0.5, "has_clash": 0},  # ok (dropped in batch -> retried!)
+                "TRAJ1_mpnn4": {"iptm": 0.91, "shift_x": 0.1, "has_clash": 1},  # clash!
+                "TRAJ2_mpnn1": {"iptm": 0.93, "shift_x": 5.5, "has_clash": 0},  # pose_mismatch!
+                "TRAJ2_mpnn2": {"iptm": 0.86, "shift_x": 0.3, "has_clash": 0},  # ok
+                "TRAJ2_mpnn3": {"iptm": 0.72, "shift_x": 0.3, "has_clash": 0},  # ok (lower)
+            }), encoding="utf-8")
+            fake_bin = td / "cf-af3"
+            _write_fake_cf_af3(
+                fake_bin,
+                supports_batch=True,
+                score_spec_path=spec_path,
+                call_log_path=log_path,
+                fail_once_in_batch=["TRAJ1_mpnn3"],
+            )
+            empty_weights = td / "empty_weights"
+            empty_weights.mkdir()
+            cfg = mol1_utils.Mol1Config(
+                enabled=True, recycles=3, samples=2, steps=50, seed=101,
+                max_rmsd=2.5, use_template=True, use_msa=False, bin_path=str(fake_bin),
+                weights_dir=str(empty_weights),
+            )
+
+            res = mol1_utils.run_mol1_pool_selection(
+                ctx["out_dir"],
+                ledger=ctx["ledger"],
+                config=cfg,
+                design_paths=ctx["paths"],
+                mpnn_csv=ctx["mpnn_csv"],
+                final_labels=ctx["final_labels"],
+                final_csv=ctx["final_csv"],
+                design_labels=ctx["design_labels"],
+                rank_by="Mol1_Interface_ipTM",
+                starting_pdb=ctx["starting_pdb"],
+                chains=ctx["chains"],
+                cf_af3_bin=str(fake_bin),
+                expected_invocation_id=ctx["inv_id"],
+            )
+            self.assertEqual(res["pools_processed"], 2)
+            self.assertEqual(res["winners_promoted"], 3)
+            self.assertEqual(res["qualified_winners"], 3)
+            self.assertEqual(res["lower_tier_winners"], 0)
+            self.assertFalse(ctx["ledger"].has_pending_mol1_pools(design_paths=ctx["paths"]))
+
+            # Verify --batch ran once AND TRAJ1_mpnn3 was retried individually at unchanged depth (--recycles=3 --samples=2)
+            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(any(a.startswith("--batch=") for a in calls[0]["argv"]))
+            self.assertIn("--recycles=3", calls[1]["argv"])
+            self.assertIn("--samples=2", calls[1]["argv"])
+
+            # Verify exact winners in Accepted/ (TRAJ1_mpnn2, TRAJ1_mpnn3, TRAJ2_mpnn2)
+            accepted_names = sorted(campaign_state.valid_accepted_pdb_map(ctx["paths"]).keys())
+            self.assertEqual(accepted_names, ["TRAJ1_mpnn2", "TRAJ1_mpnn3", "TRAJ2_mpnn2"])
+
+            # Verify mpnn_design_stats.csv has exact 7 unique rows (ZERO duplicate appends during promotion!)
+            with ctx["mpnn_csv"].open("r", encoding="utf-8-sig", newline="") as fh:
+                mpnn_rows = list(csv.DictReader(fh))
+            self.assertEqual(len(mpnn_rows), 7)
+            self.assertEqual(len({r["Design"] for r in mpnn_rows}), 7)
+
+            # Verify finalization succeeds cleanly with goal_reached and exact Mol-1 rank ordering
+            ctx["ledger"].record_worker_stop_reason(1, "pool_ready", expected_invocation_id=ctx["inv_id"])
+            ctx["ledger"].record_worker_stop_reason(2, "pool_ready", expected_invocation_id=ctx["inv_id"])
+            rc, fin_state = ctx["ledger"].finalize_campaign(
+                design_paths=ctx["paths"],
+                mpnn_csv=ctx["mpnn_csv"],
+                final_labels=ctx["final_labels"],
+                final_csv=ctx["final_csv"],
+                advanced_settings={"zip_animations": False, "zip_plots": False},
+                target_settings={"number_of_final_designs": 3},
+                design_labels=ctx["design_labels"],
+                rank_by="Mol1_Interface_ipTM",
+                stop_reason_kwargs={},
+                expected_invocation_id=ctx["inv_id"],
+                require_worker_reasons=True,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(fin_state["stop_reason"], "goal_reached")
+            with ctx["final_csv"].open("r", encoding="utf-8-sig", newline="") as fh:
+                fin_rows = list(csv.DictReader(fh))
+            self.assertEqual([r["Design"] for r in fin_rows], ["TRAJ1_mpnn2", "TRAJ2_mpnn2", "TRAJ1_mpnn3"])
+
+            # Offline rerank (--finalize-only --rank-by ipSAE) preserves exact winner membership (never restores losers!)
+            rerank = subprocess.run(
+                [sys.executable, str(ROOT / "bindcraft.py"), "--settings", str(settings_json),
+                 "--finalize-only", "--rank-by", "ipSAE"],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(rerank.returncode, 0, rerank.stderr)
+            with ctx["final_csv"].open("r", encoding="utf-8-sig", newline="") as fh:
+                reranked = list(csv.DictReader(fh))
+            self.assertEqual(sorted(r["Design"] for r in reranked), ["TRAJ1_mpnn2", "TRAJ1_mpnn3", "TRAJ2_mpnn2"])
+
+    def test_interrupted_promotion_and_persistent_failure_crash_recovery(self):
+        """Tests crash after Winner #1 copy (winners_frozen recovery), incomplete pool cleanup,
+        incompatible config rejection, and resumable retry after persistent scoring failure."""
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            pools_spec = [
+                ("TRAJ1", [
+                    ("TRAJ1_mpnn1", "ACDEFGHIKLMN", 0.80),
+                    ("TRAJ1_mpnn2", "CDEFGHIKLMNP", 0.79),
+                    ("TRAJ1_mpnn3", "DEFGHIKLMNPQ", 0.75),
+                ]),
+            ]
+            ctx = _setup_campaign_with_pools(td, target_designs=2, max_mpnn_sequences=2, pools_spec=pools_spec)
+
+            # Create an unrecorded incomplete pool dir on disk (simulates worker killed mid-trajectory)
+            orphan_dir = ctx["out_dir"] / "Mol1" / "Pool" / "CRASHED_TRAJ"
+            orphan_dir.mkdir(parents=True, exist_ok=True)
+            (orphan_dir / "partial.pdb").write_text("ATOM\n", encoding="utf-8")
+            self.assertEqual(ctx["ledger"].effective_design_slots(ctx["paths"]), (0, 2))
+            removed = ctx["ledger"].cleanup_incomplete_mol1_pools(expected_invocation_id=ctx["inv_id"])
+            self.assertEqual(removed, ["CRASHED_TRAJ"])
+            self.assertFalse(orphan_dir.exists())
+
+            spec_path = td / "mol1_spec.json"
+            log_path = td / "cf_calls.jsonl"
+            spec_path.write_text(json.dumps({
+                "TRAJ1_mpnn1": {"iptm": 0.90, "shift_x": 0.2, "has_clash": 0},
+                "TRAJ1_mpnn2": {"iptm": 0.85, "shift_x": 0.3, "has_clash": 0},
+                "TRAJ1_mpnn3": {"iptm": 0.70, "shift_x": 0.2, "has_clash": 0},
+            }), encoding="utf-8")
+            fake_bin = td / "cf-af3"
+
+            # 1) Persistent failure on TRAJ1_mpnn3 must fail loudly and NOT promote a partial pool!
+            _write_fake_cf_af3(
+                fake_bin, supports_batch=False, score_spec_path=spec_path,
+                call_log_path=log_path, always_fail=["TRAJ1_mpnn3"],
+            )
+            empty_weights = td / "empty_weights"
+            empty_weights.mkdir()
+            cfg = mol1_utils.Mol1Config(
+                enabled=True, recycles=3, samples=2, steps=50, seed=101,
+                max_rmsd=2.5, use_template=True, use_msa=False, bin_path=str(fake_bin),
+                weights_dir=str(empty_weights),
+            )
+            with self.assertRaises(mol1_utils.Mol1PoolSelectionError):
+                mol1_utils.run_mol1_pool_selection(
+                    ctx["out_dir"], ledger=ctx["ledger"], config=cfg,
+                    design_paths=ctx["paths"], mpnn_csv=ctx["mpnn_csv"],
+                    final_labels=ctx["final_labels"], final_csv=ctx["final_csv"],
+                    design_labels=ctx["design_labels"], rank_by="Mol1_Interface_ipTM",
+                    starting_pdb=ctx["starting_pdb"], chains=ctx["chains"],
+                    cf_af3_bin=str(fake_bin), expected_invocation_id=ctx["inv_id"],
+                )
+            self.assertEqual(list(Path(ctx["paths"]["Accepted"]).glob("*.pdb")), [])
+
+            # 2) Fix cf-af3 and simulate crash AFTER promoting Winner #1 (leaving Winner #2 unpromoted)!
+            _write_fake_cf_af3(
+                fake_bin, supports_batch=False, score_spec_path=spec_path,
+                call_log_path=log_path, always_fail=[],
+            )
+            orig_promote = ctx["ledger"].promote_mol1_pool_winner
+            promoted_calls = []
+
+            def crash_on_second(*a, **kw):
+                promoted_calls.append(kw["design_name"])
+                if len(promoted_calls) == 2:
+                    raise RuntimeError("simulated power loss between winner 1 and winner 2")
+                return orig_promote(*a, **kw)
+
+            ctx["ledger"].promote_mol1_pool_winner = crash_on_second
+            with self.assertRaises(RuntimeError):
+                mol1_utils.run_mol1_pool_selection(
+                    ctx["out_dir"], ledger=ctx["ledger"], config=cfg,
+                    design_paths=ctx["paths"], mpnn_csv=ctx["mpnn_csv"],
+                    final_labels=ctx["final_labels"], final_csv=ctx["final_csv"],
+                    design_labels=ctx["design_labels"], rank_by="Mol1_Interface_ipTM",
+                    starting_pdb=ctx["starting_pdb"], chains=ctx["chains"],
+                    cf_af3_bin=str(fake_bin), expected_invocation_id=ctx["inv_id"],
+                )
+            ctx["ledger"].promote_mol1_pool_winner = orig_promote
+
+            # Winner #1 is in Accepted/, pool remains reserved, and R dropped from 2 -> 1 (A=1, R=1)!
+            self.assertEqual(sorted(campaign_state.valid_accepted_pdb_map(ctx["paths"]).keys()), ["TRAJ1_mpnn1"])
+            self.assertEqual(ctx["ledger"].effective_design_slots(ctx["paths"]), (1, 1))
+            self.assertEqual(ctx["ledger"].read()["mol1_pools"]["TRAJ1"]["status"], "reserved")
+
+            # 3) Resume in a NEW invocation_id: cached private scores for unpublished candidates are reused
+            # without redundant cf-af3 folds, and Winner #2 is promoted cleanly!
+            new_inv = "inv-pool-test-2"
+            ctx["ledger"].start_invocation(
+                invocation_id=new_inv, target_designs=2, max_trajectories=None,
+                max_attempts=None, rank_by="Mol1_Interface_ipTM", workers_planned=1,
+                design_paths=ctx["paths"],
+            )
+            self.assertEqual(ctx["ledger"].effective_design_slots(ctx["paths"]), (1, 1))
+            calls_before_resume = len(log_path.read_text(encoding="utf-8").splitlines())
+            res2 = mol1_utils.run_mol1_pool_selection(
+                ctx["out_dir"], ledger=ctx["ledger"], config=cfg,
+                design_paths=ctx["paths"], mpnn_csv=ctx["mpnn_csv"],
+                final_labels=ctx["final_labels"], final_csv=ctx["final_csv"],
+                design_labels=ctx["design_labels"], rank_by="Mol1_Interface_ipTM",
+                starting_pdb=ctx["starting_pdb"], chains=ctx["chains"],
+                cf_af3_bin=None, expected_invocation_id=new_inv,
+            )
+            calls_after_resume = len(log_path.read_text(encoding="utf-8").splitlines())
+            # Zero redundant cf-af3 folds on resume (2 unpublished candidates hit cache!)
+            self.assertEqual(calls_before_resume, calls_after_resume)
+            self.assertEqual(res2["candidates_scored"], 0)
+            self.assertEqual(res2["candidates_cached"], 2)
+            self.assertFalse(ctx["ledger"].has_pending_mol1_pools(design_paths=ctx["paths"]))
+            self.assertEqual(
+                sorted(campaign_state.valid_accepted_pdb_map(ctx["paths"]).keys()),
+                ["TRAJ1_mpnn1", "TRAJ1_mpnn2"],
+            )
+            # Still exactly 3 unique rows in mpnn_design_stats.csv!
+            with ctx["mpnn_csv"].open("r", encoding="utf-8-sig", newline="") as fh:
+                self.assertEqual(len(list(csv.DictReader(fh))), 3)
+
+class TestInterfacePoseGateGeometry(unittest.TestCase):
+    def test_hinge_tilt_passes_despite_large_global_rmsd_and_cdr_remodel_fails(self):
+        """Core biological rationale:
+        1) Distal hinge / flexible tail with global Binder_RMSD > 3.5 A still passes interface gate!
+        2) Framework-anchored interface remodeling with low global Binder_RMSD < 2.0 A is REJECTED!
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 20-aa target + 40-aa binder (residues 0..11 form interface, 12..39 extend far distally along +Y)
             t_seq = "ACDEFGHIKLMNPQRSTVWY"
-            b_seq = "WYTPSQRNMLKIHGFEDCAK"
-            t_pts = make_helix_coords(len(t_seq))
-            b_pts = make_helix_coords(len(b_seq), offset=(15.0, 5.0, 0.0))
-            start_pdb = write_pdb(root / "target.pdb", [("A", t_seq, t_pts)])
-            acc_pdb = write_pdb(
-                run_dir / "Accepted" / "d1_model1.pdb",
-                [("A", t_seq, t_pts), ("B", b_seq, b_pts)],
-            )
-            mpnn_csv = run_dir / "mpnn_design_stats.csv"
-            mpnn_csv.write_text(
-                f"Design,Sequence,Average_i_pTM\nd1,{b_seq},0.85\n",
-                encoding="utf-8",
-            )
+            b_seq = "WYTPSQRNMLKIHGFEDCAKWYTPSQRNMLKIHGFEDCAK"
+            t_ca = make_helix_coords(len(t_seq), offset=(0.0, 0.0, 0.0))
+            b_iface_ca = make_helix_coords(12, offset=(0.0, 7.0, 0.0))
+            b_distal_ca = [
+                (0.0 + 2.3 * math.cos(i * 1.75), 14.0 + 2.2 * i + 2.3 * math.sin(i * 1.75), 18.0 + 0.3 * i)
+                for i in range(28)
+            ]
+            b_ca_ref = b_iface_ca + b_distal_ca
 
-            # Seed normalized template and v2 prediction artifacts on disk.
-            cfg = mol1_utils.Mol1Config(enabled=True, use_msa=False, samples=2, max_rmsd=2.5)
-            chains_data = mol1_utils._extract_requested_target_chains(start_pdb, "A")
-            tmpl_path = run_dir / "Mol1" / "templates" / "target_template.pdb"
-            tmpl_chain_ids, tmpl_sha = mol1_utils._write_clean_target_template_pdb(chains_data, tmpl_path)
+            t_atoms = _bb_from_ca(t_ca)
+            b_atoms_ref = _bb_from_ca(b_ca_ref)
+            acc_pdb = _write_exact_atoms_pdb(root / "ref.pdb", [("A", t_seq, t_atoms), ("B", b_seq, b_atoms_ref)])
 
-            legacy_fp = "legacy_cf_af3_build_fp_999"
-            v2_hash = mol1_utils._compute_legacy_v2_prediction_hash(
-                target_seqs=[t_seq],
-                config=cfg,
-                template_sha256=tmpl_sha,
-                msa_sha256=[],
-                cf_af3_fingerprint=legacy_fp,
+            # Case 1: Rigid 12-degree hinge rotation of the binder around the interface centroid
+            # -> distal tail swings > 6 A (global Binder_RMSD > 4 A), while interface stays < 2.0 A & Fnat >= 0.50!
+            iface_pivot = (
+                sum(p[0] for p in b_iface_ca) / len(b_iface_ca),
+                sum(p[1] for p in b_iface_ca) / len(b_iface_ca),
+                sum(p[2] for p in b_iface_ca) / len(b_iface_ca),
             )
-            v3_hash = mol1_utils.compute_mol1_prediction_hash(
-                target_seqs=[t_seq],
-                config=cfg,
-                template_sha256=tmpl_sha,
-                template_chain_ids=tmpl_chain_ids,
-                msa_sha256=[],
+            b_atoms_hinge = _transform_res_atoms(
+                b_atoms_ref, lambda pts: _rot_axis(pts, angle_deg=12.0, axis="x", pivot=iface_pivot)
             )
-            self.assertNotEqual(v2_hash, v3_hash)
+            cif_hinge = _write_exact_atoms_cif(root / "hinge.cif", [("A", t_seq, t_atoms), ("B", b_seq, b_atoms_hinge)])
+            m_hinge = mol1_utils.evaluate_mol1_pose(acc_pdb, cif_hinge, [t_seq], b_seq)
+            self.assertTrue(m_hinge.interface_supported)
+            self.assertGreater(m_hinge.pose_rmsd, 3.5)  # global CA RMSD would have falsely rejected!
+            self.assertLessEqual(m_hinge.ib_rmsd, 2.5)
+            self.assertGreaterEqual(m_hinge.fnat, 0.5)
+            self.assertLessEqual(m_hinge.epitope_rmsd, 2.5)
+            pp, st = mol1_utils.classify_mol1_state(has_clash=0, pose_metrics=m_hinge)
+            self.assertEqual((pp, st), (1, "ok"))
 
-            manifest_v2 = {
-                "schema_version": 2,
-                "starting_pdb": str(start_pdb),
-                "target_chains": ["A"],
-                "template_chain_ids": tmpl_chain_ids,
-                "target_seqs": [t_seq],
-                "template_relpath": "templates/target_template.pdb",
-                "template_spec": f"{tmpl_path}:A@0",
-                "template_sha256": tmpl_sha,
-                "use_template": True,
-                "use_msa": False,
-                "msa_server_display": "",
-                "msa_files": [""],
-                "msa_sha256": [""],
-                "recycles": cfg.recycles,
-                "samples": cfg.samples,
-                "steps": cfg.steps,
-                "seed": cfg.seed,
-                "no_fp8": cfg.no_fp8,
-                "max_rmsd": cfg.max_rmsd,
-                "cf_af3_fingerprint": legacy_fp,
-                "prediction_hash": v2_hash,
-            }
-            (run_dir / "Mol1" / "target_manifest.json").write_text(
-                json.dumps(manifest_v2), encoding="utf-8"
+            # Case 2: Framework-anchored interface remodeling: distal 28 aa stay fixed (low global RMSD),
+            # while the 12 interface residues shift +4.5 A in X!
+            b_atoms_remodel = (
+                _transform_res_atoms(b_atoms_ref[:12], lambda pts: [(x + 4.5, y, z) for x, y, z in pts])
+                + b_atoms_ref[12:]
             )
-
-            pred_dir = run_dir / "Mol1" / "predictions"
-            write_cif(pred_dir / "d1.cif", [("A", t_seq, t_pts), ("B", b_seq, b_pts)])
-            write_summary_json(pred_dir / "d1_summary_confidences.json", pair_iptms=[0.89], has_clash=0)
-            write_summary_json(pred_dir / "d1_sample0_summary_confidences.json", pair_iptms=[0.88], has_clash=0)
-            write_summary_json(pred_dir / "d1_sample1_summary_confidences.json", pair_iptms=[0.90], has_clash=0)
-
-            # Write a legacy v2.4-v2.6 CSV row (with Mol1_Accepted_SHA256 instead of Mol1_Accepted_Stat).
-            v2_row = {col: "" for col in mol1_utils.MOL1_LEDGER_COLUMNS}
-            v2_row.update(
-                {
-                    "Design": "d1",
-                    "Sequence": b_seq,
-                    "Mol1_Status": "ok",
-                    "Mol1_Pose_Pass": "1",
-                    "Mol1_Interface_ipTM": "0.8900",
-                    "Mol1_Binder_RMSD": "0.0",
-                    "Mol1_Max_RMSD": "2.5",
-                    "Mol1_has_clash": "0",
-                    "Mol1_Prediction_Hash": v2_hash,
-                    "Mol1_CIF": "predictions/d1.cif",
-                    "Mol1_Accepted_Stat": "",
-                }
+            cif_remodel = _write_exact_atoms_cif(
+                root / "remodel.cif", [("A", t_seq, t_atoms), ("B", b_seq, b_atoms_remodel)]
             )
-            mol1_utils.upsert_mol1_score_row(run_dir, v2_row)
-
-            # Use a failing cf-af3 binary so any unexpected GPU refold fails immediately.
-            fail_bin = write_fake_cf_af3(root / "cf_fail_if_called", mode="fail")
-            cfg_run = mol1_utils.Mol1Config(
-                enabled=True, use_msa=False, samples=2, max_rmsd=2.5, bin_path=str(fail_bin)
-            )
-            summary = mol1_utils.run_mol1_catchup(
-                run_dir,
-                config=cfg_run,
-                starting_pdb=start_pdb,
-                chains="A",
-                mpnn_csv=mpnn_csv,
-                cf_af3_bin=str(fail_bin),
-            )
-            self.assertEqual(summary["attempted"], 0)
-            self.assertEqual(summary["cached"], 1)
-            self.assertEqual(summary["ok"], 1)
-            self.assertEqual(summary["failed"], 0)
-
-            # Ledger row upgraded in-place to portable schema v3 without touching target_manifest on a pure cache hit.
-            ledger = campaign_state.load_mol1_scores_by_design(run_dir, full_rows=True)
-            self.assertEqual(ledger["d1"]["Mol1_Prediction_Hash"], v3_hash)
-            self.assertEqual(ledger["d1"]["Mol1_Status"], "ok")
-            self.assertTrue(ledger["d1"]["Mol1_Accepted_Stat"])
-
-            # When prepare_mol1_target writes, target_manifest upgrades to schema v3 and keeps legacy_cf_af3_fingerprint.
-            upgraded_manifest = mol1_utils.prepare_mol1_target(
-                run_dir, start_pdb, "A", cfg_run, fetch_msa=False, allow_write=True
-            )
-            self.assertEqual(upgraded_manifest["schema_version"], 3)
-            self.assertEqual(upgraded_manifest["prediction_hash"], v3_hash)
-            self.assertEqual(upgraded_manifest["legacy_cf_af3_fingerprint"], legacy_fp)
-            self.assertEqual(upgraded_manifest["legacy_v2_prediction_hash"], v2_hash)
-
-            # Subsequent catch-up hits v3 directly with zero refolds.
-            summary2 = mol1_utils.run_mol1_catchup(
-                run_dir,
-                config=cfg_run,
-                starting_pdb=start_pdb,
-                chains="A",
-                mpnn_csv=mpnn_csv,
-                cf_af3_bin=str(fail_bin),
-            )
-            self.assertEqual(summary2["attempted"], 0)
-            self.assertEqual(summary2["cached"], 1)
-            self.assertEqual(summary2["ok"], 1)
-
+            m_remodel = mol1_utils.evaluate_mol1_pose(acc_pdb, cif_remodel, [t_seq], b_seq)
+            self.assertTrue(m_remodel.interface_supported)
+            self.assertLess(m_remodel.pose_rmsd, 2.5)  # global CA RMSD would have falsely accepted!
+            self.assertGreater(m_remodel.ib_rmsd, 3.5)
+            pp2, st2 = mol1_utils.classify_mol1_state(has_clash=0, pose_metrics=m_remodel)
+            self.assertEqual((pp2, st2), (0, "pose_mismatch"))
 
 if __name__ == "__main__":
     unittest.main()

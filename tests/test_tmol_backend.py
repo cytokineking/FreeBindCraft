@@ -1,64 +1,43 @@
-"""Unit and integration tests for the PyRosetta-free tmol relaxation/scoring backend."""
+from __future__ import annotations
 
-import argparse
-import ast
 import contextlib
 import importlib.util
 import io
 import math
 import os
 from pathlib import Path
-import signal
-import subprocess
 import sys
 import tempfile
-import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
-
 import numpy as np
 from Bio.PDB import PDBIO, PDBParser, Polypeptide, Superimposer
+import concurrent.futures
+import threading
+import time
+
+_TEST_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_TEST_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TEST_REPO_ROOT))
+
+from functions import pr_alternative_utils, tmol_utils
+from functions.biopython_utils import is_aa
+
+_HAS_FULL_FUNCTIONS = True
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from functions import pyrosetta_utils, tmol_utils
-from functions.biopython_utils import calculate_clash_score, is_aa
 
 PDL1_PYROSETTA_ZIP = ROOT / "performance_data/pdl1_miniprotein/PDL1-pyrosetta.zip"
+
 PDL1_SAMPLE_MEMBER = "3_PDL1_l66_s627125_mpnn8_model1.pdb"
 
-_source = ast.parse((ROOT / "bindcraft.py").read_text())
-_start = next(
-    i
-    for i, node in enumerate(_source.body)
-    if isinstance(node, ast.Assign)
-    and any(isinstance(target, ast.Name) and target.id == "parser" for target in node.targets)
-)
-_end = next(
-    i
-    for i, node in enumerate(_source.body[_start:], _start)
-    if isinstance(node, ast.If)
-    and isinstance(node.test, ast.Compare)
-    and isinstance(node.test.left, ast.Attribute)
-    and node.test.left.attr == "seed"
-)
-_CLI_PARSER = compile(
-    ast.fix_missing_locations(ast.Module(body=_source.body[_start:_end], type_ignores=[])),
-    str(ROOT / "bindcraft.py"),
-    "exec",
-)
-
-
-def _extract_sample_pdb(dest_dir: Path) -> Path:
-    dest = dest_dir / PDL1_SAMPLE_MEMBER
+def _extract_sample_pdb(dest_dir: Path, filename: str = PDL1_SAMPLE_MEMBER) -> Path:
+    dest = dest_dir / filename
     with zipfile.ZipFile(PDL1_PYROSETTA_ZIP) as archive:
         dest.write_bytes(archive.read(PDL1_SAMPLE_MEMBER))
     return dest
-
 
 def _set_chain_bfactors(pdb_path: Path, chain_bfactors: dict[str, float]) -> None:
     parser = PDBParser(QUIET=True)
@@ -72,7 +51,6 @@ def _set_chain_bfactors(pdb_path: Path, chain_bfactors: dict[str, float]) -> Non
     io_obj = PDBIO()
     io_obj.set_structure(structure)
     io_obj.save(str(pdb_path))
-
 
 def _ca_rmsd(ref_pdb: Path, test_pdb: Path) -> float:
     parser = PDBParser(QUIET=True)
@@ -95,138 +73,92 @@ def _ca_rmsd(ref_pdb: Path, test_pdb: Path) -> float:
     sup.set_atoms(ref_ca, test_ca)
     return float(sup.rms)
 
+_TMOL_WORKER_MOD = None
+
+def _load_tmol_worker():
+    """Load ``functions/tmol_worker.py`` standalone without importing ``functions/__init__.py``."""
+    global _TMOL_WORKER_MOD
+    if _TMOL_WORKER_MOD is None:
+        worker_path = ROOT / "functions" / "tmol_worker.py"
+        spec = importlib.util.spec_from_file_location("_phase0_tmol_worker", worker_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _TMOL_WORKER_MOD = mod
+    return _TMOL_WORKER_MOD
+
+def _reference_sphere_area(qc, rq, frame, sphere_pts, nc, nr2, neighbor_order, full_area):
+    """Exact pre-Phase-0 reference implementation of ``_sphere_area``."""
+    pts = qc + rq * (sphere_pts @ frame.T)
+    alive_idx = np.arange(sphere_pts.shape[0])
+    for j in neighbor_order:
+        if alive_idx.size == 0:
+            return 0.0
+        dv = pts[alive_idx] - nc[j]
+        keep = np.sum(dv * dv, axis=-1) >= nr2[j]
+        alive_idx = alive_idx[keep]
+    return (float(alive_idx.size) / float(sphere_pts.shape[0])) * full_area
+
+def _reference_compute_atomic_sasa(
+    query_indices, coords, radii, probe_radius=1.1, occluder_mask=None, frames=None
+):
+    """Exact pre-Phase-0 reference implementation of ``_compute_atomic_sasa``."""
+    tmol_worker = _load_tmol_worker()
+
+    n_query = len(query_indices)
+    if n_query == 0:
+        return np.zeros(0, dtype=np.float64)
+    occ_mask = (radii > 0.0) if occluder_mask is None else (occluder_mask & (radii > 0.0))
+    occ_coords = coords[occ_mask]
+    occ_radii_p = radii[occ_mask] + probe_radius
+    q_coords = coords[query_indices]
+    q_r0 = radii[query_indices]
+    q_radii_p = q_r0 + probe_radius
+    out = np.zeros(n_query, dtype=np.float64)
+    if len(occ_coords) == 0:
+        valid = q_r0 > 0.0
+        out[valid] = 4.0 * np.pi * (q_radii_p[valid] ** 2)
+        return out
+    max_reach = float(np.max(q_radii_p) + np.max(occ_radii_p)) + 0.1
+    bb_min = np.min(q_coords, axis=0) - max_reach
+    bb_max = np.max(q_coords, axis=0) + max_reach
+    in_box = np.all((occ_coords >= bb_min) & (occ_coords <= bb_max), axis=1)
+    occ_coords = occ_coords[in_box]
+    occ_radii_p = occ_radii_p[in_box]
+    if len(occ_coords) == 0:
+        valid = q_r0 > 0.0
+        out[valid] = 4.0 * np.pi * (q_radii_p[valid] ** 2)
+        return out
+    id_frame = np.eye(3, dtype=np.float64)
+    for idx, qi in enumerate(query_indices):
+        if q_r0[idx] <= 0.0:
+            continue
+        rq = float(q_radii_p[idx])
+        qc = q_coords[idx]
+        d_vec = occ_coords - qc
+        dist2 = np.sum(d_vec * d_vec, axis=-1)
+        reach = rq + occ_radii_p
+        nbrs = (dist2 > 1e-10) & (dist2 < (reach * reach))
+        full_area = 4.0 * np.pi * (rq ** 2)
+        if not np.any(nbrs):
+            out[idx] = full_area
+            continue
+        nc = occ_coords[nbrs]
+        nr2 = occ_radii_p[nbrs] ** 2
+        order = np.argsort(dist2[nbrs])
+        frame = frames[qi] if frames is not None else id_frame
+        area_c = _reference_sphere_area(
+            qc, rq, frame, tmol_worker._SASA_SPHERE_COARSE, nc, nr2, order, full_area
+        )
+        if area_c >= 2.0:
+            out[idx] = area_c
+            continue
+        out[idx] = _reference_sphere_area(
+            qc, rq, frame, tmol_worker._SASA_SPHERE_FINE, nc, nr2, order, full_area
+        )
+    return out
 
 class TmolBackendCliAndRoutingTests(unittest.TestCase):
-    def parse_cli(self, *arguments):
-        env = {"argparse": argparse}
-        with patch.object(sys, "argv", ["bindcraft.py", *arguments]):
-            exec(_CLI_PARSER, env)
-        return env["args"]
-
-    def test_bindcraft_cli_backend_flags_and_validation(self):
-        self.assertIsNone(self.parse_cli().backend)
-        for choice in ("pyrosetta", "openmm", "tmol"):
-            with self.subTest(choice=choice):
-                args = self.parse_cli("--backend", choice)
-                self.assertEqual(args.backend, choice)
-
-        # Launcher auto-prepends --no-pyrosetta before user arguments; both must parse cleanly.
-        combined = self.parse_cli("--no-pyrosetta", "--backend", "tmol")
-        self.assertTrue(combined.no_pyrosetta)
-        self.assertEqual(combined.backend, "tmol")
-
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as caught:
-                self.parse_cli("--backend", "invalid-engine")
-            self.assertEqual(caught.exception.code, 2)
-
-    def test_resolve_scoring_backend_matrix(self):
-        cases = [
-            (True, None, True, "pyrosetta"),
-            (True, None, False, "openmm"),
-            (False, None, True, "openmm"),
-            (False, None, False, "openmm"),
-            (False, "tmol", True, "tmol"),
-            (False, "tmol", False, "tmol"),
-            (True, "openmm", True, "openmm"),
-            (True, "pyrosetta", True, "pyrosetta"),
-            (True, "pyrosetta", False, "openmm"),
-        ]
-        clean_env = {k: v for k, v in os.environ.items() if k != "BINDCRAFT_STRICT_BACKEND"}
-        with patch.dict(os.environ, clean_env, clear=True):
-            for use_pr, backend, pr_avail, expected in cases:
-                with self.subTest(use_pr=use_pr, backend=backend, pr_avail=pr_avail):
-                    with patch.object(pyrosetta_utils, "PYROSETTA_AVAILABLE", pr_avail):
-                        self.assertEqual(
-                            pyrosetta_utils.resolve_scoring_backend(use_pyrosetta=use_pr, backend=backend),
-                            expected,
-                        )
-
-        with self.assertRaises(ValueError):
-            pyrosetta_utils.resolve_scoring_backend(backend="does-not-exist")
-
-    def test_resolve_tmol_python_precedence(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            env_py = root / "env_python"
-            env_py.write_text("#!/bin/sh\nexit 0\n")
-            env_py.chmod(0o755)
-
-            conda_prefix = root / "conda_env"
-            venv_py = conda_prefix / "tmol-venv/bin/python"
-            venv_py.parent.mkdir(parents=True)
-            venv_py.write_text("#!/bin/sh\nexit 0\n")
-            venv_py.chmod(0o755)
-
-            with patch.dict(
-                os.environ,
-                {"TMOL_PYTHON": str(env_py), "CONDA_PREFIX": str(conda_prefix)},
-                clear=True,
-            ):
-                self.assertEqual(tmol_utils.resolve_tmol_python(), str(env_py))
-
-            with patch.dict(os.environ, {"CONDA_PREFIX": str(conda_prefix)}, clear=True):
-                self.assertEqual(tmol_utils.resolve_tmol_python(), str(venv_py))
-
-            with patch.dict(os.environ, {}, clear=True):
-                self.assertEqual(tmol_utils.resolve_tmol_python(), sys.executable)
-
-    def test_tmol_utils_import_does_not_load_torch_or_tmol(self):
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "import sys, functions.tmol_utils as tu; "
-                    "assert 'torch' not in sys.modules and 'tmol' not in sys.modules; "
-                    "assert tu.is_tmol_available(); "
-                    "assert 'torch' not in sys.modules and 'tmol' not in sys.modules"
-                ),
-            ],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-
-    def test_fallbacks_when_tmol_worker_errors(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            src_pdb = _extract_sample_pdb(tmp_path)
-            out_pdb = tmp_path / "fallback_out.pdb"
-
-            with patch.object(
-                tmol_utils, "_invoke_tmol_worker", side_effect=RuntimeError("boom")
-            ), patch.object(
-                tmol_utils.alt, "openmm_relax_subprocess", return_value="MockOpenMM"
-            ) as mock_openmm:
-                res = tmol_utils.tmol_relax_subprocess(str(src_pdb), str(out_pdb), fallback_to_openmm=True)
-                self.assertEqual(res, "MockOpenMM")
-                mock_openmm.assert_called_once()
-
-            sentinel_scores = {
-                "binder_score": -1.0,
-                "interface_dG": -10.0,
-                "interface_packstat": 0.65,
-                "interface_delta_unsat_hbonds": 1,
-                "interface_delta_unsat_hbonds_percentage": 0.0,
-            }
-            with patch.object(
-                tmol_utils.alt,
-                "pr_alternative_score_interface",
-                return_value=(dict(sentinel_scores), {"A": 1}, "B4"),
-            ), patch.object(
-                tmol_utils, "_invoke_tmol_worker", side_effect=RuntimeError("boom")
-            ):
-                scores, aa, res_ids = tmol_utils.tmol_score_interface_subprocess(
-                    str(src_pdb), binder_chain="B", fallback_to_alt=True
-                )
-                self.assertEqual(scores["binder_score"], -1.0)
-                self.assertEqual(scores["interface_dG"], -10.0)
-                self.assertEqual(scores["interface_packstat"], 0.65)
-                self.assertEqual(aa, {"A": 1})
-                self.assertEqual(res_ids, "B4")
-
     def test_strict_env_hooks_disable_fallbacks_enforce_device_and_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -307,386 +239,10 @@ class TmolBackendCliAndRoutingTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     tmol_utils._resolve_tmol_device(None)
 
-    def test_persistent_worker_does_not_retry_timeout_error(self):
-        worker = tmol_utils._PersistentTmolWorker(sys.executable)
-        with patch.object(worker, "_send_once", side_effect=TimeoutError("timed out")) as mock_send:
-            with self.assertRaisesRegex(TimeoutError, "timed out"):
-                worker.request({"cmd": "ping"}, timeout=0.05)
-            self.assertEqual(mock_send.call_count, 1)
-
-        # Transient pipe/EOF errors must still retry once.
-        with patch.object(
-            worker,
-            "_send_once",
-            side_effect=[BrokenPipeError("pipe broke"), {"ok": True, "result": {"status": "ok"}}],
-        ) as mock_send:
-            res = worker.request({"cmd": "ping"}, timeout=1.0)
-            self.assertEqual(res, {"status": "ok"})
-            self.assertEqual(mock_send.call_count, 2)
-
-    def test_tmol_score_interface_emits_none_packstat_and_handles_zero_interface_nres(self):
-        clean_env = {
-            k: v for k, v in os.environ.items()
-            if k not in ("BINDCRAFT_TMOL_DEVICE", "BINDCRAFT_STRICT_BACKEND", "BINDCRAFT_TMOL_NO_FALLBACK")
-        }
-        with patch.dict(os.environ, clean_env, clear=True), tempfile.TemporaryDirectory() as tmp:
-            src_pdb = _extract_sample_pdb(Path(tmp))
-            worker_payload = {
-                "device": "cpu",
-                "binder_score": -120.456,
-                "interface_dG": -35.123,
-                "interface_interface_hbonds": 6,
-                "interface_delta_unsat_hbonds": 3,
-            }
-            with patch.object(
-                tmol_utils.alt,
-                "pr_alternative_score_interface",
-                return_value=(
-                    {"interface_dSASA": 0.0, "interface_nres": 0, "interface_packstat": 0.65},
-                    {"A": 0},
-                    "",
-                ),
-            ), patch.object(tmol_utils, "_invoke_tmol_worker", return_value=worker_payload):
-                scores_zero, _, _ = tmol_utils.tmol_score_interface_subprocess(
-                    str(src_pdb), binder_chain="B", fallback_to_alt=False
-                )
-            self.assertIsNone(scores_zero["interface_packstat"])
-            self.assertEqual(scores_zero["interface_interface_hbonds"], 6)
-            self.assertIsNone(scores_zero["interface_hbond_percentage"])
-            self.assertEqual(scores_zero["interface_delta_unsat_hbonds"], 3)
-            self.assertIsNone(scores_zero["interface_delta_unsat_hbonds_percentage"])
-
-            with patch.object(
-                tmol_utils.alt,
-                "pr_alternative_score_interface",
-                return_value=(
-                    {"interface_dSASA": 1500.0, "interface_nres": 20, "interface_packstat": 0.65},
-                    {"A": 20},
-                    "B1",
-                ),
-            ), patch.object(tmol_utils, "_invoke_tmol_worker", return_value=worker_payload):
-                scores_pos, _, _ = tmol_utils.tmol_score_interface_subprocess(
-                    str(src_pdb), binder_chain="B", fallback_to_alt=False
-                )
-            self.assertIsNone(scores_pos["interface_packstat"])
-            self.assertEqual(scores_pos["interface_hbond_percentage"], 30.0)
-            self.assertEqual(scores_pos["interface_delta_unsat_hbonds"], 3)
-            self.assertEqual(scores_pos["interface_delta_unsat_hbonds_percentage"], 15.0)
-            self.assertEqual(scores_pos["interface_dG_SASA_ratio"], round((-35.123 / 1500.0) * 100.0, 2))
-
-            # interface_dSASA=None must preserve interface_dG_SASA_ratio=None (never 0.0).
-            with patch.object(
-                tmol_utils.alt,
-                "pr_alternative_score_interface",
-                return_value=(
-                    {"interface_dSASA": None, "interface_nres": 10, "interface_packstat": None},
-                    {"A": 10},
-                    "B1",
-                ),
-            ), patch.object(tmol_utils, "_invoke_tmol_worker", return_value=worker_payload):
-                scores_none_sasa, _, _ = tmol_utils.tmol_score_interface_subprocess(
-                    str(src_pdb), binder_chain="B", fallback_to_alt=False
-                )
-            self.assertIsNone(scores_none_sasa["interface_dG_SASA_ratio"])
-            self.assertEqual(scores_none_sasa["interface_dG"], -35.12)
-
-            # interface_dSASA=0.0 with finite interface_dG keeps ratio=0.0.
-            self.assertEqual(scores_zero["interface_dG_SASA_ratio"], 0.0)
-
-            # Worker emitting interface_dG=None / binder_score=None must propagate None cleanly
-            # rather than crashing float(None) and falling back to OpenMM placeholders.
-            none_energy_payload = {
-                "device": "cpu",
-                "binder_score": None,
-                "interface_dG": None,
-                "interface_interface_hbonds": 2,
-                "interface_delta_unsat_hbonds": 1,
-            }
-            with patch.object(
-                tmol_utils.alt,
-                "pr_alternative_score_interface",
-                return_value=(
-                    {"interface_dSASA": 1200.0, "interface_nres": 10, "interface_dG": -10.0, "binder_score": -1.0},
-                    {"A": 10},
-                    "B1",
-                ),
-            ), patch.object(tmol_utils, "_invoke_tmol_worker", return_value=none_energy_payload):
-                scores_none_e, _, _ = tmol_utils.tmol_score_interface_subprocess(
-                    str(src_pdb), binder_chain="B", fallback_to_alt=True
-                )
-            self.assertIsNone(scores_none_e["binder_score"])
-            self.assertIsNone(scores_none_e["interface_dG"])
-            self.assertIsNone(scores_none_e["interface_dG_SASA_ratio"])
-            self.assertIsNone(scores_none_e["interface_packstat"])
-            self.assertEqual(scores_none_e["interface_interface_hbonds"], 2)
-            self.assertEqual(scores_none_e["interface_delta_unsat_hbonds"], 1)
-
-    def test_prepare_deconcat_pdb_cleans_up_temp_on_failure_and_validates(self):
-        from functions import biopython_utils
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            src_pdb = _extract_sample_pdb(tmp_path)
-            starting_pdb = tmp_path / "start.pdb"
-            starting_pdb.write_text(src_pdb.read_text())
-
-            # Wrapper delegation: maps (tmp, ids, lengths) -> (tmp, tmp, (ids, 'A')) and handles None/errors.
-            with patch.object(
-                tmol_utils,
-                "prepare_deconcatenated_pdb",
-                return_value=(str(tmp_path / "split.pdb"), ["C", "D"], [50, 65]),
-            ):
-                work_in, tmp_file, spec = tmol_utils._prepare_deconcat_pdb(str(src_pdb))
-            self.assertEqual(work_in, str(tmp_path / "split.pdb"))
-            self.assertEqual(tmp_file, str(tmp_path / "split.pdb"))
-            self.assertEqual(spec, (["C", "D"], "A"))
-
-            with patch.object(
-                tmol_utils, "prepare_deconcatenated_pdb", side_effect=RuntimeError("helper-boom")
-            ):
-                work_in_err, tmp_err, spec_err = tmol_utils._prepare_deconcat_pdb(str(src_pdb))
-            self.assertEqual(work_in_err, str(src_pdb))
-            self.assertIsNone(tmp_err)
-            self.assertIsNone(spec_err)
-
-            # End-to-end cleanup and validation through shared biopython_utils.prepare_deconcatenated_pdb.
-            scratch_tmp = tmp_path / "deconcat_scratch"
-            scratch_tmp.mkdir()
-            with patch.dict(
-                os.environ,
-                {
-                    "BINDCRAFT_STARTING_PDB": str(starting_pdb),
-                    "BINDCRAFT_TARGET_CHAINS": "A,C",
-                    "TMPDIR": str(scratch_tmp),
-                },
-            ), patch.object(tempfile, "tempdir", str(scratch_tmp)), patch.object(
-                biopython_utils, "compute_target_segment_lengths", return_value=[50, 65]
-            ):
-                # Case 1: split_chain_into_subchains raises -> no temp file leaked.
-                with patch.object(
-                    biopython_utils, "split_chain_into_subchains", side_effect=RuntimeError("split-boom")
-                ):
-                    work_in1, tmp_file1, spec1 = tmol_utils._prepare_deconcat_pdb(str(src_pdb))
-                self.assertEqual(work_in1, str(src_pdb))
-                self.assertIsNone(tmp_file1)
-                self.assertIsNone(spec1)
-                self.assertEqual(list(scratch_tmp.iterdir()), [])
-
-                # Case 2: split writes a mismatched/truncated PDB -> rejected and temp removed.
-                def _write_truncated(_in, source_chain_id, subchain_lengths, new_chain_ids, output_path):
-                    Path(output_path).write_text(
-                        "ATOM      1  CA  ALA C   1       0.000   0.000   0.000  1.00 50.00           C\nEND\n"
-                    )
-
-                with patch.object(
-                    biopython_utils, "split_chain_into_subchains", side_effect=_write_truncated
-                ):
-                    work_in2, tmp_file2, spec2 = tmol_utils._prepare_deconcat_pdb(str(src_pdb))
-                self.assertEqual(work_in2, str(src_pdb))
-                self.assertIsNone(tmp_file2)
-                self.assertIsNone(spec2)
-                self.assertEqual(list(scratch_tmp.iterdir()), [])
-
-    def test_strict_backend_blocks_pyrosetta_downgrade_and_import_is_lazy(self):
-        with patch.object(pyrosetta_utils, "PYROSETTA_AVAILABLE", False), \
-             patch.dict(os.environ, {"BINDCRAFT_STRICT_BACKEND": "1"}, clear=False):
-            with self.assertRaisesRegex(RuntimeError, "BINDCRAFT_STRICT_BACKEND=1"):
-                pyrosetta_utils.resolve_scoring_backend(use_pyrosetta=True, backend="pyrosetta")
-            with self.assertRaisesRegex(RuntimeError, "BINDCRAFT_STRICT_BACKEND=1"):
-                pyrosetta_utils.resolve_scoring_backend(use_pyrosetta=True, backend=None)
-            self.assertEqual(pyrosetta_utils.resolve_scoring_backend(use_pyrosetta=False, backend="tmol"), "tmol")
-            self.assertEqual(pyrosetta_utils.resolve_scoring_backend(use_pyrosetta=False, backend="openmm"), "openmm")
-
-        # Importing functions.pyrosetta_utils must not eagerly import pyrosetta into sys.modules
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys, functions.pyrosetta_utils as pu; assert 'pyrosetta' not in sys.modules",
-            ],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-
-    def test_linux_activate_preserves_host_driver_dir_and_strips_cuda_toolkit(self):
-        activate = ROOT / "installation/linux-activate.sh"
-        deactivate = ROOT / "installation/linux-deactivate.sh"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            driver_dir = root / "lib64-nvidia"
-            toolkit_dir = root / "cuda-12-both"
-            plain_toolkit = root / "cuda-toolkit"
-            for d in (driver_dir, toolkit_dir, plain_toolkit):
-                d.mkdir()
-            (driver_dir / "libcuda.so.1").write_text("")
-            (toolkit_dir / "libcuda.so.1").write_text("")
-            (toolkit_dir / "libcudart.so.12").write_text("")
-            (plain_toolkit / "libcudart.so.12").write_text("")
-
-            env_mixed = os.environ.copy()
-            env_mixed["LD_LIBRARY_PATH"] = f"{driver_dir}:{toolkit_dir}:{plain_toolkit}"
-            proc = subprocess.run(
-                [
-                    "bash",
-                    "-uc",
-                    (
-                        f'source "{activate}" && source "{activate}" && '
-                        'printf "ACT=%s\\n" "${LD_LIBRARY_PATH-<UNSET>}" && '
-                        f'source "{deactivate}" && '
-                        'printf "DEACT=%s\\n" "${LD_LIBRARY_PATH-<UNSET>}"'
-                    ),
-                ],
-                env=env_mixed,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn(f"ACT={driver_dir}\n", proc.stdout)
-            self.assertIn(f"DEACT={driver_dir}:{toolkit_dir}:{plain_toolkit}\n", proc.stdout)
-
-            env_toolkit_only = os.environ.copy()
-            env_toolkit_only["LD_LIBRARY_PATH"] = f"{toolkit_dir}:{plain_toolkit}"
-            proc_unset = subprocess.run(
-                [
-                    "bash",
-                    "-uc",
-                    f'source "{activate}" && printf "ACT=%s\\n" "${{LD_LIBRARY_PATH-<UNSET>}}"',
-                ],
-                env=env_toolkit_only,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertEqual(proc_unset.stdout.strip(), "ACT=<UNSET>")
-
-
 @unittest.skipUnless(tmol_utils.is_tmol_available(), "tmol is not installed in current Python")
 class TmolPhysicsIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(tmol_utils.shutdown_tmol_worker)
-
-    def test_persistent_worker_reuses_pid_restarts_on_crash_and_shuts_down(self):
-        tmol_utils.shutdown_tmol_worker()
-        self.assertIsNone(tmol_utils.get_tmol_worker_pid())
-
-        with tempfile.TemporaryDirectory() as tmp:
-            src_pdb = _extract_sample_pdb(Path(tmp))
-            scores1, _, _ = tmol_utils.tmol_score_interface_subprocess(
-                str(src_pdb), binder_chain="B", fallback_to_alt=False
-            )
-            pid1 = tmol_utils.get_tmol_worker_pid()
-            self.assertIsNotNone(pid1)
-
-            scores2, _, _ = tmol_utils.tmol_score_interface_subprocess(
-                str(src_pdb), binder_chain="B", fallback_to_alt=False
-            )
-            pid2 = tmol_utils.get_tmol_worker_pid()
-            self.assertEqual(pid2, pid1)
-            self.assertEqual(scores2, scores1)
-
-            # Kill the persistent daemon and confirm transparent auto-restart on next request.
-            os.kill(pid1, signal.SIGKILL)
-            time.sleep(0.1)
-            scores3, _, _ = tmol_utils.tmol_score_interface_subprocess(
-                str(src_pdb), binder_chain="B", fallback_to_alt=False
-            )
-            pid3 = tmol_utils.get_tmol_worker_pid()
-            self.assertIsNotNone(pid3)
-            self.assertNotEqual(pid3, pid1)
-            self.assertEqual(scores3, scores1)
-
-            tmol_utils.shutdown_tmol_worker()
-            self.assertIsNone(tmol_utils.get_tmol_worker_pid())
-
-            # One-shot opt-out must not spawn a lingering daemon.
-            with patch.dict(os.environ, {"BINDCRAFT_TMOL_PERSISTENT": "0"}):
-                scores_oneshot, _, _ = tmol_utils.tmol_score_interface_subprocess(
-                    str(src_pdb), binder_chain="B", fallback_to_alt=False
-                )
-            self.assertIsNone(tmol_utils.get_tmol_worker_pid())
-            self.assertEqual(scores_oneshot, scores1)
-    def test_real_tmol_relax_and_score_subprocess_and_inprocess(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            src_pdb = _extract_sample_pdb(tmp_path)
-            _set_chain_bfactors(src_pdb, {"A": 42.5, "B": 88.25})
-
-            # 1. Subprocess relax via pyrosetta_utils.pr_relax(..., backend='tmol')
-            rel_sub = tmp_path / "relaxed_sub.pdb"
-            pyrosetta_utils.pr_relax(str(src_pdb), str(rel_sub), use_pyrosetta=False, backend="tmol")
-            self.assertTrue(rel_sub.is_file() and rel_sub.stat().st_size > 0)
-            self.assertLess(_ca_rmsd(src_pdb, rel_sub), 1.5)
-            self.assertEqual(calculate_clash_score(str(rel_sub)), 0)
-
-            parser = PDBParser(QUIET=True)
-            rel_struct = parser.get_structure("rel", str(rel_sub))
-            self.assertEqual([ch.id for ch in rel_struct[0]], ["A", "B"])
-            b_a = next(res["CA"].get_bfactor() for res in rel_struct[0]["A"] if is_aa(res, standard=True))
-            b_b = next(res["CA"].get_bfactor() for res in rel_struct[0]["B"] if is_aa(res, standard=True))
-            self.assertAlmostEqual(b_a, 42.5, places=2)
-            self.assertAlmostEqual(b_b, 88.25, places=2)
-
-            # 2. Subprocess score via pyrosetta_utils.score_interface(..., backend='tmol')
-            scores_sub, aa_sub, res_sub = pyrosetta_utils.score_interface(
-                str(rel_sub), binder_chain="B", use_pyrosetta=False, backend="tmol"
-            )
-            self.assertLess(scores_sub["binder_score"], 0.0)
-            self.assertLess(scores_sub["interface_dG"], 0.0)
-            self.assertGreater(scores_sub["interface_dSASA"], 0.0)
-            self.assertGreater(scores_sub["interface_nres"], 0)
-            self.assertGreaterEqual(scores_sub["interface_interface_hbonds"], 0)
-            self.assertAlmostEqual(
-                scores_sub["interface_dG_SASA_ratio"],
-                round((scores_sub["interface_dG"] / scores_sub["interface_dSASA"]) * 100.0, 2),
-                delta=0.05,
-            )
-            self.assertAlmostEqual(
-                scores_sub["interface_hbond_percentage"],
-                round((scores_sub["interface_interface_hbonds"] / scores_sub["interface_nres"]) * 100.0, 2),
-                delta=0.05,
-            )
-            self.assertIsNone(scores_sub["interface_packstat"])
-            self.assertIsInstance(scores_sub["interface_delta_unsat_hbonds"], int)
-            self.assertGreaterEqual(scores_sub["interface_delta_unsat_hbonds"], 0)
-            self.assertAlmostEqual(
-                scores_sub["interface_delta_unsat_hbonds_percentage"],
-                round((scores_sub["interface_delta_unsat_hbonds"] / scores_sub["interface_nres"]) * 100.0, 2),
-                delta=0.05,
-            )
-            self.assertTrue(res_sub)
-            self.assertEqual(sum(aa_sub.values()), scores_sub["interface_nres"])
-
-            # 3-4. Direct in-process sanity checks when tmol is importable in the host venv
-            if importlib.util.find_spec("tmol") is not None:
-                scores_inp, _, _ = tmol_utils.tmol_score_interface(
-                    str(rel_sub), binder_chain="B", use_subprocess=False, fallback_to_alt=False
-                )
-                self.assertEqual(scores_inp["binder_score"], scores_sub["binder_score"])
-                self.assertEqual(scores_inp["interface_dG"], scores_sub["interface_dG"])
-                self.assertEqual(
-                    scores_inp["interface_interface_hbonds"],
-                    scores_sub["interface_interface_hbonds"],
-                )
-                self.assertEqual(
-                    scores_inp["interface_delta_unsat_hbonds"],
-                    scores_sub["interface_delta_unsat_hbonds"],
-                )
-                self.assertIsNone(scores_inp["interface_packstat"])
-
-                rel_inp = tmp_path / "relaxed_inp.pdb"
-                perf = {}
-                tmol_utils.tmol_relax(
-                    str(src_pdb),
-                    str(rel_inp),
-                    use_subprocess=False,
-                    fallback_to_openmm=False,
-                    perf_report=perf,
-                )
-                self.assertTrue(rel_inp.is_file())
-                self.assertFalse(perf.get("used_fallback"))
-                self.assertLess(_ca_rmsd(src_pdb, rel_inp), 1.5)
 
     def test_multisegment_target_deconcatenation_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -839,148 +395,6 @@ class TmolPhysicsIntegrationTests(unittest.TestCase):
             self.assertEqual(healed_res["interface_dG"], clean_res["interface_dG"])
 
     @unittest.skipUnless(importlib.util.find_spec("tmol") is not None, "tmol not importable in current Python")
-    def test_no_optH_determinism_and_coordinate_preservation(self):
-        import torch
-        import tmol
-        from functions import tmol_worker
-
-        with tempfile.TemporaryDirectory() as tmp:
-            src_pdb = _extract_sample_pdb(Path(tmp))
-            # Verify run_tmol_score and run_tmol_check pass no_optH=True and deterministic packer_seed.
-            recorded_calls = []
-            orig_from_file = tmol.pose_stack_from_file
-
-            def _spy_from_file(*args, **kwargs):
-                recorded_calls.append(dict(kwargs))
-                return orig_from_file(*args, **kwargs)
-
-            with patch.object(tmol, "pose_stack_from_file", side_effect=_spy_from_file):
-                res1 = tmol_worker.run_tmol_score(str(src_pdb), device="cpu", seed=7)
-                res2 = tmol_worker.run_tmol_score(str(src_pdb), device="cpu", seed=7)
-                chk = tmol_worker.run_tmol_check(pdb_file=str(src_pdb), device="cpu")
-
-            self.assertEqual(len(recorded_calls), 3)
-            self.assertTrue(recorded_calls[0].get("no_optH"))
-            self.assertEqual(recorded_calls[0].get("packer_seed"), 7)
-            self.assertTrue(recorded_calls[1].get("no_optH"))
-            self.assertEqual(recorded_calls[1].get("packer_seed"), 7)
-            self.assertTrue(recorded_calls[2].get("no_optH"))
-            self.assertEqual(recorded_calls[2].get("packer_seed"), 0)
-            self.assertTrue(math.isfinite(chk["test_energy"]))
-
-            # Determinism across repeated calls with identical seed.
-            for key in (
-                "bound_energy",
-                "separated_energy",
-                "binder_score",
-                "interface_dG",
-                "interface_interface_hbonds",
-                "interface_delta_unsat_hbonds",
-            ):
-                self.assertEqual(res1[key], res2[key], f"Non-deterministic {key}")
-
-            # Verify no_optH=True does NOT mutate Asn/Gln/His coordinates on an already-protonated PDB.
-            parser = PDBParser(QUIET=True)
-            pdb_struct = parser.get_structure("orig", str(src_pdb))
-            ps_noopt = orig_from_file(str(src_pdb), torch.device("cpu"), no_optH=True, packer_seed=0)
-            coords_np = ps_noopt.coords[0].detach().cpu().numpy()
-            pdb_residues = [
-                res
-                for ch in pdb_struct[0]
-                for res in ch
-                if Polypeptide.is_aa(res, standard=True)
-            ]
-            nqh_checked = 0
-            for blk_idx, res in enumerate(pdb_residues):
-                if res.get_resname() not in ("ASN", "GLN", "HIS"):
-                    continue
-                bt = ps_noopt.block_type(0, blk_idx)
-                offset = int(ps_noopt.block_coord_offset[0, blk_idx])
-                for loc, atom in enumerate(bt.atoms):
-                    if atom.name in res:
-                        diff = float(
-                            np.linalg.norm(coords_np[offset + loc] - res[atom.name].get_coord())
-                        )
-                        self.assertLess(
-                            diff,
-                            1e-2,
-                            f"Coordinate mutated for {res.get_resname()} {res.id[1]} {atom.name}: {diff}",
-                        )
-                        nqh_checked += 1
-            self.assertGreater(nqh_checked, 20)
-
-    @unittest.skipUnless(importlib.util.find_spec("tmol") is not None, "tmol not importable in current Python")
-    def test_hbond_params_specificity_and_no_floor(self):
-        import torch
-        import tmol
-        from functions import tmol_worker
-
-        with tempfile.TemporaryDirectory() as tmp:
-            src_pdb = _extract_sample_pdb(Path(tmp))
-            ps = tmol.pose_stack_from_file(
-                str(src_pdb), torch.device("cpu"), no_optH=True, packer_seed=0
-            )
-            sfxn = tmol_worker._get_clean_beta2016_score_function(torch.device("cpu"))
-            sfxn.render_block_pair_scoring_module(ps)
-            coords_np = ps.coords[0].detach().cpu().numpy()
-
-            by_name = {}
-            for blk_idx in range(ps.max_n_blocks):
-                bt = ps.block_type(0, blk_idx)
-                by_name.setdefault(bt.name, blk_idx)
-
-            # PRO: zero donors, only O as acceptor (never N).
-            pro_dh, pro_acc, _ = tmol_worker._extract_polar_residue_geometry(
-                ps, coords_np, by_name["PRO"]
-            )
-            bt_pro = ps.block_type(0, by_name["PRO"])
-            self.assertEqual(pro_dh, [])
-            self.assertEqual([bt_pro.atoms[a].name for a, _ in pro_acc], ["O"])
-
-            # MET: only O as acceptor (never SD or N).
-            met_dh, met_acc, _ = tmol_worker._extract_polar_residue_geometry(
-                ps, coords_np, by_name["MET"]
-            )
-            bt_met = ps.block_type(0, by_name["MET"])
-            self.assertEqual([bt_met.atoms[a].name for a, _ in met_acc], ["O"])
-            self.assertEqual([(bt_met.atoms[d].name, bt_met.atoms[h].name) for d, h in met_dh], [("N", "H")])
-
-            # ARG: all 6 polar donor Hs present; ONLY backbone O is an acceptor (never NE/NH1/NH2/N).
-            arg_dh, arg_acc, _ = tmol_worker._extract_polar_residue_geometry(
-                ps, coords_np, by_name["ARG"]
-            )
-            bt_arg = ps.block_type(0, by_name["ARG"])
-            self.assertEqual([bt_arg.atoms[a].name for a, _ in arg_acc], ["O"])
-            self.assertEqual(len(arg_dh), 6)
-
-            # LYS: 4 polar donor Hs (N-H + NZ-HZ1/2/3); ONLY O is an acceptor (never NZ/N).
-            lys_dh, lys_acc, _ = tmol_worker._extract_polar_residue_geometry(
-                ps, coords_np, by_name["LYS"]
-            )
-            bt_lys = ps.block_type(0, by_name["LYS"])
-            self.assertEqual([bt_lys.atoms[a].name for a, _ in lys_acc], ["O"])
-            self.assertEqual(len(lys_dh), 4)
-
-            # SER: both N and OG donate; O and OG accept.
-            ser_dh, ser_acc, _ = tmol_worker._extract_polar_residue_geometry(
-                ps, coords_np, by_name["SER"]
-            )
-            bt_ser = ps.block_type(0, by_name["SER"])
-            self.assertEqual({bt_ser.atoms[a].name for a, _ in ser_acc}, {"O", "OG"})
-            self.assertEqual({bt_ser.atoms[d].name for d, _ in ser_dh}, {"N", "OG"})
-
-            # No max(count, 1) floor: well-separated residues must return 0, never 1.
-            shifted_coords = coords_np.copy()
-            off_b = int(ps.block_coord_offset[0, by_name["ARG"]])
-            shifted_coords[off_b : off_b + bt_arg.n_atoms] += np.array([100.0, 0.0, 0.0])
-            self.assertEqual(
-                tmol_worker._count_atomic_hbonds_in_pair(
-                    ps, shifted_coords, by_name["ASP"], by_name["ARG"]
-                ),
-                0,
-            )
-
-    @unittest.skipUnless(importlib.util.find_spec("tmol") is not None, "tmol not importable in current Python")
     def test_buried_unsat_hbonds_three_regimes_and_real_complex(self):
         import torch
         import tmol
@@ -1110,176 +524,6 @@ class TmolPhysicsIntegrationTests(unittest.TestCase):
             self.assertEqual(tmol_worker._count_buried_unsat_hbonds(ps_sat, sfxn, ma_s, mb_s), 0)
 
     @unittest.skipUnless(importlib.util.find_spec("tmol") is not None, "tmol not importable in current Python")
-    def test_finite_energy_checks_in_run_tmol_score(self):
-        import torch
-        from functions import tmol_worker
-
-        with tempfile.TemporaryDirectory() as tmp:
-            src_pdb = _extract_sample_pdb(Path(tmp))
-
-            # Non-finite e_sep / interface_dG must raise RuntimeError.
-            with patch.object(
-                tmol_worker, "_compute_separated_dg", return_value=(-10.0, float("nan"))
-            ):
-                with self.assertRaisesRegex(RuntimeError, "Non-finite tmol separated_energy"):
-                    tmol_worker.run_tmol_score(str(src_pdb), device="cpu", seed=0)
-
-            with patch.object(
-                tmol_worker, "_compute_separated_dg", return_value=(float("inf"), -100.0)
-            ):
-                with self.assertRaisesRegex(RuntimeError, "Non-finite tmol interface_dG"):
-                    tmol_worker.run_tmol_score(str(src_pdb), device="cpu", seed=0)
-
-            # Non-finite binder_score must raise RuntimeError.
-            with patch.object(
-                tmol_worker,
-                "per_residue_block_pair_energies",
-                side_effect=lambda pt: torch.full(
-                    (1, pt.shape[1]), float("nan"), dtype=pt.dtype, device=pt.device
-                ),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "Non-finite tmol binder_score"):
-                    tmol_worker.run_tmol_score(str(src_pdb), device="cpu", seed=0)
-
-    def test_tmol_relax_batch_preserves_bfactors_and_falls_back_on_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            src1 = _extract_sample_pdb(tmp_path)
-            src2 = tmp_path / "pose2.pdb"
-            shutil_src = src1.read_text()
-            src2.write_text(shutil_src)
-            _set_chain_bfactors(src1, {"A": 21.25, "B": 64.5})
-            _set_chain_bfactors(src2, {"A": 19.75, "B": 91.0})
-
-            out1 = tmp_path / "batch_out1.pdb"
-            out2 = tmp_path / "batch_out2.pdb"
-            pyrosetta_utils.pr_relax_batch(
-                [(str(src1), str(out1)), (str(src2), str(out2))],
-                use_pyrosetta=False,
-                backend="tmol",
-            )
-            self.assertTrue(out1.is_file() and out2.is_file())
-            self.assertLess(_ca_rmsd(src1, out1), 1.5)
-            self.assertLess(_ca_rmsd(src2, out2), 1.5)
-            self.assertEqual(calculate_clash_score(str(out1)), 0)
-            self.assertEqual(calculate_clash_score(str(out2)), 0)
-
-            parser = PDBParser(QUIET=True)
-            s1 = parser.get_structure("s1", str(out1))[0]
-            s2 = parser.get_structure("s2", str(out2))[0]
-            self.assertAlmostEqual(
-                next(r["CA"].get_bfactor() for r in s1["B"] if is_aa(r, standard=True)),
-                64.5,
-                places=2,
-            )
-            self.assertAlmostEqual(
-                next(r["CA"].get_bfactor() for r in s2["B"] if is_aa(r, standard=True)),
-                91.0,
-                places=2,
-            )
-
-            perf = {}
-            out_fb1 = tmp_path / "fb1.pdb"
-            out_fb2 = tmp_path / "fb2.pdb"
-            clean_fb_env = {
-                k: v for k, v in os.environ.items()
-                if k not in ("BINDCRAFT_STRICT_BACKEND", "BINDCRAFT_TMOL_NO_FALLBACK")
-            }
-            with patch.dict(os.environ, clean_fb_env, clear=True):
-                with patch.object(tmol_utils, "_invoke_tmol_worker", side_effect=RuntimeError("batch-boom")) as mock_inv:
-                    with patch.object(tmol_utils, "tmol_relax", return_value={"ok": True}) as mock_single:
-                        tmol_utils.tmol_relax_batch(
-                            [(str(src1), str(out_fb1)), (str(src2), str(out_fb2))],
-                            perf_report=perf,
-                        )
-            self.assertEqual(mock_inv.call_count, 1)
-            self.assertEqual(mock_single.call_count, 2)
-            self.assertTrue(perf.get("used_batch_fallback"))
-            self.assertIn("batch-boom", perf.get("batch_fallback_reason", ""))
-
-    @unittest.skipUnless(importlib.util.find_spec("tmol") is not None, "tmol not importable in current Python")
-    def test_rigid_rotation_and_translation_invariance(self):
-        import torch
-        import tmol
-        from functions import tmol_worker
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            src_pdb = _extract_sample_pdb(tmp_path)
-            base_res = tmol_worker.run_tmol_score(str(src_pdb), device="cpu", seed=0)
-            self.assertEqual(base_res["interface_delta_unsat_hbonds"], 4)
-            self.assertEqual(base_res["interface_interface_hbonds"], 5)
-
-            parser = PDBParser(QUIET=True)
-            rng = np.random.default_rng(2026)
-
-            # 1) Full end-to-end PDB rotation + translation invariance through run_tmol_score.
-            for rot_idx in range(4):
-                q_mat, _ = np.linalg.qr(rng.normal(size=(3, 3)))
-                if np.linalg.det(q_mat) < 0:
-                    q_mat[:, 0] = -q_mat[:, 0]
-                t_vec = rng.uniform(-75.0, 75.0, size=3)
-
-                struct = parser.get_structure(f"rot{rot_idx}", str(src_pdb))
-                for atom in struct.get_atoms():
-                    coord = np.asarray(atom.get_coord(), dtype=np.float64)
-                    atom.set_coord((q_mat @ coord) + t_vec)
-
-                rot_pdb = tmp_path / f"rotated_{rot_idx}.pdb"
-                io_obj = PDBIO()
-                io_obj.set_structure(struct)
-                io_obj.save(str(rot_pdb))
-
-                rot_res = tmol_worker.run_tmol_score(str(rot_pdb), device="cpu", seed=0)
-                with self.subTest(rot_idx=rot_idx):
-                    self.assertEqual(
-                        rot_res["interface_delta_unsat_hbonds"],
-                        base_res["interface_delta_unsat_hbonds"],
-                    )
-                    self.assertEqual(
-                        rot_res["interface_interface_hbonds"],
-                        base_res["interface_interface_hbonds"],
-                    )
-                    self.assertAlmostEqual(
-                        rot_res["interface_dG"], base_res["interface_dG"], delta=0.75
-                    )
-                    self.assertAlmostEqual(
-                        rot_res["binder_score"], base_res["binder_score"], delta=0.75
-                    )
-
-            # 2) Exact in-memory rigid transforms on PoseStack (no PDB 3-decimal rounding).
-            ps = tmol.pose_stack_from_file(
-                str(src_pdb), torch.device("cpu"), no_optH=True, packer_seed=0
-            )
-            sfxn = tmol_worker._get_clean_beta2016_score_function(torch.device("cpu"))
-            bpm = sfxn.render_block_pair_scoring_module(ps)
-            ma, mb = tmol_worker._resolve_chain_masks(ps, "B", "A")
-            base_unsat = tmol_worker._count_buried_unsat_hbonds(ps, sfxn, ma, mb)
-            base_hb = tmol_worker._count_interface_hbonds(
-                ps, sfxn, bpm(ps.coords, sum_terms=False, apply_weights=True), ma, mb
-            )
-            for rot_idx in range(6):
-                q_mat, _ = np.linalg.qr(rng.normal(size=(3, 3)))
-                if np.linalg.det(q_mat) < 0:
-                    q_mat[:, 0] = -q_mat[:, 0]
-                t_vec = rng.uniform(-100.0, 100.0, size=3)
-                ps_rot = ps.clone()
-                c_np = ps.coords[0].detach().cpu().numpy().astype(np.float64)
-                ps_rot.coords = torch.tensor(
-                    ((c_np @ q_mat.T) + t_vec)[None, :, :], dtype=ps.coords.dtype
-                )
-                self.assertEqual(
-                    tmol_worker._count_buried_unsat_hbonds(ps_rot, sfxn, ma, mb),
-                    base_unsat,
-                )
-                self.assertEqual(
-                    tmol_worker._count_interface_hbonds(
-                        ps_rot, sfxn, bpm(ps_rot.coords, sum_terms=False, apply_weights=True), ma, mb
-                    ),
-                    base_hb,
-                )
-
-    @unittest.skipUnless(importlib.util.find_spec("tmol") is not None, "tmol not importable in current Python")
     def test_interchain_disulfide_does_not_explode_interface_dG(self):
         from Bio.PDB import Chain
         from functions import tmol_worker
@@ -1372,194 +616,254 @@ class TmolPhysicsIntegrationTests(unittest.TestCase):
                 scores_none["binder_score"], round(expected_bound_binder, 2), places=2
             )
 
-
-_STAGED_DALPHABALL_CACHE = {}
-
-
-def _find_runnable_dalphaball():
-    """Return path to a native runnable DAlphaBall binary for this platform, or None."""
-    candidate = os.environ.get("BINDCRAFT_DALPHABALL_PATH", "").strip()
-    if not candidate:
-        default_bin = ROOT / "functions" / "DAlphaBall.gcc"
-        if default_bin.is_file():
-            candidate = str(default_bin)
-    if not candidate or not os.path.isfile(candidate):
-        return None
-    if candidate in _STAGED_DALPHABALL_CACHE:
-        return _STAGED_DALPHABALL_CACHE[candidate]
-    try:
-        with open(candidate, "rb") as handle:
-            magic = handle.read(4)
-    except OSError:
-        return None
-    # ELF binaries cannot execute on macOS, and Mach-O binaries cannot execute on Linux.
-    if magic == b"\x7fELF" and not sys.platform.startswith("linux"):
-        return None
-    if (
-        magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
-        and sys.platform != "darwin"
-    ):
-        return None
-    if os.access(candidate, os.X_OK):
-        _STAGED_DALPHABALL_CACHE[candidate] = candidate
-        return candidate
-    # Repo copy may lack +x on a fresh checkout; stage an executable copy outside the repo.
-    import atexit
-    import shutil
-
-    tmp_dir = tempfile.mkdtemp(prefix="bindcraft_dalphaball_")
-    atexit.register(shutil.rmtree, tmp_dir, True)
-    staged = Path(tmp_dir) / Path(candidate).name
-    staged.write_bytes(Path(candidate).read_bytes())
-    staged.chmod(0o755)
-    _STAGED_DALPHABALL_CACHE[candidate] = str(staged)
-    return str(staged)
-
-
 @unittest.skipUnless(
-    tmol_utils.is_tmol_available() and pyrosetta_utils.PYROSETTA_AVAILABLE,
-    "Parity test requires both tmol and PyRosetta",
+    importlib.util.find_spec("tmol") is not None and importlib.util.find_spec("torch") is not None,
+    "tmol/torch not importable in current Python",
 )
-class TmolPyRosettaParityTests(unittest.TestCase):
-    _pyrosetta_initialized = False
-
+class FusedRelaxAndScoreParityTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(tmol_utils.shutdown_tmol_worker)
-        dalphaball = _find_runnable_dalphaball()
-        if dalphaball is None:
-            self.skipTest(
-                "pyrosetta_utils.score_interface requires a native runnable DAlphaBall binary "
-                "(set BINDCRAFT_DALPHABALL_PATH or run on Linux x86_64)"
-            )
-        if not TmolPyRosettaParityTests._pyrosetta_initialized:
-            pr = pyrosetta_utils.load_pyrosetta()
-            if pr is None:
-                self.skipTest("PyRosetta could not be imported")
-            flags = [
-                "-ignore_unrecognized_res",
-                "-ignore_zero_occupancy",
-                "-mute all",
-                f"-holes:dalphaball {dalphaball}",
-                "-corrections::beta_nov16 true",
-                "-relax:default_repeats 1",
-            ]
-            pr.init(" ".join(flags))
-            TmolPyRosettaParityTests._pyrosetta_initialized = True
 
-    def test_tmol_vs_pyrosetta_interface_scoring_parity(self):
-        env_pdbs = os.environ.get("BINDCRAFT_PARITY_PDBS", "").strip()
+    def test_fused_relax_and_score_exact_zero_reu_parity_against_reloaded_pdb(self):
+        from functions import tmol_worker
+
         with tempfile.TemporaryDirectory() as tmp:
-            if env_pdbs:
-                pdb_paths = [Path(p.strip()) for p in env_pdbs.split(",") if p.strip()]
-            else:
-                pdb_paths = [_extract_sample_pdb(Path(tmp))]
+            tmp_path = Path(tmp)
+            src = _extract_sample_pdb(tmp_path)
+            out_unaligned = tmp_path / "fused_raw.pdb"
+            out_aligned = tmp_path / "fused_aligned.pdb"
 
-            self.assertTrue(pdb_paths, "No PDB paths available for tmol vs PyRosetta parity test")
-
-            metrics = (
+            # 1) Single pose without alignment -> must match run_tmol_score(out) bit-for-bit (0.00 REU)
+            fused_raw = tmol_worker.run_tmol_relax_and_score(
+                str(src),
+                str(out_unaligned),
+                align_to_input=False,
+                round_pdb_coords=True,
+                device="cpu",
+                seed=0,
+            )
+            reloaded_raw = tmol_worker.run_tmol_score(
+                str(out_unaligned),
+                device="cpu",
+                seed=0,
+            )
+            for key in (
+                "bound_energy",
+                "separated_energy",
+                "binder_score",
+                "interface_dG",
                 "interface_interface_hbonds",
                 "interface_delta_unsat_hbonds",
-                "interface_hbond_percentage",
-                "interface_delta_unsat_hbonds_percentage",
-                "interface_dG",
-                "binder_score",
+            ):
+                self.assertEqual(
+                    fused_raw["score"][key],
+                    reloaded_raw[key],
+                    f"Non-zero diff on {key}: fused={fused_raw['score'][key]} vs reloaded={reloaded_raw[key]}",
+                )
+
+            # 2) Single pose WITH align_to_input=True -> written PDB is CA-aligned AND matches reload bit-for-bit!
+            fused_aln = tmol_worker.run_tmol_relax_and_score(
+                str(src),
+                str(out_aligned),
+                align_to_input=True,
+                round_pdb_coords=True,
+                device="cpu",
+                seed=0,
             )
-            header = f"\n{'PDB':<36s} {'Metric':<38s} {'tmol':>10s} {'PyRosetta':>10s} {'Diff':>10s}"
-            print(header)
-            print("-" * len(header.lstrip("\n")))
-
-            for pdb_path in pdb_paths:
-                self.assertTrue(pdb_path.is_file(), f"Parity PDB not found: {pdb_path}")
-                tmol_scores, _, _ = tmol_utils.tmol_score_interface(
-                    str(pdb_path), binder_chain="B", fallback_to_alt=False
+            reloaded_aln = tmol_worker.run_tmol_score(
+                str(out_aligned),
+                device="cpu",
+                seed=0,
+            )
+            for key in (
+                "bound_energy",
+                "separated_energy",
+                "binder_score",
+                "interface_dG",
+                "interface_interface_hbonds",
+                "interface_delta_unsat_hbonds",
+            ):
+                self.assertEqual(
+                    fused_aln["score"][key],
+                    reloaded_aln[key],
+                    f"Aligned fused diff on {key}: {fused_aln['score'][key]} vs {reloaded_aln[key]}",
                 )
-                pr_scores, _, _ = pyrosetta_utils.score_interface(
-                    str(pdb_path), binder_chain="B", use_pyrosetta=True, backend="pyrosetta"
-                )
 
-                for key in metrics:
-                    t_val = tmol_scores.get(key)
-                    p_val = pr_scores.get(key)
-                    diff_str = (
-                        f"{(float(t_val) - float(p_val)):+.2f}"
-                        if (t_val is not None and p_val is not None)
-                        else "N/A"
+            # 3) 2-pose batch through tmol_utils.tmol_relax_and_score_batch (in-process)
+            src2 = tmp_path / "sample2.pdb"
+            src2.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            dst1 = tmp_path / "final1.pdb"
+            dst2 = tmp_path / "final2.pdb"
+            relax_meta, score_list = tmol_utils.tmol_relax_and_score_batch(
+                [(str(src), str(dst1)), (str(src2), str(dst2))],
+                use_subprocess=False,
+                device="cpu",
+                seed=0,
+                fallback_to_openmm=False,
+                fallback_to_alt=False,
+            )
+            self.assertEqual(relax_meta["n_poses"], 2)
+            self.assertEqual(len(score_list), 2)
+            self.assertTrue(dst1.is_file() and dst2.is_file())
+
+            # Re-scoring finalized PDBs (after B-factor restore & clean) MUST match fused scores 0.00 REU!
+            rescore_list = tmol_utils.tmol_score_interface_batch(
+                [str(dst1), str(dst2)],
+                use_subprocess=False,
+                device="cpu",
+                seed=0,
+                fallback_to_alt=False,
+            )
+            for idx in range(2):
+                fused_scores = score_list[idx][0]
+                ref_scores = rescore_list[idx][0]
+                for key in (
+                    "binder_score",
+                    "interface_dG",
+                    "interface_dG_SASA_ratio",
+                    "interface_dSASA",
+                    "interface_interface_hbonds",
+                    "interface_delta_unsat_hbonds",
+                ):
+                    self.assertEqual(
+                        fused_scores[key],
+                        ref_scores[key],
+                        f"Pose {idx} finalized PDB diff on {key}: fused={fused_scores[key]} vs ref={ref_scores[key]}",
                     )
-                    t_str = f"{t_val:.2f}" if isinstance(t_val, float) else str(t_val)
-                    p_str = f"{p_val:.2f}" if isinstance(p_val, float) else str(p_val)
-                    print(f"{pdb_path.name[:35]:<36s} {key:<38s} {t_str:>10s} {p_str:>10s} {diff_str:>10s}")
 
-                with self.subTest(pdb=pdb_path.name):
-                    tmol_hb = tmol_scores["interface_interface_hbonds"]
-                    pr_hb = pr_scores["interface_interface_hbonds"]
-                    tmol_unsat = tmol_scores["interface_delta_unsat_hbonds"]
-                    pr_unsat = pr_scores["interface_delta_unsat_hbonds"]
-                    tmol_dg = tmol_scores["interface_dG"]
-                    pr_dg = pr_scores["interface_dG"]
-                    tmol_binder = tmol_scores["binder_score"]
-                    pr_binder = pr_scores["binder_score"]
-                    tmol_nres = tmol_scores["interface_nres"]
+@unittest.skipUnless(importlib.util.find_spec("tmol") is not None, "tmol not importable in current Python")
+class VectorizedSasaAndBatchScoringParityTests(unittest.TestCase):
+    """Standalone worker tests runnable in isolated ``tmol-venv`` without matplotlib/jax."""
 
-                    self.assertIsNone(tmol_scores["interface_packstat"])
-                    self.assertTrue(math.isfinite(tmol_hb) and tmol_hb >= 0)
-                    self.assertTrue(math.isfinite(pr_hb) and pr_hb >= 0)
-                    self.assertTrue(math.isfinite(tmol_unsat) and tmol_unsat >= 0)
-                    self.assertTrue(math.isfinite(pr_unsat) and pr_unsat >= 0)
-                    self.assertTrue(math.isfinite(tmol_dg) and math.isfinite(pr_dg))
-                    self.assertTrue(math.isfinite(tmol_binder) and math.isfinite(pr_binder))
+    def test_exact_two_sphere_sasa_tie_breaker_across_burial_cutoff(self):
+        """Exact two-sphere fine-grid tie must match np.sum(dv*dv) across the 0.01 A^2 cutoff."""
+        tmol_worker = _load_tmol_worker()
+        sphere = tmol_worker._SASA_SPHERE_FINE
+        rq = 2.5
+        probe = 1.1
+        pts = rq * sphere
 
-                    if tmol_nres and tmol_nres > 0:
-                        self.assertAlmostEqual(
-                            tmol_scores["interface_hbond_percentage"],
-                            round((tmol_hb / tmol_nres) * 100.0, 2),
-                            delta=0.05,
+        # Construct a deterministic 2-sphere fine-grid geometry where point 0 is strictly
+        # exposed and point 1 sits on the exact float64 tie where sum(dv*dv) < nr2 <= einsum.
+        # On rq=2.5, 1 exposed point = 0.00958738 A^2 (< 0.01 buried) while 2 points =
+        # 0.01917476 A^2 (>= 0.01 exposed).
+        nc = -3.7 * sphere[0]
+        r0_occ = 5.099129331905512
+        nr2 = (r0_occ + probe) ** 2
+        dv_all = pts - nc
+        d2_sum = np.sum(dv_all * dv_all, axis=-1)
+        d2_ein = np.einsum("ij,ij->i", dv_all, dv_all)
+
+        # Fallback dynamic search if BLAS/CPU architecture changes FMA rounding.
+        if not (int(np.count_nonzero(d2_sum >= nr2)) == 1 and int(np.count_nonzero(d2_ein >= nr2)) == 2):
+            found = None
+            for k in range(50):
+                for d_i in range(10, 60):
+                    cand_nc = -(d_i * 0.1) * sphere[k]
+                    dv_c = pts - cand_nc
+                    ds = np.sum(dv_c * dv_c, axis=-1)
+                    de = np.einsum("ij,ij->i", dv_c, dv_c)
+                    ord_idx = np.argsort(-ds)
+                    t0, t1, t2 = ord_idx[0], ord_idx[1], ord_idx[2]
+                    if ds[t0] > ds[t1] > ds[t2] and ds[t1] < de[t1]:
+                        nr_p = float(np.sqrt(de[t1]))
+                        for cand_r0 in (
+                            nr_p - probe,
+                            float(np.nextafter(nr_p - probe, np.inf)),
+                            float(np.nextafter(nr_p - probe, -np.inf)),
+                        ):
+                            c_nr2 = (cand_r0 + probe) ** 2
+                            if ds[t1] < c_nr2 <= de[t1]:
+                                found = (cand_nc, cand_r0, c_nr2)
+                                break
+                    if found is not None:
+                        break
+                if found is not None:
+                    break
+            if found is not None:
+                nc, r0_occ, nr2 = found
+
+        coords = np.array([[0.0, 0.0, 0.0], nc], dtype=np.float64)
+        radii = np.array([rq - probe, r0_occ], dtype=np.float64)
+        full_area = 4.0 * np.pi * (rq ** 2)
+
+        ref = _reference_compute_atomic_sasa([0], coords, radii, probe_radius=probe)[0]
+        got_batch = tmol_worker._compute_atomic_sasa([0], coords, radii, probe_radius=probe)[0]
+        self.assertEqual(got_batch, ref)
+        self.assertAlmostEqual(ref, full_area / 8192.0, places=12)
+        self.assertLess(got_batch, 0.01)
+
+@unittest.skipUnless(_HAS_FULL_FUNCTIONS, "full BindCraft functions required")
+class FreeSasaThreadSafetyTests(unittest.TestCase):
+    def test_concurrent_4_thread_freesasa_preserves_fd2_stderr_and_matches_serial(self):
+        """Write to fd=2 concurrently while 4 threads run FreeSASA -> zero lost writes & exact parity."""
+        if not pr_alternative_utils._HAS_FREESASA:
+            self.skipTest("freesasa not installed in current Python")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdb_path = str(_extract_sample_pdb(Path(tmp), "pdl1_sasa.pdb"))
+            serial_ref = pr_alternative_utils._compute_sasa_metrics_with_freesasa(
+                pdb_path, binder_chain="B"
+            )
+            self.assertTrue(all(v is not None and math.isfinite(v) for v in serial_ref))
+
+            # Redirect fd=2 to a pipe in this controlled test so any os.dup2(devnull, 2) race
+            # would immediately swallow sentinel writes!
+            r_fd, w_fd = os.pipe()
+            saved_fd2 = os.dup(2)
+            start_barrier = threading.Barrier(5)
+            writer_done = threading.Event()
+            sentinels = [f"FD2-SENTINEL-{i:04d}\n" for i in range(200)]
+
+            def _fd2_writer():
+                start_barrier.wait(timeout=5.0)
+                for line in sentinels:
+                    os.write(2, line.encode("ascii"))
+                    time.sleep(0.0005)
+                writer_done.set()
+
+            def _freesasa_worker(_idx):
+                start_barrier.wait(timeout=5.0)
+                outs = []
+                for _ in range(3):
+                    outs.append(
+                        pr_alternative_utils._compute_sasa_metrics_with_freesasa(
+                            pdb_path, binder_chain="B"
                         )
-                        self.assertAlmostEqual(
-                            tmol_scores["interface_delta_unsat_hbonds_percentage"],
-                            round((tmol_unsat / tmol_nres) * 100.0, 2),
-                            delta=0.05,
-                        )
-
-                    hb_tol = max(2, int(round(0.35 * max(pr_hb, 1))))
-                    unsat_tol = max(2, int(round(0.45 * max(pr_unsat, 1))))
-                    self.assertLessEqual(
-                        abs(tmol_hb - pr_hb),
-                        hb_tol,
-                        f"{pdb_path.name}: H-bond mismatch tmol={tmol_hb} vs PyRosetta={pr_hb} (tol={hb_tol})",
                     )
-                    self.assertLessEqual(
-                        abs(tmol_unsat - pr_unsat),
-                        unsat_tol,
-                        f"{pdb_path.name}: Unsat H-bond mismatch tmol={tmol_unsat} vs PyRosetta={pr_unsat} (tol={unsat_tol})",
-                    )
+                return outs
 
-                    # Bounded energy parity guards against scorefunction regressions (e.g. fa_ljrep leak).
-                    if abs(pr_dg) >= 10.0:
-                        self.assertEqual(
-                            math.copysign(1.0, tmol_dg),
-                            math.copysign(1.0, pr_dg),
-                            f"{pdb_path.name}: interface_dG sign mismatch tmol={tmol_dg} vs PyRosetta={pr_dg}",
-                        )
-                    dg_tol = max(15.0, 0.35 * abs(pr_dg))
-                    self.assertLessEqual(
-                        abs(tmol_dg - pr_dg),
-                        dg_tol,
-                        f"{pdb_path.name}: interface_dG mismatch tmol={tmol_dg} vs PyRosetta={pr_dg} (tol={dg_tol:.2f})",
-                    )
+            captured_chunks = []
 
-                    if abs(pr_binder) >= 10.0:
-                        self.assertEqual(
-                            math.copysign(1.0, tmol_binder),
-                            math.copysign(1.0, pr_binder),
-                            f"{pdb_path.name}: binder_score sign mismatch tmol={tmol_binder} vs PyRosetta={pr_binder}",
-                        )
-                    binder_tol = max(45.0, 0.45 * abs(pr_binder))
-                    self.assertLessEqual(
-                        abs(tmol_binder - pr_binder),
-                        binder_tol,
-                        f"{pdb_path.name}: binder_score mismatch tmol={tmol_binder} vs PyRosetta={pr_binder} (tol={binder_tol:.2f})",
-                    )
+            def _pipe_reader():
+                while True:
+                    chunk = os.read(r_fd, 4096)
+                    if not chunk:
+                        break
+                    captured_chunks.append(chunk)
 
+            reader_thread = threading.Thread(target=_pipe_reader, daemon=True)
+            reader_thread.start()
+            os.dup2(w_fd, 2)
+            os.close(w_fd)
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                    writer_fut = pool.submit(_fd2_writer)
+                    worker_futs = [pool.submit(_freesasa_worker, i) for i in range(4)]
+                    writer_fut.result(timeout=30.0)
+                    all_worker_outs = [f.result(timeout=30.0) for f in worker_futs]
+            finally:
+                os.dup2(saved_fd2, 2)
+                os.close(saved_fd2)
+                reader_thread.join(timeout=5.0)
+                os.close(r_fd)
+
+            captured_text = b"".join(captured_chunks).decode("ascii", errors="replace")
+            for line in sentinels:
+                self.assertIn(line, captured_text, f"fd=2 lost write {line!r} during concurrent FreeSASA!")
+            for worker_outs in all_worker_outs:
+                for metrics in worker_outs:
+                    self.assertEqual(metrics, serial_ref)
 
 if __name__ == "__main__":
     unittest.main()

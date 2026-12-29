@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Lane A1 runtime residency, scoped buffer release, compile locking, and background precompilation.
 
@@ -18,10 +18,12 @@ import contextvars
 import ctypes
 import gc
 import hashlib
+import importlib
 import inspect
 import io
 import itertools
 import json
+import logging
 import os
 import platform
 import random
@@ -31,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from typing import Callable, Mapping, Sequence
 import warnings
 import weakref
@@ -312,18 +315,27 @@ def probe_gpu_vram_gib(
 
     # 2. Check active JAX device allocator bytes_limit directly (already exact per-worker limit).
     jax_limit_gib = 0.0
-    try:
-        if cdu_mod is not None and hasattr(cdu_mod, "jax"):
-            jax_mod = cdu_mod.jax
-        else:
-            jax_mod = sys.modules.get("jax")
-        if jax_mod is not None:
+    jax_mod = (
+        cdu_mod.jax
+        if (cdu_mod is not None and hasattr(cdu_mod, "jax"))
+        else sys.modules.get("jax")
+    )
+    if jax_mod is not None:
+        try:
             stats = jax_mod.devices()[0].memory_stats() or {}
             b_lim = stats.get("bytes_limit")
             if b_lim and int(b_lim) > 0:
                 jax_limit_gib = float(b_lim) / float(1024 ** 3)
-    except Exception:
-        jax_limit_gib = 0.0
+        except Exception:
+            jax_limit_gib = 0.0
+        if jax_limit_gib <= 0.0:
+            try:
+                if str(jax_mod.default_backend()).lower() == "tpu":
+                    from . import tpu_utils
+
+                    jax_limit_gib = float(tpu_utils.effective_tpu_hbm_gib() or 0.0)
+            except Exception:
+                jax_limit_gib = 0.0
 
     if smi_gib > 0.0 and jax_limit_gib > 0.0:
         return min(smi_gib, jax_limit_gib)
@@ -664,11 +676,74 @@ def clear_jax_staging_caches(
     return pruned
 
 
+def _is_metal_backend(cdu_mod=None) -> bool:
+    jax_mod = getattr(cdu_mod, "jax", None) if cdu_mod is not None else sys.modules.get("jax")
+    if jax_mod is None:
+        return False
+    try:
+        return str(jax_mod.default_backend()).lower() == "metal"
+    except Exception:
+        return False
+
+
+def _release_metal_cache(*, force: bool, cdu_mod=None) -> bool:
+    """Release MLX pool buffers unconditionally (``force=True``) or pressure-gated (``force=False``)."""
+    pkg = __package__ or "functions"
+    if force:
+        if cdu_mod is not None and hasattr(cdu_mod, "_clear_metal_cache"):
+            cdu_mod._clear_metal_cache()
+            return True
+        if _is_metal_backend(cdu_mod):
+            for mod_name in ("metal_memory_policy", "metal_utils"):
+                full_name = f"{pkg}.{mod_name}"
+                mod = sys.modules.get(full_name)
+                if mod is None:
+                    try:
+                        mod = importlib.import_module(full_name)
+                    except Exception:
+                        mod = None
+                fn = getattr(mod, "maybe_clear_metal_cache", None) if mod is not None else None
+                if callable(fn):
+                    try:
+                        return bool(fn(force=True))
+                    except Exception:
+                        pass
+            try:
+                mu = importlib.import_module(f"{pkg}.metal_utils")
+                clear_fn = getattr(mu, "clear_metal_cache", None)
+                if callable(clear_fn):
+                    clear_fn()
+                    return True
+            except Exception:
+                return False
+        return False
+
+    # Pressure-gated release (force=False): prefer metal_memory_policy, then metal_utils.
+    # Avoid importing JAX-dependent metal_utils on non-Metal backends unless already loaded.
+    metal_active = _is_metal_backend(cdu_mod)
+    for mod_name in ("metal_memory_policy", "metal_utils"):
+        full_name = f"{pkg}.{mod_name}"
+        mod = sys.modules.get(full_name)
+        if mod is None and metal_active:
+            try:
+                mod = importlib.import_module(full_name)
+            except Exception:
+                mod = None
+        fn = getattr(mod, "maybe_clear_metal_cache", None) if mod is not None else None
+        if callable(fn):
+            try:
+                return bool(fn(force=False))
+            except Exception:
+                return False
+    return False
+
+
 def release_transient_buffers(
     *models,
     reset_tmp_schema: bool = False,
     drop_prev_cache: bool = False,
     clear_jax_caches: bool = False,
+    force_metal_cache_clear: bool = False,
     prune_staging_caches: bool = False,
     protected_runtimes: Sequence[object] = (),
     cdu_mod=None,
@@ -677,10 +752,11 @@ def release_transient_buffers(
 
     Replaces destructive inter-trajectory ``clear_mem()`` calls: drops per-trajectory
     ``_tmp``, ``aux``, and ``_inputs["prev"]`` references on any provided model objects,
-    runs ``gc.collect()``, trims freed Linux glibc arenas when appropriate, and releases
-    unreferenced Metal/MLX pool pages while leaving ``_SHARED_AF_PARAMS``,
-    ``_MPNN_MODEL_CACHE``, ``_SHARED_OPT_CACHE``, and live JAX compiled executables intact
-    unless ``clear_jax_caches=True`` is explicitly requested.
+    runs ``gc.collect()``, trims freed Linux glibc arenas when appropriate, and performs
+    pressure-gated Metal/MLX pool release when ``force_metal_cache_clear=False`` (or an
+    unconditional clear when ``clear_jax_caches=True`` or ``force_metal_cache_clear=True``),
+    while leaving ``_SHARED_AF_PARAMS``, ``_MPNN_MODEL_CACHE``, ``_SHARED_OPT_CACHE``,
+    and live JAX compiled executables intact unless ``clear_jax_caches=True`` is requested.
     """
     cdu = _resolve_cdu(cdu_mod, require=bool(clear_jax_caches))
     for model in models:
@@ -701,8 +777,8 @@ def release_transient_buffers(
         gc.collect()
     if pruned or clear_jax_caches or drop_prev_cache:
         _trim_process_heap()
-    if cdu is not None and hasattr(cdu, "_clear_metal_cache"):
-        cdu._clear_metal_cache()
+    force_clear = bool(force_metal_cache_clear or clear_jax_caches)
+    _release_metal_cache(force=force_clear, cdu_mod=cdu)
 
 
 _AF_TRIMUL_FUSE_SCOPES = (
@@ -713,82 +789,506 @@ _AF_TRIMUL_FUSE_SCOPES = (
 )
 _AF_TRIMUL_DIRS = ("triangle_multiplication_incoming", "triangle_multiplication_outgoing")
 
+DEFAULT_WEIGHT_LOAD_WORKERS = 4
+RAW_NPZ_ROLLING_WINDOW = 2
+WEIGHT_LOAD_WORKERS_ENV = "FREEBINDCRAFT_WEIGHT_LOAD_WORKERS"
+RAW_NPZ_ROLLING_WINDOW_ENV = "FREEBINDCRAFT_RAW_NPZ_ROLLING_WINDOW"
+_RL_LOGGER = logging.getLogger(__name__)
+
+
+def _resolve_positive_int_env(name: str, default: int, env: Mapping[str, str] | None = None) -> int:
+    environ = os.environ if env is None else env
+    raw = str(environ.get(name, "")).strip()
+    if not raw:
+        return int(default)
+    try:
+        parsed = int(raw)
+        if parsed >= 1:
+            return parsed
+    except ValueError:
+        pass
+    warnings.warn(
+        f"Invalid {name}={raw!r} (expected positive integer); using default {default}.",
+        RuntimeWarning,
+    )
+    return int(default)
+
+
+def _clear_inner_traceback(exc: BaseException) -> None:
+    tb = exc.__traceback__
+    if tb is not None and tb.tb_next is not None:
+        traceback.clear_frames(tb.tb_next)
+
+
+def _af_param_cache_key(
+    data_dir: str,
+    model_name: str,
+    fuse: bool | None,
+    backend: str,
+    dev_key: str,
+    *,
+    use_bf16: bool = False,
+) -> tuple[str, str, bool | None, str, str, bool]:
+    fuse_key = None if fuse is None else bool(fuse)
+    return (
+        os.path.realpath(str(data_dir)),
+        str(model_name),
+        fuse_key,
+        str(backend),
+        str(dev_key),
+        bool(use_bf16),
+    )
+
 
 def _resolve_af_params_npz_path(model_name: str, data_dir: str) -> str | None:
     """Resolve AF2 ``.npz`` checkpoint path matching ColabDesign ``af_data.get_model_haiku_params``."""
-    candidates = (
-        os.path.join(data_dir, "params", f"params_{model_name}.npz"),
-        os.path.join(data_dir, f"params_{model_name}.npz"),
-        os.path.join(data_dir, "params", f"{model_name}.npz"),
-        os.path.join(data_dir, f"{model_name}.npz"),
-    )
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    return None
+    from . import af2_weights_bf16
+
+    return af2_weights_bf16.resolve_af_params_npz_path(model_name, data_dir)
 
 
-def _flat_params_to_haiku_numpy(params, *, fuse: bool | None, np_mod) -> dict:
-    """Convert flat AF2 NPZ arrays to a Haiku dict and apply optional TriMul fusion on CPU NumPy.
+def _flat_params_to_haiku_numpy(
+    params,
+    *,
+    fuse: bool | None,
+    np_mod,
+    bf16_residency: bool = False,
+    x64_enabled: bool = False,
+) -> dict:
+    """Convert flat AF2 NPZ arrays to a Haiku dict with optional CPU TriMul fusion and BF16 downcast.
 
     Avoids running 314 per-leaf GPU ``jnp.array()`` transfers and 16 GPU ``jnp.concatenate()``
     kernels inside ``colabdesign.af.alphafold.model.utils.flat_params_to_haiku``, which can
     corrupt shared AF2 parameters when invoked concurrently from a background thread under
-    multi-worker GPU contention.
+    multi-worker GPU contention. When ``bf16_residency=True``, verified Evoformer/extra-MSA/
+    template-pair weight matrices (``ndim >= 2``) are downcast to ``ml_dtypes.bfloat16`` on
+    CPU before host-to-device upload.
     """
-    tree: dict[str, dict[str, object]] = {}
-    for path, array in params.items():
-        scope, name = path.split("//")
-        bucket = tree.get(scope)
-        if bucket is None:
-            bucket = {}
-            tree[scope] = bucket
-        bucket[name] = np_mod.asarray(array)
+    from . import af2_weights_bf16
 
-    if fuse is not None:
-        for block_scope in _AF_TRIMUL_FUSE_SCOPES:
-            for trimul_dir in _AF_TRIMUL_DIRS:
-                base = f"alphafold/alphafold_iteration/evoformer/{block_scope}/{trimul_dir}"
-                if fuse and f"{base}/center_layer_norm" in tree:
-                    for part in ("gate", "projection"):
-                        left = tree.pop(f"{base}/left_{part}")
-                        right = tree.pop(f"{base}/right_{part}")
-                        tree[f"{base}/{part}"] = {
-                            field: np_mod.concatenate([left[field], right[field]], axis=-1)
-                            for field in ("bias", "weights")
-                        }
-                    tree[f"{base}/center_norm"] = tree.pop(f"{base}/center_layer_norm")
-                    tree[f"{base}/left_norm_input"] = tree.pop(f"{base}/layer_norm_input")
-                if (not fuse) and f"{base}/center_norm" in tree:
-                    for part in ("gate", "projection"):
-                        fused = tree.pop(f"{base}/{part}")
-                        left_out: dict[str, object] = {}
-                        right_out: dict[str, object] = {}
-                        for field in ("bias", "weights"):
-                            arr = fused[field]
-                            half = arr.shape[-1] // 2
-                            left_out[field] = np_mod.ascontiguousarray(arr[..., :half])
-                            right_out[field] = np_mod.ascontiguousarray(arr[..., half:])
-                        tree[f"{base}/left_{part}"] = left_out
-                        tree[f"{base}/right_{part}"] = right_out
-                    tree[f"{base}/center_layer_norm"] = tree.pop(f"{base}/center_norm")
-                    tree[f"{base}/layer_norm_input"] = tree.pop(f"{base}/left_norm_input")
+    tree, _bytes_saved = af2_weights_bf16.prepare_haiku_params_cpu(
+        params,
+        fuse=fuse,
+        bf16_residency=bool(bf16_residency),
+        consume_input=False,
+        np_mod=np_mod,
+        x64_enabled=bool(x64_enabled),
+    )
     return tree
 
 
-def _load_haiku_params_cpu_fused(model_name: str, data_dir: str, fuse: bool | None, *, jax_mod, np_mod, dev):
-    """Load and fuse AF2 Haiku params strictly on CPU NumPy, then transfer atomically to ``dev``."""
+def _resolve_weight_load_workers(
+    max_workers: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve bounded rolling-window `.npz` CPU loader concurrency (default ``RAW_NPZ_ROLLING_WINDOW``)."""
+    if max_workers is not None:
+        return max(1, int(max_workers))
+    environ = os.environ if env is None else env
+    raw = environ.get(WEIGHT_LOAD_WORKERS_ENV)
+    if raw is not None and str(raw).strip():
+        try:
+            parsed = int(str(raw).strip())
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return RAW_NPZ_ROLLING_WINDOW
+
+
+def _prepare_af_params_npz_cpu(
+    model_name: str,
+    data_dir: str,
+    fuse: bool | None,
+    *,
+    np_mod,
+    bf16_residency: bool = False,
+    x64_enabled: bool = False,
+    raise_on_missing: bool = False,
+):
+    """Read an AF2 ``.npz`` directly via ``np.load(path)`` and prepare CPU tree + bytes_saved."""
+    from . import af2_weights_bf16
+
     npz_path = _resolve_af_params_npz_path(str(model_name), str(data_dir))
     if npz_path is None:
+        if raise_on_missing:
+            raise FileNotFoundError(
+                f"No AlphaFold parameters for {model_name!r} in data_dir {data_dir!r}"
+            )
+        return None, 0
+    return af2_weights_bf16.load_npz_direct_cpu_params(
+        npz_path,
+        fuse=fuse,
+        bf16_residency=bool(bf16_residency),
+        np_mod=np_mod,
+        x64_enabled=bool(x64_enabled),
+    )
+
+
+def _load_haiku_params_cpu_tree(model_name: str, data_dir: str, fuse: bool | None, *, np_mod) -> dict | None:
+    """Read and fuse AF2 ``.npz`` checkpoint directly via ``np.load(path)`` strictly on CPU."""
+    cpu_tree, _bytes_saved = _prepare_af_params_npz_cpu(
+        model_name,
+        data_dir,
+        fuse,
+        np_mod=np_mod,
+        bf16_residency=False,
+        x64_enabled=False,
+        raise_on_missing=False,
+    )
+    return cpu_tree
+
+
+def _load_haiku_params_cpu_fused(
+    model_name: str,
+    data_dir: str,
+    fuse: bool | None,
+    *,
+    jax_mod,
+    np_mod,
+    dev,
+    bf16_residency: bool | None = None,
+):
+    """Load, fuse, and optionally BF16-downcast AF2 Haiku params strictly on CPU, then upload to ``dev``."""
+    from . import af2_weights_bf16
+
+    use_bf16 = (
+        af2_weights_bf16.bf16_weights_enabled()
+        if bf16_residency is None
+        else bool(bf16_residency)
+    )
+    if use_bf16:
+        af2_weights_bf16.install_bf16_weight_residency_patches(patch_data_loader=False)
+    x64_enabled = bool(getattr(getattr(jax_mod, "config", None), "jax_enable_x64", False))
+    cpu_tree, bytes_saved = _prepare_af_params_npz_cpu(
+        model_name,
+        data_dir,
+        fuse,
+        np_mod=np_mod,
+        bf16_residency=use_bf16,
+        x64_enabled=x64_enabled,
+        raise_on_missing=False,
+    )
+    if cpu_tree is None:
         return None
-    with open(npz_path, "rb") as fh:
-        raw = fh.read()
-    with np_mod.load(io.BytesIO(raw), allow_pickle=False) as params:
-        cpu_tree = _flat_params_to_haiku_numpy(params, fuse=fuse, np_mod=np_mod)
-    loaded = jax_mod.device_put(cpu_tree, dev)
-    if hasattr(jax_mod, "block_until_ready"):
-        jax_mod.block_until_ready(loaded)
-    return loaded
+    return af2_weights_bf16.haiku_params_to_device(
+        cpu_tree,
+        bytes_saved,
+        model_name=str(model_name),
+        jax_mod=jax_mod,
+        dev=dev,
+    )
+
+
+def load_af_params_rolling_window(
+    model_names: Sequence[str],
+    data_dir: str,
+    *,
+    fuse: bool | None = True,
+    bf16_residency: bool | None = None,
+    max_workers: int | None = None,
+    rolling_window: int | None = None,
+    raise_on_missing: bool = False,
+    jax_mod=None,
+    np_mod=None,
+    dev=None,
+) -> dict[str, object]:
+    """Load multiple AF2 checkpoints with bounded rolling-window off-thread CPU prep and main-thread H2D.
+
+    Disk decompression (direct ``np.load(path)``), CPU TriMul fusion, and optional CPU
+    BF16 allowlist downcasting execute on up to ``min(max_workers, rolling_window)`` worker
+    threads while ``jax.device_put`` + ``jax.block_until_ready`` run strictly sequentially
+    in deterministic input order on the calling (main) thread. Host memory stays bounded
+    to at most ``rolling_window`` uncompressed CPU parameter trees, and failures propagate
+    the earliest failing model's exception cleanly without retaining partial trees.
+    """
+    from . import af2_weights_bf16
+
+    names = tuple(str(m) for m in model_names)
+    if not names:
+        return {}
+    unique_names = tuple(dict.fromkeys(names))
+
+    if jax_mod is None:
+        import jax as jax_mod
+    if np_mod is None:
+        import numpy as np_mod
+    target_dev = dev if dev is not None else jax_mod.devices()[0]
+
+    use_bf16 = (
+        af2_weights_bf16.bf16_weights_enabled()
+        if bf16_residency is None
+        else bool(bf16_residency)
+    )
+    if use_bf16:
+        af2_weights_bf16.install_bf16_weight_residency_patches(patch_data_loader=False)
+    x64_enabled = bool(getattr(getattr(jax_mod, "config", None), "jax_enable_x64", False))
+
+    eff_workers = (
+        _resolve_positive_int_env(WEIGHT_LOAD_WORKERS_ENV, DEFAULT_WEIGHT_LOAD_WORKERS)
+        if max_workers is None
+        else max(1, int(max_workers))
+    )
+    eff_window_cfg = (
+        _resolve_positive_int_env(RAW_NPZ_ROLLING_WINDOW_ENV, RAW_NPZ_ROLLING_WINDOW)
+        if rolling_window is None
+        else max(1, int(rolling_window))
+    )
+    window = min(eff_workers, eff_window_cfg, len(unique_names))
+
+    def _prepare_one_cpu(name: str):
+        return _prepare_af_params_npz_cpu(
+            name,
+            data_dir,
+            fuse,
+            np_mod=np_mod,
+            bf16_residency=use_bf16,
+            x64_enabled=x64_enabled,
+            raise_on_missing=raise_on_missing,
+        )
+
+    loaded_by_name: dict[str, object] = {}
+    total_saved_bytes = 0
+
+    if window <= 1:
+        cpu_tree = None
+        loaded = None
+        try:
+            for name in unique_names:
+                cpu_tree, saved = _prepare_one_cpu(name)
+                if cpu_tree is None:
+                    loaded_by_name[name] = None
+                    continue
+                loaded = af2_weights_bf16.haiku_params_to_device(
+                    cpu_tree,
+                    saved,
+                    model_name=name,
+                    jax_mod=jax_mod,
+                    dev=target_dev,
+                )
+                cpu_tree = None
+                loaded_by_name[name] = loaded
+                total_saved_bytes += saved
+                loaded = None
+        except Exception as exc:
+            cpu_tree = None
+            loaded = None
+            loaded_by_name.clear()
+            _clear_inner_traceback(exc)
+            raise
+    else:
+        index_by_name = {name: idx for idx, name in enumerate(unique_names)}
+        earliest_failure: tuple[int, Exception] | None = None
+        ready: dict[int, tuple[object, int]] = {}
+        next_submit_idx = 0
+        next_upload_idx = 0
+        cpu_tree = None
+        loaded = None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=window) as executor:
+            in_flight: dict[concurrent.futures.Future, str] = {}
+            while next_submit_idx < len(unique_names) and len(in_flight) < window:
+                name = unique_names[next_submit_idx]
+                in_flight[executor.submit(_prepare_one_cpu, name)] = name
+                next_submit_idx += 1
+
+            while in_flight:
+                done, _ = concurrent.futures.wait(
+                    in_flight, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                done_items = sorted(
+                    ((index_by_name[in_flight.pop(fut)], fut) for fut in done),
+                    key=lambda item: item[0],
+                )
+                done.clear()
+                while done_items:
+                    idx, fut = done_items.pop(0)
+                    if fut.cancelled():
+                        del fut
+                        continue
+                    if earliest_failure is not None and idx >= earliest_failure[0]:
+                        del fut
+                        continue
+                    try:
+                        res = fut.result()
+                        del fut
+                        if earliest_failure is None:
+                            ready[idx] = res
+                        res = None
+                    except Exception as exc:
+                        res = None
+                        fut = None
+                        del fut
+                        _clear_inner_traceback(exc)
+                        ready.clear()
+                        loaded_by_name.clear()
+                        if earliest_failure is None or idx < earliest_failure[0]:
+                            earliest_failure = (idx, exc)
+                        for queued in list(in_flight):
+                            if queued.cancel():
+                                in_flight.pop(queued, None)
+                        queued = None
+
+                # Perform H2D transfers strictly sequentially in deterministic index order on main thread.
+                while earliest_failure is None and next_upload_idx in ready:
+                    cpu_tree, saved = ready.pop(next_upload_idx)
+                    name = unique_names[next_upload_idx]
+                    try:
+                        if cpu_tree is None:
+                            loaded_by_name[name] = None
+                        else:
+                            loaded = af2_weights_bf16.haiku_params_to_device(
+                                cpu_tree,
+                                saved,
+                                model_name=name,
+                                jax_mod=jax_mod,
+                                dev=target_dev,
+                            )
+                            cpu_tree = None
+                            loaded_by_name[name] = loaded
+                            total_saved_bytes += saved
+                            loaded = None
+                        next_upload_idx += 1
+                    except Exception as exc:
+                        cpu_tree = None
+                        loaded = None
+                        _clear_inner_traceback(exc)
+                        ready.clear()
+                        loaded_by_name.clear()
+                        earliest_failure = (next_upload_idx, exc)
+                        for queued in list(in_flight):
+                            if queued.cancel():
+                                in_flight.pop(queued, None)
+                        queued = None
+
+                while (
+                    earliest_failure is None
+                    and next_submit_idx < len(unique_names)
+                    and (len(in_flight) + len(ready)) < window
+                ):
+                    name = unique_names[next_submit_idx]
+                    in_flight[executor.submit(_prepare_one_cpu, name)] = name
+                    next_submit_idx += 1
+            in_flight.clear()
+
+        done = None
+        done_items = None
+        queued = None
+        fut = None
+        res = None
+        ready.clear()
+        cpu_tree = None
+        loaded = None
+        if earliest_failure is not None:
+            loaded_by_name.clear()
+            earliest_err = earliest_failure[1]
+            earliest_failure = None
+            raise earliest_err
+
+    if use_bf16 and total_saved_bytes:
+        _RL_LOGGER.info(
+            "FreeBindCraft: BF16 weight residency saved %.2f MiB (%.4f GiB) across %d model(s) (%d bytes)",
+            total_saved_bytes / (1024.0 ** 2),
+            total_saved_bytes / (1024.0 ** 3),
+            len(unique_names),
+            total_saved_bytes,
+        )
+
+    return {name: loaded_by_name[name] for name in names}
+
+
+def _preload_af_params_rolling_window(
+    model_names: Sequence[str],
+    data_dir: str,
+    *,
+    fuse: bool | None = True,
+    bf16_residency: bool | None = None,
+    max_workers: int | None = None,
+    rolling_window: int | None = None,
+    env: Mapping[str, str] | None = None,
+    cdu_mod=None,
+) -> int:
+    """Preload stock AF2 ``.npz`` checkpoints into ``_SHARED_AF_PARAMS`` via ``load_af_params_rolling_window``.
+
+    Uses the unified 6-tuple ``_af_param_cache_key`` (including BF16 residency flag) so
+    preloaded entries always hit ``_cached_get_params`` across CUDA, Metal, TPU, and CPU.
+    """
+    from . import af2_weights_bf16
+
+    names_seq = tuple(str(name) for name in model_names)
+    if not names_seq:
+        return 0
+    unique_names = tuple(dict.fromkeys(names_seq))
+    cdu = _resolve_cdu(cdu_mod)
+    jax_mod = cdu.jax
+    np_mod = cdu.np
+    shared_params = cdu._SHARED_AF_PARAMS
+    dev = jax_mod.devices()[0]
+    dev_key = str(dev)
+    backend = jax_mod.default_backend()
+    use_bf16 = (
+        af2_weights_bf16.bf16_weights_enabled(env=env)
+        if bf16_residency is None
+        else bool(bf16_residency)
+    )
+
+    loaded_names: set[str] = set()
+    uncached: list[str] = []
+    keys_by_name: dict[str, tuple[str, str, bool | None, str, str, bool]] = {}
+    with _SHARED_AF_PARAMS_LOCK:
+        for name in unique_names:
+            key = _af_param_cache_key(
+                data_dir, name, fuse, backend, dev_key, use_bf16=use_bf16
+            )
+            keys_by_name[name] = key
+            cached = shared_params.get(key)
+            if cached is not None and cdu._tree_has_deleted_array(cached):
+                shared_params.pop(key, None)
+                cached = None
+            if cached is not None:
+                loaded_names.add(name)
+            else:
+                uncached.append(name)
+
+    if uncached:
+        eff_workers = (
+            max_workers
+            if max_workers is not None
+            else (_resolve_weight_load_workers(env=env) if env is not None else None)
+        )
+        eff_window = (
+            rolling_window
+            if rolling_window is not None
+            else (
+                _resolve_positive_int_env(RAW_NPZ_ROLLING_WINDOW_ENV, RAW_NPZ_ROLLING_WINDOW, env=env)
+                if env is not None
+                else None
+            )
+        )
+        loaded_map = load_af_params_rolling_window(
+            uncached,
+            data_dir,
+            fuse=fuse,
+            bf16_residency=use_bf16,
+            max_workers=eff_workers,
+            rolling_window=eff_window,
+            raise_on_missing=False,
+            jax_mod=jax_mod,
+            np_mod=np_mod,
+            dev=dev,
+        )
+        with _SHARED_AF_PARAMS_LOCK:
+            for name in uncached:
+                params = loaded_map.get(name)
+                if params is None:
+                    continue
+                key = keys_by_name[name]
+                existing = shared_params.get(key)
+                if existing is None or cdu._tree_has_deleted_array(existing):
+                    shared_params[key] = params
+                loaded_names.add(name)
+
+    return sum(1 for name in names_seq if name in loaded_names)
 
 
 def preload_validation_af_params(
@@ -797,10 +1297,14 @@ def preload_validation_af_params(
     *,
     cdu_mod=None,
 ) -> int:
-    """Synchronously preload validation AF2 Haiku params on the calling (main) thread.
+    """Preload validation AF2 Haiku params using bounded rolling-window CPU ``.npz`` reads.
 
     Prevents ``BackgroundRuntimeCompiler`` from performing first-time AF2 checkpoint disk
-    reads and GPU parameter transfers concurrently with active ``design_model`` CUDA execution.
+    reads and GPU parameter transfers concurrently with active ``design_model`` execution.
+    Uses bounded rolling-window off-thread CPU ``.npz`` decompression/fusion/BF16-prep with
+    sequential main-thread ``jax.device_put`` when backed by the stock checkpoint loader, and
+    falls back cleanly to ``af_data.get_model_haiku_params`` on the calling thread when a
+    non-stock or monkey-patched loader is installed.
     """
     cdu = _resolve_cdu(cdu_mod, require=False)
     if cdu is None:
@@ -814,9 +1318,20 @@ def preload_validation_af_params(
     else:
         model_names = ("model_1_ptm", "model_2_ptm")
 
+    active_loader = af_data.get_model_haiku_params
+    if getattr(active_loader, "_fbc_shared_cached", False) and getattr(
+        active_loader, "_fbc_is_stock_loader", False
+    ):
+        return _preload_af_params_rolling_window(
+            model_names,
+            data_dir,
+            fuse=True,
+            cdu_mod=cdu,
+        )
+
     loaded_count = 0
     for model_name in model_names:
-        params = af_data.get_model_haiku_params(model_name=model_name, data_dir=data_dir, fuse=True)
+        params = active_loader(model_name=model_name, data_dir=data_dir, fuse=True)
         if params is not None:
             loaded_count += 1
     return loaded_count
@@ -827,42 +1342,58 @@ def install_param_cache_hooks(cdu_mod=None) -> bool:
 
     Uses ``cdu_mod._SHARED_AF_PARAMS`` directly (exact same dict object), serializes
     installation and loads with reentrant ``_SHARED_AF_PARAMS_LOCK``, fuses stock
-    ``.npz`` checkpoints in pure NumPy on CPU before a single synchronized
-    ``jax.device_put``, and transparently reloads entries invalidated by ``clear_mem()``.
+    ``.npz`` checkpoints in pure NumPy on CPU (with optional BF16 Evoformer weight
+    residency) before a single synchronized ``jax.device_put``, and transparently reloads
+    entries invalidated by ``clear_mem()``.
     """
     global _STOCK_AF_GET_MODEL_HAIKU_PARAMS
     cdu = _resolve_cdu(cdu_mod)
     from colabdesign.af.alphafold.model import data as af_data
+    from . import af2_weights_bf16
 
     with _SHARED_AF_PARAMS_LOCK:
+        af2_weights_bf16.install_bf16_weight_residency_patches(patch_data_loader=False)
         if getattr(af_data.get_model_haiku_params, "_fbc_shared_cached", False):
             return True
 
         orig_get_params = af_data.get_model_haiku_params
-        if (
-            _STOCK_AF_GET_MODEL_HAIKU_PARAMS is None
-            and getattr(orig_get_params, "__module__", "") == af_data.__name__
+        is_unwrapped_stock = (
+            getattr(orig_get_params, "__module__", "") == af_data.__name__
             and getattr(orig_get_params, "__qualname__", "") == "get_model_haiku_params"
             and not hasattr(orig_get_params, "__wrapped__")
-        ):
-            _STOCK_AF_GET_MODEL_HAIKU_PARAMS = orig_get_params
-        is_stock_loader = (
+        )
+        is_patched_stock = bool(getattr(orig_get_params, "_fbc_stock_equivalent", False))
+        if _STOCK_AF_GET_MODEL_HAIKU_PARAMS is None:
+            if is_unwrapped_stock:
+                _STOCK_AF_GET_MODEL_HAIKU_PARAMS = orig_get_params
+            elif is_patched_stock and getattr(orig_get_params, "_fbc_orig_get_model_haiku_params", None) is not None:
+                _STOCK_AF_GET_MODEL_HAIKU_PARAMS = orig_get_params._fbc_orig_get_model_haiku_params
+        is_stock_loader = is_patched_stock or (
             _STOCK_AF_GET_MODEL_HAIKU_PARAMS is not None
             and orig_get_params is _STOCK_AF_GET_MODEL_HAIKU_PARAMS
         )
 
-        def _cached_get_params(model_name, data_dir=".", fuse=None):
+        def _cached_get_params(model_name, data_dir=".", fuse=None, bf16_residency=None):
             jax_mod = cdu.jax
             shared_params = cdu._SHARED_AF_PARAMS
-            fuse_key = None if fuse is None else bool(fuse)
             dev = jax_mod.devices()[0]
             dev_key = str(dev)
-            key = (
-                os.path.realpath(str(data_dir)),
-                str(model_name),
-                fuse_key,
+            use_bf16 = (
+                (
+                    af2_weights_bf16.bf16_weights_enabled()
+                    if bf16_residency is None
+                    else bool(bf16_residency)
+                )
+                if is_stock_loader
+                else bool(bf16_residency)
+            )
+            key = _af_param_cache_key(
+                data_dir,
+                model_name,
+                fuse,
                 jax_mod.default_backend(),
                 dev_key,
+                use_bf16=use_bf16,
             )
             with _SHARED_AF_PARAMS_LOCK:
                 cached = shared_params.get(key)
@@ -879,15 +1410,26 @@ def install_param_cache_hooks(cdu_mod=None) -> bool:
                         jax_mod=jax_mod,
                         np_mod=cdu.np,
                         dev=dev,
+                        bf16_residency=use_bf16,
                     )
-                else:
+                elif bf16_residency is None:
                     loaded = orig_get_params(model_name=model_name, data_dir=data_dir, fuse=fuse)
+                else:
+                    loaded = orig_get_params(
+                        model_name=model_name,
+                        data_dir=data_dir,
+                        fuse=fuse,
+                        bf16_residency=bf16_residency,
+                    )
                 if loaded is None:
                     return None
                 shared_params[key] = loaded
                 return loaded
 
         _cached_get_params._fbc_shared_cached = True
+        _cached_get_params._fbc_is_stock_loader = bool(is_stock_loader)
+        if _STOCK_AF_GET_MODEL_HAIKU_PARAMS is not None:
+            _cached_get_params._fbc_orig_get_model_haiku_params = _STOCK_AF_GET_MODEL_HAIKU_PARAMS
         af_data.get_model_haiku_params = _cached_get_params
         return True
 
@@ -901,7 +1443,11 @@ def retire_runtime_caches(cdu_mod=None, *, hard_reset: bool = True) -> None:
     ``jax.clear_caches()`` wipes via ``release_transient_buffers(...)`` or
     ``hard_reset=False``.
     """
-    release_transient_buffers(clear_jax_caches=bool(hard_reset), cdu_mod=cdu_mod)
+    release_transient_buffers(
+        clear_jax_caches=bool(hard_reset),
+        force_metal_cache_clear=bool(hard_reset),
+        cdu_mod=cdu_mod,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -922,17 +1468,20 @@ def resolve_xla_cache_dir(
     *,
     env: Mapping[str, str] | None = None,
     cdu_mod=None,
+    allow_remote: bool = False,
 ) -> str | None:
-    """Resolve the active local persistent XLA compilation cache directory, or ``None``.
+    """Resolve the active persistent XLA compilation cache directory (local, or URI if ``allow_remote``).
 
     Returns ``None`` when persistent compilation caching is disabled via
     ``JAX_ENABLE_COMPILATION_CACHE=0/false``, ``FREEBINDCRAFT_CUDA_COMPILATION_CACHE=0/false``,
-    or ``jax.config.jax_enable_compilation_cache=False``.
+    ``FREEBINDCRAFT_TPU_COMPILATION_CACHE=0/false``, or ``jax.config.jax_enable_compilation_cache=False``.
     """
     environ = os.environ if env is None else env
     if _env_is_false("JAX_ENABLE_COMPILATION_CACHE", env=environ):
         return None
     if _env_is_false("FREEBINDCRAFT_CUDA_COMPILATION_CACHE", env=environ):
+        return None
+    if _env_is_false("FREEBINDCRAFT_TPU_COMPILATION_CACHE", env=environ):
         return None
     jax_mod = getattr(cdu_mod, "jax", None) if cdu_mod is not None else sys.modules.get("jax")
     if jax_mod is not None:
@@ -950,8 +1499,10 @@ def resolve_xla_cache_dir(
             base = str(getattr(jax_mod.config, "jax_compilation_cache_dir", "") or "").strip()
         except Exception:
             base = ""
-    if not base or "://" in base:
+    if not base:
         return None
+    if "://" in base:
+        return base if allow_remote else None
     return os.path.abspath(base)
 
 
@@ -961,13 +1512,24 @@ def resolve_compile_lock_dir(
     env: Mapping[str, str] | None = None,
     cdu_mod=None,
 ) -> str | None:
-    """Resolve the local filesystem directory for per-shape XLA compile lock files."""
+    """Resolve the local filesystem directory for per-shape XLA compile lock files.
+
+    For remote compilation cache URIs (e.g. ``gs://...`` on Cloud TPU), maps the
+    URI deterministically into a local lock directory under ``$XDG_CACHE_HOME``
+    so multi-chip workers on the same VM still coordinate cold compiles safely.
+    """
     if _env_is_true("BINDCRAFT_DISABLE_COMPILE_LOCK", env=env):
         return None
-    base = resolve_xla_cache_dir(cache_dir=cache_dir, env=env, cdu_mod=cdu_mod)
+    base = resolve_xla_cache_dir(cache_dir=cache_dir, env=env, cdu_mod=cdu_mod, allow_remote=True)
     if not base:
         return None
-    return os.path.join(base, ".fbc_compile_locks")
+    if "://" not in base:
+        return os.path.join(base, ".fbc_compile_locks")
+    environ = os.environ if env is None else env
+    uri_digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
+    xdg = str(environ.get("XDG_CACHE_HOME", "") or "").strip()
+    local_root = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(local_root, "freebindcraft", "compile_locks", f"remote_{uri_digest}")
 
 
 def _safe_target_pdb_key(starting_pdb: str, *, cdu_mod=None) -> object:
@@ -991,10 +1553,15 @@ def _safe_target_pdb_key(starting_pdb: str, *, cdu_mod=None) -> object:
 def _resolve_val_cuda_limit(*, backend: str, cuda_limit: int | None = None, cdu_mod=None) -> int:
     if cuda_limit is not None:
         return int(cuda_limit)
-    if str(backend or "").lower() == "metal":
+    b_low = str(backend or "").lower()
+    if b_low == "tpu":
+        from . import tpu_utils
+
+        return int(tpu_utils.tpu_unchunked_max_len(validation_only=True))
+    if b_low == "metal":
         from . import af2_padding
 
-        return int(af2_padding.resolve_metal_pad_limits()[0])
+        return int(af2_padding.resolve_metal_pad_limits(validation_only=True)[0])
     cdu = _resolve_cdu(cdu_mod, require=False)
     if cdu is not None and hasattr(cdu, "_cuda_subbatch_threshold"):
         try:
@@ -1086,7 +1653,11 @@ def build_val_binder_shape_key(
 
 def _resolve_cache_key_relpath(cache_key: str, base_dir: str) -> str | None:
     """Resolve an exact JAX persistent cache key to its verified file relpath under ``base_dir``."""
-    if not cache_key or not base_dir or not os.path.isdir(base_dir):
+    if not cache_key or not base_dir:
+        return None
+    if "://" in str(base_dir):
+        return str(cache_key)
+    if not os.path.isdir(base_dir):
         return None
     key_str = str(cache_key)
     for rel in (f"{key_str}-cache", key_str):
@@ -1201,9 +1772,9 @@ def compile_shape_lock(
     and populates the persistent XLA cache while sibling workers wait and then
     deserialize the compiled executable cleanly.
 
-    Yields ``True`` when the lock is acquired (or no local cache directory exists),
-    or ``False`` immediately when ``blocking=False`` and another thread/process
-    already holds the lock for ``shape_key``.
+    Yields ``True`` when the lock is acquired (or no local persistent cache
+    directory exists), or ``False`` immediately when ``blocking=False`` and
+    another thread/process holds the compile lock.
     """
     lock_dir = resolve_compile_lock_dir(cache_dir=cache_dir, env=env, cdu_mod=cdu_mod)
     if not lock_dir:
@@ -1219,6 +1790,7 @@ def compile_shape_lock(
 
     digest = hashlib.sha256(repr(shape_key).encode("utf-8")).hexdigest()[:24]
     lock_path = os.path.join(lock_dir, f"compile_{digest}.lock")
+
     held = getattr(_HELD_COMPILE_LOCKS_TLS, "paths", None)
     if held is None:
         held = set()
@@ -1373,9 +1945,16 @@ def _recompute_shape_key_after_val_cueq_fallback(shape_key, *, new_val_tm=None):
     """Update a validation shape key after ``val_cueq`` runtime fallback to PG4."""
     if not isinstance(shape_key, tuple):
         return shape_key
-    if len(shape_key) >= 15 and shape_key[0] in ("val_complex", "val_binder"):
+    from . import val_scan as _val_scan
+
+    prefix_len = None
+    if shape_key and shape_key[0] == "val_complex":
+        prefix_len = 12
+    elif shape_key and shape_key[0] == "val_binder":
+        prefix_len = 6
+    if prefix_len is not None and len(shape_key) == prefix_len + _val_scan.VAL_POLICY_SIG_LEN:
         updated = list(shape_key)
-        updated[-7] = new_val_tm
+        updated[prefix_len + _val_scan.VAL_POLICY_SIG_VAL_TM_IDX] = new_val_tm
         return tuple(updated)
     if "val_cueq" in shape_key:
         return tuple(new_val_tm if elem == "val_cueq" else elem for elem in shape_key)
@@ -1880,15 +2459,22 @@ class BackgroundRuntimeCompiler:
         if futs:
             concurrent.futures.wait(futs, timeout=timeout)
 
-    def close(self, wait: bool = False) -> None:
-        """Shut down the background compiler cleanly without stalling exit when ``wait=False``."""
+    def close(self, wait: bool = False, *, cancel_queued: bool | None = None) -> None:
+        """Shut down the background compiler cleanly.
+
+        When ``cancel_queued`` is True (the default when ``wait=False``), unstarted
+        queued tasks are canceled immediately. When ``wait=True``, the active worker
+        thread is joined so any in-flight XLA/PJRT/CUDA/TPU compilation finishes
+        before interpreter teardown destroys native C++ runtime state.
+        """
+        should_cancel = (not wait) if cancel_queued is None else bool(cancel_queued)
         with self._cond:
             self._closed = True
             for item in self._pending:
                 if self._active_task_key != item[0]:
                     self._queued.discard(item[0])
             self._pending.clear()
-            if not wait:
+            if should_cancel:
                 while self._run_queue:
                     tk, _fn, _ul, _ctx, fut = self._run_queue.popleft()
                     self._retire_canceled_future_locked(fut)
@@ -1906,10 +2492,15 @@ def design_compile_key(model, length, settings, cdu, *, padded_capacity: int | N
     backend = cdu.jax.default_backend()
 
     def cap(validation):
-        if str(backend).lower() == "metal":
+        b_low = str(backend).lower()
+        if b_low == "tpu":
+            from . import tpu_utils
+
+            return int(tpu_utils.tpu_unchunked_max_len(validation_only=validation))
+        if b_low == "metal":
             from . import af2_padding
 
-            return int(af2_padding.resolve_metal_pad_limits()[0])
+            return int(af2_padding.resolve_metal_pad_limits(validation_only=bool(validation))[0])
         if not hasattr(cdu, "_cuda_subbatch_threshold"):
             return 384
         return int(cdu._cuda_subbatch_threshold(validation_only=validation))
@@ -2185,7 +2776,7 @@ def precompile_af_model_fn(
     if not use_val_scan and not callable(lower_fn):
         return False
 
-    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu)
+    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu, allow_remote=True)
     if require_persisted and not resolved_cache:
         return False
     from . import af2_kernels_pallas as _pallas_mod
@@ -2610,7 +3201,7 @@ def precompile_val_complex_background(
     from . import af2_kernels_pallas as _pallas_mod
 
     _pallas_mod.raise_if_strict_after_runtime_disable(validation_only=True)
-    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu)
+    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu, allow_remote=True)
     if not resolved_cache:
         return False
     tmp_vr = cdu.ValidationModelRuntime(max_cached_lengths=1)
@@ -2989,7 +3580,7 @@ def precompile_mpnn_shape(
 
     key = shape_key or build_mpnn_shape_key(eff_len, batch, advanced_settings, backend=backend)
 
-    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu)
+    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu, allow_remote=True)
     if require_persisted and not resolved_cache:
         return False
     with compile_shape_lock(("mpnn_sample", key), cache_dir=cache_dir, blocking=blocking, cdu_mod=cdu) as acquired:
@@ -3155,7 +3746,7 @@ def warmup_campaign_shapes(
             "elapsed_s": round(time.monotonic() - t_start, 4),
         }
 
-    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu)
+    resolved_cache = resolve_xla_cache_dir(cache_dir=cache_dir, cdu_mod=cdu, allow_remote=True)
     if not resolved_cache:
         print(
             "Warmup failed: persistent XLA compilation caching is disabled or unconfigured.",
@@ -3361,6 +3952,22 @@ def warmup_campaign_shapes(
                     ):
                         warmed_val_binder_shapes.add(val_binder_key)
                         summary["validation_binder"].append(int(length))
+                    try:
+                        from . import cuda_batched_val as _cbv
+
+                        _b_cap = int(getattr(binder_model, "_fbc_padded_capacity", None) or length)
+                        _b_max_cands = max(2, int(val_settings.get("max_mpnn_sequences", 2) or 2))
+                        _b_w = _cbv.cuda_val_batch_size(_b_max_cands, padded_len=_b_cap)
+                        if _b_w > 1:
+                            _cbv.compile_batched_validation(
+                                binder_model,
+                                num_recycles=int(val_settings.get("num_recycles_validation", 3)),
+                                batch_size=_b_w,
+                                compile_blocking=True,
+                                cdu_mod=cdu,
+                            )
+                    except Exception:
+                        pass
                 finally:
                     val_rt.invalidate(hard_reset=False)
             clear_jax_staging_caches()
@@ -3462,3 +4069,216 @@ def warmup_campaign_shapes(
         flush=True,
     )
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Two-tier CUDA compile/execution OOM recovery (design & validation)
+# ---------------------------------------------------------------------------
+
+def is_cuda_oom_error(exc: BaseException) -> bool:
+    """Return True iff ``exc`` (or its causal chain) represents a CUDA/XLA/VMM OOM."""
+    from . import cuda_batched_val
+
+    return bool(cuda_batched_val.is_out_of_memory(exc))
+
+
+def _is_cuda_runtime_active(cdu_mod=None) -> bool:
+    jax_mod = getattr(cdu_mod, "jax", None) if cdu_mod is not None else sys.modules.get("jax")
+    if jax_mod is None:
+        return False
+    try:
+        return str(jax_mod.default_backend()).lower() in ("gpu", "cuda")
+    except Exception:
+        return False
+
+
+def _shutdown_idle_gpu_helpers() -> tuple[int, int]:
+    """Stop idle persistent ``tmol`` and ``omm-relax`` GPU helpers if already loaded."""
+    tmol_stopped = 0
+    omm_stopped = 0
+    pkg = __package__ or "functions"
+    tmol_mod = sys.modules.get(f"{pkg}.tmol_utils")
+    if tmol_mod is not None:
+        fn = getattr(tmol_mod, "shutdown_idle_tmol_workers", None)
+        if callable(fn):
+            try:
+                tmol_stopped = int(fn() or 0)
+            except Exception:
+                tmol_stopped = 0
+    rb_mod = sys.modules.get(f"{pkg}.relax_backends")
+    if rb_mod is not None:
+        fn = getattr(rb_mod, "shutdown_idle_omm_relax_workers", None)
+        if callable(fn):
+            try:
+                omm_stopped = int(fn() or 0)
+            except Exception:
+                omm_stopped = 0
+    return tmol_stopped, omm_stopped
+
+
+def recover_cuda_oom_tier1(
+    *,
+    on_tier1: Callable[[], object] | None = None,
+    bg_compiler: object | None = None,
+) -> dict[str, object]:
+    """Tier-1 non-destructive CUDA OOM reclaim: drain bg compile/callbacks, stop idle helpers, trim pool."""
+    if bg_compiler is not None:
+        drain_bg = getattr(bg_compiler, "drain_and_cancel", None)
+        if callable(drain_bg):
+            try:
+                drain_bg()
+            except Exception:
+                pass
+    if callable(on_tier1):
+        on_tier1()
+    tmol_stopped, omm_stopped = _shutdown_idle_gpu_helpers()
+    mempool_trimmed = False
+    try:
+        from . import cuda_mempool
+
+        mempool_trimmed = bool(cuda_mempool.trim_cuda_async_mempool())
+    except Exception:
+        mempool_trimmed = False
+    gc.collect()
+    _trim_process_heap()
+    return {
+        "tier": 1,
+        "tmol_stopped": tmol_stopped,
+        "omm_stopped": omm_stopped,
+        "mempool_trimmed": mempool_trimmed,
+    }
+
+
+def recover_cuda_oom_tier2(
+    *,
+    on_tier2: Callable[[], object] | None = None,
+    bg_compiler: object | None = None,
+    runtimes: Sequence[object] = (),
+    cdu_mod=None,
+) -> dict[str, object]:
+    """Tier-2 CUDA OOM recovery: release VMM external tape, invalidate runtime & JAX caches, trim pool."""
+    if bg_compiler is not None:
+        drain_bg = getattr(bg_compiler, "drain_and_cancel", None)
+        if callable(drain_bg):
+            try:
+                drain_bg()
+            except Exception:
+                pass
+    if callable(on_tier2):
+        on_tier2()
+    invalidated = 0
+    for rt in runtimes:
+        if rt is None:
+            continue
+        inv = getattr(rt, "invalidate", None)
+        if callable(inv):
+            try:
+                inv(hard_reset=False)
+                invalidated += 1
+            except Exception:
+                pass
+    tape_released = False
+    mempool_trimmed = False
+    try:
+        from . import cuda_mempool
+
+        tape_released = bool(cuda_mempool.release_ariax_external_tape_if_loaded(clear_jax_caches=True))
+    except Exception:
+        tape_released = False
+    if not tape_released:
+        jax_mod = getattr(cdu_mod, "jax", None) if cdu_mod is not None else sys.modules.get("jax")
+        clear_fn = getattr(jax_mod, "clear_caches", None) if jax_mod is not None else None
+        if callable(clear_fn):
+            try:
+                clear_fn()
+            except Exception:
+                pass
+    tmol_stopped, omm_stopped = _shutdown_idle_gpu_helpers()
+    try:
+        from . import cuda_mempool
+
+        mempool_trimmed = bool(cuda_mempool.trim_cuda_async_mempool())
+    except Exception:
+        mempool_trimmed = False
+    gc.collect()
+    _trim_process_heap()
+    return {
+        "tier": 2,
+        "invalidated_runtimes": invalidated,
+        "tape_released": tape_released,
+        "tmol_stopped": tmol_stopped,
+        "omm_stopped": omm_stopped,
+        "mempool_trimmed": mempool_trimmed,
+    }
+
+
+def run_with_cuda_oom_recovery(
+    op: Callable[[], Any],
+    *,
+    stage: str = "cuda",
+    on_tier1: Callable[[], object] | None = None,
+    on_tier2: Callable[[], object] | None = None,
+    bg_compiler: object | None = None,
+    runtimes: Sequence[object] = (),
+    is_cuda: bool | None = None,
+    cdu_mod=None,
+) -> Any:
+    """Execute ``op()`` with bounded two-tier CUDA compile/execution OOM recovery.
+
+    - Non-CUDA backends and non-OOM exceptions pass through with zero recovery overhead.
+    - Tier 1 (once): exits the ``except`` frame cleanly (releasing stack refs), drains
+      any background compile/pending helper callbacks, shuts down idle ``tmol`` / ``omm-relax``
+      subprocesses, trims the CUDA async mempool, runs ``gc.collect()``, and retries ``op()``.
+    - Tier 2 (once, if Tier 1 still OOMs): exits the ``except`` frame cleanly, invalidates
+      cached design/validation runtimes, releases ``ariax-formers``'s VMM external tape +
+      clears JAX in-memory compilation caches, trims the CUDA async mempool, runs
+      ``gc.collect()``, and retries ``op()`` one final time.
+    """
+    cuda_active = _is_cuda_runtime_active(cdu_mod) if is_cuda is None else bool(is_cuda)
+    if not cuda_active:
+        return op()
+
+    oom_tier1_summary: str | None = None
+    try:
+        return op()
+    except Exception as exc:
+        if not is_cuda_oom_error(exc):
+            raise
+        oom_tier1_summary = f"{type(exc).__name__}: {str(exc).splitlines()[0][:240]}"
+        _clear_inner_traceback(exc)
+        del exc
+
+    if oom_tier1_summary is not None:
+        info1 = recover_cuda_oom_tier1(on_tier1=on_tier1, bg_compiler=bg_compiler)
+        print(
+            f"[CUDA OOM Recovery] Tier 1 ({stage}): reclaimed idle helpers "
+            f"(tmol={info1['tmol_stopped']}, omm={info1['omm_stopped']}, "
+            f"mempool_trimmed={info1['mempool_trimmed']}) after {oom_tier1_summary}; retrying once.",
+            flush=True,
+        )
+
+    oom_tier2_summary: str | None = None
+    try:
+        return op()
+    except Exception as exc:
+        if not is_cuda_oom_error(exc):
+            raise
+        oom_tier2_summary = f"{type(exc).__name__}: {str(exc).splitlines()[0][:240]}"
+        _clear_inner_traceback(exc)
+        del exc
+
+    if oom_tier2_summary is not None:
+        info2 = recover_cuda_oom_tier2(
+            on_tier2=on_tier2,
+            bg_compiler=bg_compiler,
+            runtimes=runtimes,
+            cdu_mod=cdu_mod,
+        )
+        print(
+            f"[CUDA OOM Recovery] Tier 2 ({stage}): released VMM tape & compile caches "
+            f"(tape_released={info2['tape_released']}, runtimes={info2['invalidated_runtimes']}, "
+            f"mempool_trimmed={info2['mempool_trimmed']}) after {oom_tier2_summary}; retrying once.",
+            flush=True,
+        )
+
+    return op()

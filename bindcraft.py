@@ -1,6 +1,6 @@
 # Portions Copyright (c) 2024 Martin Pacesa (MIT License; see THIRD_PARTY_LICENSES.md).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 
 ####################################
 ###################### BindCraft Run
@@ -165,8 +165,10 @@ parser.add_argument('--mol1-recycles', type=int, default=19,
                     help='Trunk recycles passed to cf-af3 --recycles (N+1 passes; default: 19 = 20 passes)')
 parser.add_argument('--mol1-samples', type=int, default=5,
                     help='Diffusion samples per design for Mol-1 validation (default: 5)')
-parser.add_argument('--mol1-max-rmsd', type=float, default=2.5,
-                    help='Target-aligned binder CA RMSD cutoff in Angstroms for Mol-1 pose agreement (<= 0 disables; default: 2.5)')
+parser.add_argument('--mol1-max-rmsd', type=float, default=None,
+                    help='Epitope-aligned binder interface backbone RMSD (iB-RMSD) ceiling in Angstroms for Mol-1 pose agreement (<= 0 disables pose gate; default: 2.5)')
+parser.add_argument('--mol1-pose-gate', dest='mol1_pose_gate', action=argparse.BooleanOptionalAction, default=None,
+                    help='Enable or disable the Mol-1 epitope-aligned interface pose gate (default: on; steric clash veto remains active)')
 parser.add_argument('--mol1-no-msa', '--no-msa', dest='mol1_no_msa', action='store_true', default=False,
                     help='Disable target-only ColabFold MSA search for Mol-1 (no target sequences sent; uses target template)')
 parser.add_argument('--mol1-msa-server', type=str, default=None,
@@ -196,7 +198,10 @@ parser.add_argument('--finalize-only', action='store_true',
 parser.add_argument('--warmup-only', action='store_true',
                     help='Pre-compile design, validation, and base MPNN XLA shapes into the persistent compilation cache and exit without running a campaign')
 parser.add_argument('--no-fast-kernels', action='store_true',
-                    help='Disable accelerated CUDA/Metal AF2 kernels and use stock ColabDesign ops')
+                    help='Disable accelerated CUDA/TPU/Metal AF2 kernels and use stock ColabDesign ops')
+parser.add_argument('--kernel-backend', type=str, default=None,
+                    choices=['auto', 'ariax', 'legacy', 'off'],
+                    help='Accelerated AF2 kernel backend: auto (default; ariax-formers native CUDA/TPU engine when supported with automatic legacy fallback on B200/sm_100a or Metal fbc7), ariax (require ariax-formers), legacy (v2.8 cuEquivariance/Pallas/Metal stack), or off (env: FREEBINDCRAFT_KERNEL_BACKEND)')
 
 args = parser.parse_args()
 if args.backend == 'pyrosetta' and args.no_pyrosetta:
@@ -256,11 +261,13 @@ if args.mol1_recycles < 0:
     parser.error('--mol1-recycles must be non-negative')
 if args.mol1_samples < 1:
     parser.error('--mol1-samples must be positive')
-if (
+if args.mol1_max_rmsd is not None and (
     args.mol1_max_rmsd != args.mol1_max_rmsd
     or args.mol1_max_rmsd in (float('inf'), float('-inf'))
 ):
     parser.error('--mol1-max-rmsd must be a finite number')
+if args.mol1_pose_gate is False and args.mol1_max_rmsd is not None and args.mol1_max_rmsd > 0.0:
+    parser.error('--no-mol1-pose-gate cannot be combined with a positive --mol1-max-rmsd')
 if args.rank_by is None:
     args.rank_by = 'mol1' if args.mol1 else 'i_pTM'
 elif args.rank_by == 'mol1':
@@ -269,9 +276,16 @@ if args.seed is not None:
     _requested_seed = args.seed
 else:
     _requested_seed = None
-if args.no_fast_kernels:
+if args.no_fast_kernels and args.kernel_backend in ('ariax', 'legacy'):
+    parser.error(f'--no-fast-kernels cannot be combined with --kernel-backend {args.kernel_backend}')
+if args.kernel_backend:
+    os.environ['FREEBINDCRAFT_KERNEL_BACKEND'] = args.kernel_backend
+if args.no_fast_kernels or args.kernel_backend == 'off':
     os.environ['FREEBINDCRAFT_CUDA_FAST_KERNELS'] = '0'
     os.environ['FREEBINDCRAFT_METAL_FAST_KERNELS'] = '0'
+    os.environ['FREEBINDCRAFT_TPU_FAST_KERNELS'] = '0'
+    if args.no_fast_kernels and not args.kernel_backend:
+        os.environ['FREEBINDCRAFT_KERNEL_BACKEND'] = 'off'
 
 def _isatty_stdin():
     try:
@@ -861,8 +875,8 @@ def _run_mol1_catchup_for_finalize(
             print(
                 f"Mol-1 catch-up: total={res['total']} attempted={res['attempted']} "
                 f"scored={res['scored']} cached={res['cached']} re_gated={res['re_gated']} "
-                f"ok={res['ok']} pose_mismatch={res['pose_mismatch']} "
-                f"clash={res['clash']} failed={res['failed']}",
+                f"ok={res['ok']} unverified_pose={res.get('unverified_pose', 0)} "
+                f"pose_mismatch={res['pose_mismatch']} clash={res['clash']} failed={res['failed']}",
                 flush=True,
             )
         return res
@@ -914,16 +928,31 @@ if args.finalize_only:
             _campaign_state_mod.locked_migrate_csv_columns(trajectory_csv, trajectory_labels)
             _campaign_state_mod.locked_migrate_csv_columns(mpnn_csv, design_labels)
             if _mol1_config.enabled:
-                _explicit_rmsd = any(
-                    tok == "--mol1-max-rmsd" or tok.startswith("--mol1-max-rmsd=")
-                    for tok in sys.argv[1:]
-                )
-                if _explicit_rmsd:
-                    _reg = _mol1_mod.regate_mol1_scores_offline(_out_root, max_rmsd=_mol1_config.max_rmsd)
+                _explicit_rmsd = args.mol1_max_rmsd is not None
+                _explicit_pose_gate = args.mol1_pose_gate is not None
+                if _explicit_rmsd or _explicit_pose_gate:
+                    _reg = _mol1_mod.regate_mol1_scores_offline(
+                        _out_root,
+                        max_rmsd=_mol1_mod._effective_max_rmsd(_mol1_config) if _explicit_rmsd else None,
+                        pose_gate=_mol1_config.pose_gate,
+                    )
                     if _reg["total"] > 0:
                         print(
-                            f"Mol-1 offline re-gate (max_rmsd={_mol1_config.max_rmsd}): "
+                            f"Mol-1 offline re-gate (pose_gate={_mol1_config.pose_gate}, max_rmsd={_mol1_config.max_rmsd}): "
                             f"re_gated={_reg['re_gated']} ok={_reg['ok']} "
+                            f"unverified_pose={_reg.get('unverified_pose', 0)} "
+                            f"pose_mismatch={_reg['pose_mismatch']} clash={_reg['clash']} failed={_reg['failed']}",
+                            flush=True,
+                        )
+                else:
+                    _reg = _mol1_mod.regate_mol1_scores_offline(
+                        _out_root,
+                        migrate_legacy=True,
+                    )
+                    if _reg["re_gated"] > 0:
+                        print(
+                            f"Mol-1 offline pose refresh: re_gated={_reg['re_gated']} ok={_reg['ok']} "
+                            f"unverified_pose={_reg.get('unverified_pose', 0)} "
                             f"pose_mismatch={_reg['pose_mismatch']} clash={_reg['clash']} failed={_reg['failed']}",
                             flush=True,
                         )
@@ -933,7 +962,7 @@ if args.finalize_only:
                 if _missing_mol1 > 0:
                     print(
                         f"Note: {_missing_mol1}/{len(_accepted_map)} accepted design(s) have no Mol-1 scores yet "
-                        "(placed in Tier 2). Run `python3 extras/rescore_accepted_with_mol1.py --design-path "
+                        "(placed in Tier 3). Run `python3 extras/rescore_accepted_with_mol1.py --design-path "
                         f"{_out_root} --settings {settings_path}` to score them.",
                         flush=True,
                     )
@@ -1016,11 +1045,19 @@ def _build_worker_command(cli_args, s_path, f_path, a_path):
         cmd.append("--no-animations")
     if getattr(cli_args, "no_fast_kernels", False):
         cmd.append("--no-fast-kernels")
+    _kernel_backend_arg = getattr(cli_args, "kernel_backend", None)
+    if _kernel_backend_arg:
+        cmd.extend(["--kernel-backend", str(_kernel_backend_arg)])
     if getattr(cli_args, "mol1", False):
         cmd.append("--mol1")
         cmd.extend(["--mol1-recycles", str(cli_args.mol1_recycles)])
         cmd.extend(["--mol1-samples", str(cli_args.mol1_samples)])
-        cmd.extend(["--mol1-max-rmsd", str(cli_args.mol1_max_rmsd)])
+        if getattr(cli_args, "mol1_pose_gate", True) is False:
+            cmd.append("--no-mol1-pose-gate")
+        elif getattr(cli_args, "mol1_max_rmsd", None) is not None:
+            cmd.extend(["--mol1-max-rmsd", str(cli_args.mol1_max_rmsd)])
+        else:
+            cmd.extend(["--mol1-max-rmsd", str(_mol1_mod.DEFAULT_MOL1_MAX_RMSD)])
         if getattr(cli_args, "mol1_no_msa", False):
             cmd.append("--mol1-no-msa")
         if getattr(cli_args, "mol1_bin", None):
@@ -1043,6 +1080,18 @@ _single_worker_gpu = None
 _planned_single_worker = None
 _single_worker_mem_info = None
 
+def _pin_single_worker_device(gpu_id):
+    """Pin one device before JAX import (CUDA card or single Cloud TPU chip)."""
+    if not gpu_id:
+        return
+    gid = str(gpu_id)
+    if _design_workers_mod._is_tpu_gpu_id(gid):
+        _tpu_env_mod = _bindcraft_stdlib.load_tpu_env(repo_root=_BINDCRAFT_ROOT)
+        _tpu_env_mod.apply_single_chip_tpu_env(os.environ, gid)
+    elif not _design_workers_mod._is_metal_gpu_id(gid):
+        os.environ["CUDA_VISIBLE_DEVICES"] = gid
+
+
 if args.warmup_only:
     try:
         multi_gpu_config = _design_workers_mod.resolve_multi_gpu_config(args, advanced_settings)
@@ -1059,13 +1108,17 @@ if args.warmup_only:
             sys.exit(2)
         if _selected:
             _single_worker_gpu = str(_selected[0])
-            if not _design_workers_mod._is_metal_gpu_id(_single_worker_gpu):
-                os.environ["CUDA_VISIBLE_DEVICES"] = _single_worker_gpu
+            _pin_single_worker_device(_single_worker_gpu)
     if _single_worker_gpu is None:
-        _vis_gpus = _design_workers_mod.visible_design_gpus()
+        try:
+            _vis_gpus = _design_workers_mod.visible_design_gpus()
+        except ValueError as _gpu_err:
+            print(f"Error: {_gpu_err}", file=sys.stderr)
+            sys.exit(2)
         if _vis_gpus:
             _single_worker_gpu = str(_vis_gpus[0])
-    _backend_hint = "openmm"
+            _pin_single_worker_device(_single_worker_gpu)
+    _backend_hint = "tmol" if _design_workers_mod._tpu_active() else "openmm"
 elif _design_workers_mod.running_as_design_worker():
     _campaign_ledger = _campaign_state_mod.CampaignState(_out_root, create_dir=False)
     try:
@@ -1304,7 +1357,10 @@ else:
         )
     except Exception:
         _coord_rl_mod = None
-    _coord_platform = "metal" if sys.platform == "darwin" else "cuda"
+    _coord_platform = (
+        "tpu" if _design_workers_mod._tpu_active()
+        else ("metal" if sys.platform == "darwin" else "cuda")
+    )
     _coord_mem_cap = _design_workers_mod.resolve_effective_gpu_memory_cap(
         multi_gpu_config.get("gpu_memory_cap", "auto"), platform_name=_coord_platform
     )
@@ -1524,9 +1580,8 @@ else:
     elif multi_gpu_config["auto_multi_gpu"] and len(_worker_plan) == 1:
         _planned_single_worker = _worker_plan[0]
         _single_worker_gpu = str(_planned_single_worker["gpu"])
-        # Pin exact planned CUDA card before JAX import (parent never called cuInit).
-        if not _design_workers_mod._is_metal_gpu_id(_single_worker_gpu):
-            os.environ["CUDA_VISIBLE_DEVICES"] = _single_worker_gpu
+        # Pin exact planned device before JAX import (parent never called cuInit / PJRT init).
+        _pin_single_worker_device(_single_worker_gpu)
     elif (not multi_gpu_config["auto_multi_gpu"]) and (not _mol1_config.enabled) and multi_gpu_config.get("gpu_ids") is not None:
         try:
             _selected = _design_workers_mod.selected_design_gpus(multi_gpu_config["gpu_ids"])
@@ -1539,12 +1594,27 @@ else:
             sys.exit(2)
         if _selected:
             _single_worker_gpu = str(_selected[0])
-            if not _design_workers_mod._is_metal_gpu_id(_single_worker_gpu):
-                os.environ["CUDA_VISIBLE_DEVICES"] = _single_worker_gpu
+            _pin_single_worker_device(_single_worker_gpu)
     if _single_worker_gpu is None:
-        _vis_gpus = _design_workers_mod.visible_design_gpus()
+        try:
+            _vis_gpus = _design_workers_mod.visible_design_gpus()
+        except ValueError as _gpu_err:
+            _campaign_ledger.mark_failed(
+                stop_reason="error", workers_failed=0,
+                design_paths=design_paths, expected_invocation_id=invocation_id,
+            )
+            print(f"Error: {_gpu_err}", file=sys.stderr)
+            sys.exit(2)
         if _vis_gpus:
             _single_worker_gpu = str(_vis_gpus[0])
+            _pin_single_worker_device(_single_worker_gpu)
+        elif _design_workers_mod._tpu_active():
+            _campaign_ledger.mark_failed(
+                stop_reason="error", workers_failed=0,
+                design_paths=design_paths, expected_invocation_id=invocation_id,
+            )
+            print("Error: Cloud TPU selected, but no visible TPU chips were resolved.", file=sys.stderr)
+            sys.exit(2)
 
 # Configure standard logging based on --verbose
 logging.basicConfig(
@@ -1576,6 +1646,7 @@ if not is_coordinator_worker:
             explicit_cap_requested=_explicit_cap_req,
             relax_backend=getattr(args, "relax_backend", None),
             trajectory_relax_backend=getattr(args, "trajectory_relax_backend", None),
+            residue_count=_total_res,
         )
     except ValueError as _mem_err:
         if _campaign_ledger is not None:
@@ -1831,8 +1902,9 @@ if _telemetry_mod is not None and _telemetry_mod.telemetry_enabled():
             or _cvd_first
             or ("metal:0" if sys.platform == "darwin" else "0")
         )
-        _is_metal_dev = bool(_design_workers_mod._is_metal_gpu_id(str(_tel_device_id)) or sys.platform == "darwin")
-        _tel_platform = "metal" if _is_metal_dev else "cuda"
+        _is_tpu_dev = bool(_design_workers_mod._is_tpu_gpu_id(str(_tel_device_id)) or _design_workers_mod._tpu_active())
+        _is_metal_dev = (not _is_tpu_dev) and bool(_design_workers_mod._is_metal_gpu_id(str(_tel_device_id)) or sys.platform == "darwin")
+        _tel_platform = "tpu" if _is_tpu_dev else ("metal" if _is_metal_dev else "cuda")
         _tel_memory_cap = None
         _env_worker_cap = os.environ.get("BINDCRAFT_WORKER_MEMORY_CAP")
         if _env_worker_cap:
@@ -1854,7 +1926,10 @@ if _telemetry_mod is not None and _telemetry_mod.telemetry_enabled():
             _fast_kernels_active = bool(_activated_kernels)
         else:
             _activated_kernels = None
-            _fk_env = "FREEBINDCRAFT_METAL_FAST_KERNELS" if _is_metal_dev else "FREEBINDCRAFT_CUDA_FAST_KERNELS"
+            _fk_env = (
+                "FREEBINDCRAFT_TPU_FAST_KERNELS" if _is_tpu_dev
+                else ("FREEBINDCRAFT_METAL_FAST_KERNELS" if _is_metal_dev else "FREEBINDCRAFT_CUDA_FAST_KERNELS")
+            )
             _fk_env_disabled = os.environ.get(_fk_env, "1").strip().lower() in ("0", "false", "f", "no", "n", "off")
             _fast_kernels_active = (not getattr(args, "no_fast_kernels", False)) and (not _fk_env_disabled)
 
@@ -1883,6 +1958,7 @@ if _telemetry_mod is not None and _telemetry_mod.telemetry_enabled():
                     "co_tenants": int(os.environ.get("BINDCRAFT_GPU_CO_TENANTS") or 1),
                     "is_coordinator_worker": bool(is_coordinator_worker),
                     "worker_gpu_card": os.environ.get("BINDCRAFT_WORKER_GPU"),
+                    "kernel_backend": os.environ.get("FREEBINDCRAFT_KERNEL_BACKEND", "auto"),
                     "active_fast_kernels": _activated_kernels,
                     "early_exit_policy": (
                         {
@@ -1920,7 +1996,7 @@ if _telemetry_mod is not None and _telemetry_mod.telemetry_enabled():
             t_backend_init_s=round((_AFTER_BACKEND_INIT_MONO_NS - _AFTER_JAX_INIT_MONO_NS) / 1e9, 6),
             mem_init=_telemetry_mod.sample_worker_memory(),
         )
-        if not is_coordinator_worker:
+        if not is_coordinator_worker and not _is_tpu_dev:
             _single_uuids = None if _is_metal_dev else ([str(_tel_device_id)] if _tel_device_id else None)
             _device_sampler = _telemetry_mod.DeviceTelemetrySampler(
                 target_settings["design_path"],
@@ -2317,6 +2393,55 @@ if _attempt_manifest is not None and (int(globals().get("_worker_count", 1) or 1
         "(use 1 GPU and --workers-per-gpu 1 so attempt order and seeds stay immutable)."
     )
 _manifest_cursor = 0
+_metal_batched_design_queue = []
+_metal_batched_design_engines = {}
+
+
+def _resolve_metal_fast_kernels_ok():
+    """Return True iff Metal fast kernels are enabled by CLI flags, env, and metal_utils."""
+    if bool(getattr(args, "no_fast_kernels", False)):
+        return False
+    _fk_raw = os.environ.get("FREEBINDCRAFT_METAL_FAST_KERNELS", "").strip().lower()
+    if _fk_raw in ("0", "false", "f", "no", "n", "off"):
+        return False
+    _nfk_raw = os.environ.get("FREEBINDCRAFT_NO_FAST_KERNELS", "").strip().lower()
+    if _nfk_raw in ("1", "true", "t", "yes", "y", "on"):
+        return False
+    _sys_fk = globals().get("sys") or __import__("sys")
+    _mu_fk = globals().get("metal_utils") or _sys_fk.modules.get("functions.metal_utils")
+    _fn_fk = getattr(_mu_fk, "metal_fast_kernels_enabled", None) if _mu_fk is not None else None
+    if callable(_fn_fk):
+        try:
+            return bool(_fn_fk())
+        except Exception:
+            return False
+    return True
+
+
+def _discard_metal_batched_design_queue():
+    """Discard staged sibling outputs and release buffered Metal batched-design claims."""
+    while _metal_batched_design_queue:
+        _b_cid, _, _b_outcome = _metal_batched_design_queue.pop(0)
+        _discard_fn = getattr(_b_outcome, "discard_staged", None)
+        if callable(_discard_fn):
+            try:
+                _discard_fn()
+            except Exception:
+                pass
+        if _ledger is not None and _b_cid is not None:
+            try:
+                _ledger.finish_trajectory(
+                    _b_cid,
+                    _state_worker_id,
+                    completed=False,
+                    design_paths=design_paths,
+                    expected_invocation_id=_invocation_id,
+                )
+            except Exception:
+                pass
+
+
+_bg_wait_on_close = True
 try:
     while True:
         _attempt_start_mono_ns = time.monotonic_ns()
@@ -2365,8 +2490,74 @@ try:
             else ("Mol1_Interface_ipTM" if getattr(args, "rank_by", "i_pTM") == "mol1" else f"Average_{args.rank_by}")
         )
         active_claim_id = None
+        _precomputed_batched_spec = None
+        _precomputed_batched_outcome = None
 
-        if _ledger is not None:
+        if _metal_batched_design_queue:
+            _stop_buffered = False
+            if _ledger is not None:
+                if _coordinator_worker and _dw_mod is not None and not _dw_mod.coordinator_pid_alive():
+                    _stop_buffered = True
+                elif (
+                    hasattr(_ledger, "check_stop_before_queued_claim")
+                    and _ledger.check_stop_before_queued_claim(
+                        design_paths=design_paths,
+                        enable_rejection_check=bool(advanced_settings.get("enable_rejection_check", False)),
+                        start_monitoring=int(advanced_settings.get("start_monitoring", 600)),
+                        acceptance_rate=float(advanced_settings.get("acceptance_rate", 0.01)),
+                        expected_invocation_id=_invocation_id,
+                    )
+                    is not None
+                ):
+                    _stop_buffered = True
+                elif check_accepted_designs(
+                    design_paths, mpnn_csv, final_labels, final_csv,
+                    advanced_settings, target_settings, design_labels, rank_by=rank_by_column,
+                ):
+                    _stop_buffered = True
+            else:
+                if (
+                    check_accepted_designs(
+                        design_paths, mpnn_csv, final_labels, final_csv,
+                        advanced_settings, target_settings, design_labels, rank_by=rank_by_column,
+                    )
+                    or (args.max_attempts is not None and attempted_trajectories >= args.max_attempts)
+                    or check_n_trajectories(design_paths, advanced_settings)
+                ):
+                    _stop_buffered = True
+            if _stop_buffered:
+                _discard_metal_batched_design_queue()
+            else:
+                active_claim_id, _precomputed_batched_spec, _precomputed_batched_outcome = (
+                    _metal_batched_design_queue.pop(0)
+                )
+                _pub_fn = getattr(_precomputed_batched_outcome, "publish_to_canonical", None)
+                if callable(_pub_fn):
+                    try:
+                        _pub_fn(design_paths, failure_csv)
+                    except BaseException:
+                        _disc_pub_fn = getattr(_precomputed_batched_outcome, "discard_staged", None)
+                        if callable(_disc_pub_fn):
+                            try:
+                                _disc_pub_fn()
+                            except Exception:
+                                pass
+                        if _ledger is not None and active_claim_id is not None:
+                            try:
+                                _ledger.finish_trajectory(
+                                    active_claim_id,
+                                    _state_worker_id,
+                                    completed=False,
+                                    design_paths=design_paths,
+                                    expected_invocation_id=_invocation_id,
+                                )
+                            except Exception:
+                                pass
+                        raise
+
+        if _precomputed_batched_outcome is not None:
+            pass
+        elif _ledger is not None:
             if _coordinator_worker and _dw_mod is not None and not _dw_mod.coordinator_pid_alive():
                 if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
                     _apply_tmol_drain_result(_tmol_drain_slot.drain())
@@ -2403,7 +2594,7 @@ try:
                     )
                 break
         else:
-            # Compatibility path for AST-sliced tests (tests/test_trajectory_driver_state.py).
+            # Compatibility path for standalone / non-coordinator driver tests (tests/test_multi_gpu_campaign.py).
             final_designs_reached = check_accepted_designs(design_paths, mpnn_csv, final_labels, final_csv, advanced_settings, target_settings, design_labels, rank_by=rank_by_column)
             if final_designs_reached:
                 _driver_stop_reason = "goal_reached"
@@ -2440,7 +2631,14 @@ try:
             trajectory_start_time = time.time()
             _manifest_list = globals().get("_attempt_manifest")
             _manifest_mpnn_seed = None
-            if _manifest_list is not None:
+            if _precomputed_batched_spec is not None:
+                seed = int(_precomputed_batched_spec.seed)
+                length = int(_precomputed_batched_spec.length)
+                helicity_value = float(_precomputed_batched_spec.helicity_value)
+                design_name = str(_precomputed_batched_spec.design_name)
+                trajectory_exists = False
+                trajectory_dirs = ["Trajectory", "Trajectory/Relaxed", "Trajectory/LowConfidence", "Trajectory/Clashing"]
+            elif _manifest_list is not None:
                 _manifest_entry = _manifest_list[_manifest_cursor]
                 _manifest_cursor += 1
                 seed = int(_manifest_entry["seed"])
@@ -2461,7 +2659,9 @@ try:
                 helicity_value = load_helicity(advanced_settings)
 
             trajectory_dirs = ["Trajectory", "Trajectory/Relaxed", "Trajectory/LowConfidence", "Trajectory/Clashing"]
-            if _manifest_list is not None:
+            if _precomputed_batched_spec is not None:
+                pass
+            elif _manifest_list is not None:
                 design_name = target_settings["binder_name"] + "_l" + str(length) + "_s" + str(seed)
                 if _ledger is not None:
                     if not _ledger.reserve_design_name(
@@ -2679,25 +2879,299 @@ try:
                     _pyro_pool_loop.prewarm_async()
                 _ee_mod_loop = globals().get("_early_exit_mod")
                 _ee_pol_loop = globals().get("_early_exit_policy")
-                _traj_ee_ctrl = (
-                    _ee_mod_loop.EarlyExitController(_ee_pol_loop, design_name=design_name)
-                    if (_ee_mod_loop is not None and _ee_pol_loop is not None and _ee_pol_loop.active)
-                    else None
-                )
+                if _precomputed_batched_spec is not None:
+                    _traj_ee_ctrl = getattr(_precomputed_batched_spec, "early_exit_controller", None)
+                else:
+                    _traj_ee_ctrl = (
+                        _ee_mod_loop.EarlyExitController(_ee_pol_loop, design_name=design_name)
+                        if (_ee_mod_loop is not None and _ee_pol_loop is not None and _ee_pol_loop.active)
+                        else None
+                    )
                 if _traj_ee_ctrl is not None:
                     _bh_kwargs["early_exit_controller"] = _traj_ee_ctrl
-                trajectory = binder_hallucination(design_name, target_settings["starting_pdb"], target_settings["chains"],
-                                                    target_settings["target_hotspot_residues"], length, seed, helicity_value,
-                                                    design_models, advanced_settings, design_paths, failure_csv, **_bh_kwargs)
+                _metal_fast_kernels_ok = _resolve_metal_fast_kernels_ok()
+                if _precomputed_batched_outcome is not None:
+                    trajectory = _precomputed_batched_outcome.trajectory
+                else:
+                    _used_batched_design = False
+                    _alg_wave = str(advanced_settings.get("design_algorithm", "4stage")).strip().lower()
+                    _s1a_parity_ok = not (
+                        _alg_wave == "4stage"
+                        and int(advanced_settings.get("soft_iterations", 75)) < 50
+                    )
+                    _rem_attempts = None
+                    if args.max_attempts is not None:
+                        _rem_attempts = max(1, int(args.max_attempts) - (attempted_trajectories - 1))
+                    if (
+                        _metal_fast_kernels_ok
+                        and not _coordinator_worker
+                        and int(globals().get("_worker_count", 1) or 1) <= 1
+                        and _manifest_list is None
+                        and trajectory_runtime is not None
+                        and getattr(binder_hallucination, "__module__", "") == "functions.colabdesign_utils"
+                        and min(target_settings["lengths"]) == max(target_settings["lengths"])
+                        and not bool(advanced_settings.get("random_helicity", False))
+                        and not bool(advanced_settings.get("save_trajectory_pickle", False))
+                        and not bool(
+                            getattr(trajectory_runtime, "padded_design_enabled", False)
+                            or getattr(getattr(trajectory_runtime, "model", None), "_fbc_padded_design", False)
+                        )
+                        and _s1a_parity_ok
+                        and (_rem_attempts is None or _rem_attempts > 1)
+                    ):
+                        _wave_claims = [active_claim_id]
+                        _transferred_indices = set()
+                        _wave_outcomes = None
+                        _wave_stage_dir = os.path.join(design_paths["Trajectory"], ".metal_wave_stage")
+                        try:
+                            _sys_mbd = globals().get("sys") or __import__("sys")
+                            _mbd = _sys_mbd.modules.get("functions.metal_batched_design")
+                            if _mbd is None:
+                                from functions import metal_batched_design as _mbd
+                            _mbd_is_metal_fn = getattr(_mbd, "_is_metal_backend", None)
+                            if callable(_mbd_is_metal_fn):
+                                _mbd_is_metal = bool(_mbd_is_metal_fn())
+                            else:
+                                _jax_mbd = _sys_mbd.modules.get("jax")
+                                _mbd_is_metal = (
+                                    _jax_mbd is not None
+                                    and str(_jax_mbd.default_backend()).lower() == "metal"
+                                )
+                            _mbd_ffi_ok = False
+                            if _mbd_is_metal:
+                                _mu_mbd = globals().get("metal_utils") or _sys_mbd.modules.get("functions.metal_utils")
+                                if _mu_mbd is not None and callable(getattr(_mu_mbd, "native_batched_ffi_available", None)):
+                                    _mbd_ffi_ok = bool(_mu_mbd.native_batched_ffi_available())
+                                elif callable(getattr(_mbd, "_native_batched_ffi_available", None)):
+                                    _mbd_ffi_ok = bool(_mbd._native_batched_ffi_available())
+                            _mbd_kill_fn = getattr(_mbd, "_parse_kill_switch_enabled", None)
+                            _mbd_env_fn = getattr(_mbd, "parse_metal_design_batch_size_env", None)
+                            _mbd_env_ok = (
+                                (not callable(_mbd_kill_fn) or bool(_mbd_kill_fn()))
+                                and (not callable(_mbd_env_fn) or _mbd_env_fn() != 1)
+                            )
+                            if (
+                                _mbd_is_metal
+                                and _mbd_ffi_ok
+                                and _mbd_env_ok
+                                and _mbd.can_batch_design_settings(
+                                    advanced_settings, lengths=[length], helicity_values=[helicity_value],
+                                )[0]
+                            ):
+                                _target_len_est = int(
+                                    getattr(getattr(trajectory_runtime, "model", None), "_target_len", 0) or 0
+                                )
+                                _af_preview = None
+                                if _target_len_est <= 0:
+                                    _af_preview = trajectory_runtime.prepare(
+                                        target_settings["starting_pdb"], target_settings["chains"],
+                                        target_settings["target_hotspot_residues"] or None,
+                                        length, seed, helicity_value, advanced_settings,
+                                    )
+                                    _target_len_est = int(getattr(_af_preview, "_target_len", 0) or 0)
+                                _af_is_padded = bool(
+                                    (_af_preview is not None and getattr(_af_preview, "_fbc_padded_design", False))
+                                    or getattr(getattr(trajectory_runtime, "model", None), "_fbc_padded_design", False)
+                                )
+                                _wave_T = (
+                                    1
+                                    if _af_is_padded
+                                    else _mbd.resolve_metal_design_batch_size(
+                                        (_target_len_est + int(length)) if _target_len_est > 0 else None,
+                                        co_tenants=int(globals().get("_worker_count", 1) or 1),
+                                        fast_kernels=_metal_fast_kernels_ok,
+                                        remaining_trajectories=_rem_attempts,
+                                    )
+                                )
+                                if _wave_T >= 2:
+                                    _wave_specs = [
+                                        _mbd.BatchedTrajectorySpec(
+                                            design_name=design_name,
+                                            length=int(length),
+                                            seed=int(seed),
+                                            helicity_value=float(helicity_value),
+                                            early_exit_controller=_traj_ee_ctrl,
+                                        )
+                                    ]
+                                    _max_siblings = _wave_T - 1
+                                    if _rem_attempts is not None:
+                                        _max_siblings = min(_max_siblings, max(0, _rem_attempts - 1))
+                                    for _sib_i in range(_max_siblings):
+                                        _sib_cid = None
+                                        if _ledger is not None:
+                                            _sib_cid, _, _ = _ledger.claim_trajectory(
+                                                _state_worker_id,
+                                                design_paths=design_paths,
+                                                enable_rejection_check=bool(advanced_settings.get("enable_rejection_check", False)),
+                                                start_monitoring=int(advanced_settings.get("start_monitoring", 600)),
+                                                acceptance_rate=float(advanced_settings.get("acceptance_rate", 0.01)),
+                                                expected_invocation_id=_invocation_id,
+                                            )
+                                            if _sib_cid is None:
+                                                break
+                                            _wave_claims.append(_sib_cid)
+                                        _sib_seed = int(np.random.randint(0, high=999999, size=1, dtype=int)[0])
+                                        _sib_name = None
+                                        for _stry in range(64):
+                                            _cand_name = target_settings["binder_name"] + "_l" + str(length) + "_s" + str(_sib_seed)
+                                            if _cand_name in {sp.design_name for sp in _wave_specs}:
+                                                _sib_seed = int(np.random.randint(0, high=999999, size=1, dtype=int)[0])
+                                                continue
+                                            if _ledger is not None:
+                                                if _ledger.reserve_design_name(
+                                                    _sib_cid, _cand_name, design_paths, expected_invocation_id=_invocation_id,
+                                                ):
+                                                    _sib_name = _cand_name
+                                                    break
+                                            elif not any(
+                                                os.path.exists(os.path.join(design_paths[_td], _cand_name + ".pdb"))
+                                                for _td in trajectory_dirs
+                                            ):
+                                                _sib_name = _cand_name
+                                                break
+                                            _sib_seed = int(np.random.randint(0, high=999999, size=1, dtype=int)[0])
+                                        if _sib_name is None:
+                                            break
+                                        _sib_ee = (
+                                            _ee_mod_loop.EarlyExitController(_ee_pol_loop, design_name=_sib_name)
+                                            if (_ee_mod_loop is not None and _ee_pol_loop is not None and _ee_pol_loop.active)
+                                            else None
+                                        )
+                                        _wave_specs.append(
+                                            _mbd.BatchedTrajectorySpec(
+                                                design_name=_sib_name,
+                                                length=int(length),
+                                                seed=int(_sib_seed),
+                                                helicity_value=float(helicity_value),
+                                                early_exit_controller=_sib_ee,
+                                            )
+                                        )
+                                        if _ledger is None:
+                                            _wave_claims.append(None)
+                                    if len(_wave_specs) >= 2:
+                                        _af_wave = (
+                                            _af_preview
+                                            if _af_preview is not None
+                                            else trajectory_runtime.prepare(
+                                                target_settings["starting_pdb"], target_settings["chains"],
+                                                target_settings["target_hotspot_residues"] or None,
+                                                length, seed, helicity_value, advanced_settings,
+                                            )
+                                        )
+                                        if not bool(getattr(_af_wave, "_fbc_padded_design", False)):
+                                            _eng_key = (id(_af_wave), int(_wave_T))
+                                            _wave_engine = _metal_batched_design_engines.get(_eng_key)
+                                            if _wave_engine is None:
+                                                _wave_engine = _mbd.MetalBatchedDesignEngine(
+                                                    _af_wave,
+                                                    int(_wave_T),
+                                                    keep_heavy_aux=bool(advanced_settings.get("save_trajectory_pickle", False)),
+                                                )
+                                                _metal_batched_design_engines[_eng_key] = _wave_engine
+                                            _wave_kwargs = dict(
+                                                batch_size=int(_wave_T),
+                                                design_models=design_models,
+                                                design_paths=design_paths,
+                                                failure_csv=failure_csv,
+                                                engine=_wave_engine,
+                                                seed=int(_requested_seed or 0),
+                                            )
+                                            _inspect_mbd = globals().get("inspect") or __import__("inspect")
+                                            try:
+                                                _wave_params = _inspect_mbd.signature(_mbd.run_batched_design_wave).parameters
+                                            except Exception:
+                                                _wave_params = {}
+                                            if "defer_sibling_publication" in _wave_params:
+                                                _wave_kwargs["defer_sibling_publication"] = True
+                                            if "stage_dir" in _wave_params:
+                                                _wave_kwargs["stage_dir"] = _wave_stage_dir
+                                            print(f"Running Metal T={_wave_T} batched design wave ({len(_wave_specs)} trajectories at L={length})")
+                                            _wave_outcomes = _mbd.run_batched_design_wave(
+                                                _af_wave,
+                                                _wave_specs,
+                                                advanced_settings,
+                                                **_wave_kwargs,
+                                            )
+                                            trajectory = _wave_outcomes[0].trajectory
+                                            for _qi in range(1, len(_wave_specs)):
+                                                _metal_batched_design_queue.append(
+                                                    (_wave_claims[_qi], _wave_specs[_qi], _wave_outcomes[_qi])
+                                                )
+                                                _transferred_indices.add(_qi)
+                                            _used_batched_design = True
+                        except Exception as _mbd_err:
+                            _pub_err_cls = getattr(_mbd, "BatchedWavePublicationError", None)
+                            if _pub_err_cls is not None and isinstance(_mbd_err, _pub_err_cls):
+                                raise
+                            if _ee_mod_loop is not None and _ee_pol_loop is not None and _ee_pol_loop.active:
+                                _traj_ee_ctrl = _ee_mod_loop.EarlyExitController(_ee_pol_loop, design_name=design_name)
+                                _bh_kwargs["early_exit_controller"] = _traj_ee_ctrl
+                            warnings.warn(
+                                f"Metal batched design wave fell back to single-trajectory design: {_mbd_err}",
+                                RuntimeWarning,
+                            )
+                            _used_batched_design = False
+                        finally:
+                            if _wave_outcomes is not None:
+                                for _oi in range(1, len(_wave_outcomes)):
+                                    if _oi not in _transferred_indices:
+                                        _disc_oi = getattr(_wave_outcomes[_oi], "discard_staged", None)
+                                        if callable(_disc_oi):
+                                            try:
+                                                _disc_oi()
+                                            except Exception:
+                                                pass
+                            for _ci in range(1, len(_wave_claims)):
+                                _orph_cid = _wave_claims[_ci]
+                                if _ci not in _transferred_indices and _ledger is not None and _orph_cid is not None:
+                                    try:
+                                        _ledger.finish_trajectory(
+                                            _orph_cid,
+                                            _state_worker_id,
+                                            completed=False,
+                                            design_paths=design_paths,
+                                            expected_invocation_id=_invocation_id,
+                                        )
+                                    except Exception:
+                                        pass
+                    if not _used_batched_design:
+                        def _run_design_traj():
+                            return binder_hallucination(
+                                design_name, target_settings["starting_pdb"], target_settings["chains"],
+                                target_settings["target_hotspot_residues"], length, seed, helicity_value,
+                                design_models, advanced_settings, design_paths, failure_csv, **_bh_kwargs
+                            )
+                        if _rl_mod is not None and hasattr(_rl_mod, "run_with_cuda_oom_recovery"):
+                            def _design_oom_tier1():
+                                if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                    _apply_tmol_drain_result(_tmol_drain_slot.drain())
+                            def _design_oom_tier2():
+                                global _traj_ee_ctrl
+                                _design_oom_tier1()
+                                if _ee_mod_loop is not None and _ee_pol_loop is not None and _ee_pol_loop.active:
+                                    _traj_ee_ctrl = _ee_mod_loop.EarlyExitController(_ee_pol_loop, design_name=design_name)
+                                    _bh_kwargs["early_exit_controller"] = _traj_ee_ctrl
+                            trajectory = _rl_mod.run_with_cuda_oom_recovery(
+                                _run_design_traj,
+                                stage=f"design(L={length})",
+                                on_tier1=_design_oom_tier1,
+                                on_tier2=_design_oom_tier2,
+                                bg_compiler=_bg_compiler,
+                                runtimes=(validation_runtime, trajectory_runtime),
+                            )
+                        else:
+                            trajectory = _run_design_traj()
                 if _traj_tel is not None and hasattr(_traj_tel, "record_design_residency"):
                     _traj_tel.record_design_residency(_seen_design_lengths)
                 if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
                     # Drain trajectory N's deferred tmol scoring now that trajectory N+1's
                     # AF2 design overlapped it cleanly, before N+1 touches tmol or CSVs.
                     _apply_tmol_drain_result(_tmol_drain_slot.drain())
-                trajectory_metrics = copy_dict(trajectory._tmp["best"]["aux"]["log"]) # contains plddt, ptm, i_ptm, pae, i_pae, ipSAE
-                if trajectory_metrics.get("ipSAE") is None and trajectory.aux.get("log", {}).get("ipSAE") is not None:
-                    trajectory_metrics["ipSAE"] = trajectory.aux["log"]["ipSAE"]
+                _best_aux_log = (((getattr(trajectory, "_tmp", None) or {}).get("best") or {}).get("aux") or {}).get("log")
+                _cur_aux_log = (getattr(trajectory, "aux", None) or {}).get("log") or {}
+                trajectory_metrics = copy_dict(_best_aux_log if isinstance(_best_aux_log, dict) else _cur_aux_log) # contains plddt, ptm, i_ptm, pae, i_pae, ipSAE
+                if trajectory_metrics.get("ipSAE") is None and _cur_aux_log.get("ipSAE") is not None:
+                    trajectory_metrics["ipSAE"] = _cur_aux_log["ipSAE"]
                 trajectory_pdb = os.path.join(design_paths["Trajectory"], design_name + ".pdb")
 
                 # round the metrics to two decimal places (preserve 4 decimals for ipSAE)
@@ -2710,11 +3184,19 @@ try:
                 print("")
 
                 # Proceed if there is no trajectory termination signal
-                terminated = trajectory.aux["log"]["terminate"]
+                terminated = _cur_aux_log.get("terminate", "LowConfidence" if not isinstance(_best_aux_log, dict) else "")
                 _traj_actual_exit_gate = (
-                    trajectory.aux["log"].get("exit_gate")
+                    _cur_aux_log.get("exit_gate")
                     or ("CLASH" if terminated == "Clashing" else ("LOW_CONF" if terminated else "FULL"))
                 )
+                if _traj_tel is not None and (
+                    _traj_tel.exit_gate in (None, "", "UNKNOWN")
+                    or _precomputed_batched_outcome is not None
+                    or locals().get("_used_batched_design", False)
+                ):
+                    _traj_tel.exit_gate = _traj_actual_exit_gate
+                    if _traj_tel.natural_exit_gate is None:
+                        _traj_tel.natural_exit_gate = _traj_actual_exit_gate
                 if not terminated and _traj_ee_ctrl is not None:
                     _pre_ee_hit = _traj_ee_ctrl.check_pre_mpnn(trajectory_metrics)
                     if _pre_ee_hit is not None:
@@ -2931,17 +3413,17 @@ try:
                             # so XLA cache writes finish cleanly and zero bg CPU threads overlap mpnn_loop.
                             if _bg_compiler is not None and _val_bg_key is not None:
                                 _bg_compiler.wait_for_task(_val_bg_key)
-                            if validation_runtime is not None:
-                                gc.collect()
-                                complex_prediction_model = validation_runtime.get_complex_model(
-                                    target_settings["starting_pdb"],
-                                    target_settings["chains"],
-                                    trajectory_pdb,
-                                    length,
-                                    prediction_settings,
-                                    multimer_validation,
-                                )
-                            else:
+                            def _build_complex_prediction_model_once():
+                                if validation_runtime is not None:
+                                    gc.collect()
+                                    return validation_runtime.get_complex_model(
+                                        target_settings["starting_pdb"],
+                                        target_settings["chains"],
+                                        trajectory_pdb,
+                                        length,
+                                        prediction_settings,
+                                        multimer_validation,
+                                    )
                                 # Release transient buffers from trajectory/MPNN without evicting
                                 # shared AF2/MPNN/optimizer caches or wiping JAX executables.
                                 if _rl_mod is not None:
@@ -2949,22 +3431,22 @@ try:
                                 else:
                                     gc.collect()
                                 # compile complex prediction model
-                                complex_prediction_model = mk_afdesign_model(protocol="binder", num_recycles=prediction_settings["num_recycles_validation"], data_dir=advanced_settings["af_params_dir"],
-                                                                            use_multimer=multimer_validation, use_initial_guess=advanced_settings["predict_initial_guess"], use_initial_atom_pos=advanced_settings["predict_bigbang"])
+                                _cm = mk_afdesign_model(protocol="binder", num_recycles=prediction_settings["num_recycles_validation"], data_dir=advanced_settings["af_params_dir"],
+                                                        use_multimer=multimer_validation, use_initial_guess=advanced_settings["predict_initial_guess"], use_initial_atom_pos=advanced_settings["predict_bigbang"])
                                 _uncached_prep_ctx = (
-                                    _rl_mod.isolated_model_prep_rng(complex_prediction_model)
+                                    _rl_mod.isolated_model_prep_rng(_cm)
                                     if (_rl_mod is not None and hasattr(_rl_mod, "isolated_model_prep_rng"))
                                     else _NoopCtx()
                                 )
                                 with _uncached_prep_ctx:
                                     if advanced_settings["predict_initial_guess"] or advanced_settings["predict_bigbang"]:
-                                        complex_prediction_model.prep_inputs(pdb_filename=trajectory_pdb, chain='A', binder_chain='B', binder_len=length, use_binder_template=True, rm_target_seq=advanced_settings["rm_template_seq_predict"],
-                                                                            rm_target_sc=advanced_settings["rm_template_sc_predict"], rm_template_ic=True, validation_only=True)
+                                        _cm.prep_inputs(pdb_filename=trajectory_pdb, chain='A', binder_chain='B', binder_len=length, use_binder_template=True, rm_target_seq=advanced_settings["rm_template_seq_predict"],
+                                                        rm_target_sc=advanced_settings["rm_template_sc_predict"], rm_template_ic=True, validation_only=True)
                                     else:
-                                        complex_prediction_model.prep_inputs(pdb_filename=target_settings["starting_pdb"], chain=target_settings["chains"], binder_len=length, rm_target_seq=advanced_settings["rm_template_seq_predict"],
-                                                                            rm_target_sc=advanced_settings["rm_template_sc_predict"], validation_only=True)
+                                        _cm.prep_inputs(pdb_filename=target_settings["starting_pdb"], chain=target_settings["chains"], binder_len=length, rm_target_seq=advanced_settings["rm_template_seq_predict"],
+                                                        rm_target_sc=advanced_settings["rm_template_sc_predict"], validation_only=True)
                                 if _vs_mod is not None and hasattr(_vs_mod, "configure_validation_scan"):
-                                    _vs_mod.configure_validation_scan(complex_prediction_model, prediction_settings)
+                                    _vs_mod.configure_validation_scan(_cm, prediction_settings)
                                 if _rl_mod is not None and hasattr(_rl_mod, "wrap_model_first_compile_lock"):
                                     _uncached_complex_shape = _rl_mod.build_val_complex_shape_key(
                                         target_settings["starting_pdb"],
@@ -2974,8 +3456,31 @@ try:
                                         bool(multimer_validation),
                                     )
                                     _rl_mod.wrap_model_first_compile_lock(
-                                        complex_prediction_model, role="fn", shape_key=_uncached_complex_shape
+                                        _cm, role="fn", shape_key=_uncached_complex_shape
                                     )
+                                return _cm
+
+                            def _acquire_complex_prediction_model():
+                                if _rl_mod is not None and hasattr(_rl_mod, "run_with_cuda_oom_recovery"):
+                                    def _cm_oom_tier1():
+                                        if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                            _apply_tmol_drain_result(_tmol_drain_slot.drain(run_traj_finalizer=False))
+                                    def _cm_oom_tier2():
+                                        global complex_prediction_model, binder_prediction_model
+                                        complex_prediction_model = None
+                                        binder_prediction_model = None
+                                        _cm_oom_tier1()
+                                    return _rl_mod.run_with_cuda_oom_recovery(
+                                        _build_complex_prediction_model_once,
+                                        stage=f"val_complex_prep(L={length})",
+                                        on_tier1=_cm_oom_tier1,
+                                        on_tier2=_cm_oom_tier2,
+                                        bg_compiler=_bg_compiler,
+                                        runtimes=(trajectory_runtime, validation_runtime),
+                                    )
+                                return _build_complex_prediction_model_once()
+
+                            complex_prediction_model = _acquire_complex_prediction_model()
 
                             if _traj_tel is not None:
                                 _traj_tel.val_complex_cache_hit = bool(
@@ -3019,6 +3524,84 @@ try:
                                     _pbc_supports_run_relax = False
                             _use_extracted_relax = bool(callable(_relax_complex_fn) and _pbc_supports_run_relax)
 
+                            _cdu_mod_mpnn = globals().get("colabdesign_utils")
+                            if _cdu_mod_mpnn is None:
+                                _sys_mod_mpnn = globals().get("sys")
+                                if _sys_mod_mpnn is not None:
+                                    _cdu_mod_mpnn = _sys_mod_mpnn.modules.get("functions.colabdesign_utils")
+                            _mbv_mod_mpnn = globals().get("metal_batched_val")
+                            if _mbv_mod_mpnn is None:
+                                _sys_mod_mbv = globals().get("sys")
+                                if _sys_mod_mbv is not None:
+                                    _mbv_mod_mpnn = _sys_mod_mbv.modules.get("functions.metal_batched_val")
+                            if _mbv_mod_mpnn is None and _cdu_mod_mpnn is not None:
+                                try:
+                                    from functions import metal_batched_val as _mbv_mod_mpnn
+                                except Exception:
+                                    _mbv_mod_mpnn = None
+                            _canonical_pbc = getattr(_cdu_mod_mpnn, "predict_binder_complex", None)
+                            _canonical_pba = getattr(_cdu_mod_mpnn, "predict_binder_alone", None)
+                            _canonical_pbc_batch = getattr(_cdu_mod_mpnn, "predict_binder_complex_batch", None)
+                            _canonical_metal_pba_batch = getattr(_cdu_mod_mpnn, "predict_binder_alone_batch", None)
+                            _canonical_cuda_pba_batch = getattr(_cdu_mod_mpnn, "predict_binders_alone_batch", None)
+                            _metal_pbc_batch_fn = globals().get("predict_binder_complex_batch") or _canonical_pbc_batch
+                            _metal_pba_batch_fn = globals().get("predict_binder_alone_batch") or _canonical_metal_pba_batch
+                            _pbc_unpatched = (_canonical_pbc is not None and predict_binder_complex is _canonical_pbc)
+                            _pba_unpatched = (
+                                _canonical_pba is not None
+                                and globals().get("predict_binder_alone") is _canonical_pba
+                            )
+                            _val_bs_params = {}
+                            if _mbv_mod_mpnn is not None:
+                                try:
+                                    _val_bs_params = _inspect_mpnn.signature(
+                                        _mbv_mod_mpnn.resolve_metal_val_batch_size
+                                    ).parameters
+                                except Exception:
+                                    _val_bs_params = {}
+                            _val_bs_extra = {}
+                            if "fast_kernels" in _val_bs_params:
+                                _val_bs_extra["fast_kernels"] = bool(_metal_fast_kernels_ok)
+                            if "co_tenants" in _val_bs_params:
+                                _val_bs_extra["co_tenants"] = int(globals().get("_worker_count", 1) or 1)
+                            if "memory_cap" in _val_bs_params and _worker_mem_cap is not None:
+                                _val_bs_extra["memory_cap"] = float(_worker_mem_cap)
+                            _val_complex_bs = 1
+                            if (
+                                _use_extracted_relax
+                                and _pbc_unpatched
+                                and callable(_metal_pbc_batch_fn)
+                                and _mbv_mod_mpnn is not None
+                                and _mbv_mod_mpnn.supports_batched_af2_validation(complex_prediction_model)
+                            ):
+                                _val_complex_bs = int(
+                                    _mbv_mod_mpnn.resolve_metal_val_batch_size(
+                                        _mbv_mod_mpnn.get_model_total_len(complex_prediction_model, fallback_len=length),
+                                        is_monomer=False,
+                                        subbatch_size=_mbv_mod_mpnn.get_model_subbatch_size(complex_prediction_model),
+                                        **_val_bs_extra,
+                                    )
+                                )
+                            _pending_mono_passers = []
+                            _precomputed_monomers = {}
+
+                            def _resolve_val_mono_bs(_bpm):
+                                if (
+                                    _pba_unpatched
+                                    and callable(_metal_pba_batch_fn)
+                                    and _mbv_mod_mpnn is not None
+                                    and _mbv_mod_mpnn.supports_batched_af2_validation(_bpm)
+                                ):
+                                    return int(
+                                        _mbv_mod_mpnn.resolve_metal_val_batch_size(
+                                            _mbv_mod_mpnn.get_model_total_len(_bpm, fallback_len=length),
+                                            is_monomer=True,
+                                            subbatch_size=_mbv_mod_mpnn.get_model_subbatch_size(_bpm),
+                                            **_val_bs_extra,
+                                        )
+                                    )
+                                return 1
+
                             _mpnn_relax_backend = globals().get("relax_backend")
                             _async_scope_fn = globals().get("async_tmol_relax_scope")
                             _async_enabled_fn = globals().get("async_tmol_enabled")
@@ -3048,12 +3631,92 @@ try:
                                 and score_interface is _canonical_score_interface
                             )
 
+                            # CUDA vmap batched validation gating:
+                            # - Primary win: --screen-all-mpnn & --mol1 pool mode (_screen_all_first or _mol1_pool_active),
+                            #   where complex-passing candidates are known in advance and monomer binders are 55-128 aa.
+                            # - Standard single-candidate streaming mode (not _screen_all_first and not _mol1_pool_active)
+                            #   stays strictly serial (B=1) on CUDA so lazy max_mpnn_sequences early stopping and 1:1
+                            #   async relax overlap remain 100% intact with zero wasted validation compute past
+                            #   max_mpnn_sequences.
+                            # - Mutually exclusive with Metal batched validation (_val_complex_bs > 1).
+                            _cuda_pba_batch_fn = globals().get("predict_binders_alone_batch") or _canonical_cuda_pba_batch
+                            _cuda_pbc_batch_fn = globals().get("predict_binder_complex_batch") or _canonical_pbc_batch
+                            _allow_pba_batch = bool(
+                                callable(_cuda_pba_batch_fn)
+                                and (
+                                    (_canonical_pba is not None and predict_binder_alone is _canonical_pba)
+                                    or ("predict_binders_alone_batch" in globals() and _cuda_pba_batch_fn is not _canonical_cuda_pba_batch)
+                                )
+                            )
+                            _allow_pbc_batch = bool(
+                                callable(_cuda_pbc_batch_fn)
+                                and (
+                                    (_canonical_pbc is not None and predict_binder_complex is _canonical_pbc)
+                                    or ("predict_binder_complex_batch" in globals() and _cuda_pbc_batch_fn is not _canonical_pbc_batch)
+                                )
+                            )
+                            _cbv_mod = None
+                            if _val_complex_bs <= 1 and (_screen_all_first or _mol1_pool_active):
+                                try:
+                                    from functions import cuda_batched_val as _cbv_mod
+                                except Exception:
+                                    _cbv_mod = None
+                            _complex_batch_cap = max(1, len(mpnn_sequences))
+                            _mono_batch_cap = min(_complex_batch_cap, max(1, int(_local_pass_lim)))
+                            _mono_batch_width = 1
+                            _batch_complex_active = False
+                            _batch_monomer_active = False
+                            if _cbv_mod is not None and _val_complex_bs <= 1 and (_screen_all_first or _mol1_pool_active):
+                                if (
+                                    _allow_pbc_batch
+                                    and _use_extracted_relax
+                                    and not advanced_settings.get("predict_initial_guess", False)
+                                    and not advanced_settings.get("predict_bigbang", False)
+                                    and _complex_batch_cap >= 2
+                                ):
+                                    _cplx_pad_len = _cbv_mod.model_padded_length(complex_prediction_model)
+                                    _cplx_w = _cbv_mod.cuda_val_batch_size(
+                                        _complex_batch_cap, padded_len=_cplx_pad_len
+                                    )
+                                    _cplx_w = min(_cplx_w, _complex_batch_cap)
+                                    _custom_pbc_batch = (
+                                        "predict_binder_complex_batch" in globals()
+                                        and _cuda_pbc_batch_fn is not _canonical_pbc_batch
+                                    )
+                                    if _cplx_w > 1 and (
+                                        _custom_pbc_batch
+                                        or _cbv_mod.supports_batched_validation(
+                                            complex_prediction_model,
+                                            num_recycles=int(prediction_settings["num_recycles_validation"]),
+                                            require_io_methods=True,
+                                        )[0]
+                                    ):
+                                        _batch_complex_active = True
+                                if _allow_pba_batch and _mono_batch_cap >= 2:
+                                    _mono_pad_len = int(length)
+                                    if validation_runtime is not None and hasattr(validation_runtime, "resolve_binder_capacity"):
+                                        try:
+                                            _mono_pad_len = int(validation_runtime.resolve_binder_capacity(length)[0])
+                                        except Exception:
+                                            _mono_pad_len = int(length)
+                                    _mono_w = _cbv_mod.cuda_val_batch_size(
+                                        _mono_batch_cap, padded_len=_mono_pad_len
+                                    )
+                                    _mono_w = min(_mono_w, _mono_batch_cap)
+                                    if _mono_w > 1:
+                                        _mono_batch_width = int(_mono_w)
+                                        _batch_monomer_active = True
+
                             def _cleanup_surplus_candidate_files(_c_name, *, include_relaxed_and_monomer=True):
+                                _was_prefetched_mono = _c_name in _precomputed_monomers
+                                _precomputed_monomers.pop(_c_name, None)
                                 if _save_all_mpnn:
                                     return
                                 _dirs_to_clean = ["MPNN"]
                                 if include_relaxed_and_monomer:
                                     _dirs_to_clean.extend(["MPNN/Relaxed", "MPNN/Binder"])
+                                elif _was_prefetched_mono:
+                                    _dirs_to_clean.append("MPNN/Binder")
                                 for _m_num in prediction_models:
                                     for _dkey in _dirs_to_clean:
                                         _dpath = design_paths.get(_dkey)
@@ -3102,29 +3765,29 @@ try:
                                     )
                                 return None
 
-                            def _run_phase0_binder_alone(_bpm, _seq_str, _design_cand_name):
-                                ### Predict binder alone in single sequence mode (lazy model instantiation)
+                            def _ensure_binder_prediction_model(_bpm):
+                                ### Lazily instantiate monomer prediction model once when needed
                                 if _bpm is None:
                                     _t_mono_prep = time.monotonic() if _traj_tel is not None else 0.0
-                                    if validation_runtime is not None:
-                                        _bpm = validation_runtime.get_binder_model(
-                                            length,
-                                            prediction_settings,
-                                            multimer_validation,
-                                        )
-                                    else:
-                                        _bpm = mk_afdesign_model(protocol="hallucination", use_templates=False, initial_guess=False,
-                                                                    use_initial_atom_pos=False, num_recycles=prediction_settings["num_recycles_validation"],
-                                                                    data_dir=advanced_settings["af_params_dir"], use_multimer=multimer_validation)
+                                    def _build_binder_model_once():
+                                        if validation_runtime is not None:
+                                            return validation_runtime.get_binder_model(
+                                                length,
+                                                prediction_settings,
+                                                multimer_validation,
+                                            )
+                                        _bm = mk_afdesign_model(protocol="hallucination", use_templates=False, initial_guess=False,
+                                                                use_initial_atom_pos=False, num_recycles=prediction_settings["num_recycles_validation"],
+                                                                data_dir=advanced_settings["af_params_dir"], use_multimer=multimer_validation)
                                         _uncached_mono_ctx = (
-                                            _rl_mod.isolated_model_prep_rng(_bpm)
+                                            _rl_mod.isolated_model_prep_rng(_bm)
                                             if (_rl_mod is not None and hasattr(_rl_mod, "isolated_model_prep_rng"))
                                             else _NoopCtx()
                                         )
                                         with _uncached_mono_ctx:
-                                            _bpm.prep_inputs(length=length, validation_only=True)
+                                            _bm.prep_inputs(length=length, validation_only=True)
                                         if _vs_mod is not None and hasattr(_vs_mod, "configure_validation_scan"):
-                                            _vs_mod.configure_validation_scan(_bpm, prediction_settings)
+                                            _vs_mod.configure_validation_scan(_bm, prediction_settings)
                                         if _rl_mod is not None and hasattr(_rl_mod, "wrap_model_first_compile_lock"):
                                             _uncached_binder_shape = _rl_mod.build_val_binder_shape_key(
                                                 int(length),
@@ -3132,8 +3795,28 @@ try:
                                                 bool(multimer_validation),
                                             )
                                             _rl_mod.wrap_model_first_compile_lock(
-                                                _bpm, role="fn", shape_key=_uncached_binder_shape
+                                                _bm, role="fn", shape_key=_uncached_binder_shape
                                             )
+                                        return _bm
+                                    if _rl_mod is not None and hasattr(_rl_mod, "run_with_cuda_oom_recovery"):
+                                        def _bm_oom_tier1():
+                                            if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                                _apply_tmol_drain_result(_tmol_drain_slot.drain(run_traj_finalizer=False))
+                                        def _bm_oom_tier2():
+                                            global complex_prediction_model, binder_prediction_model
+                                            complex_prediction_model = None
+                                            binder_prediction_model = None
+                                            _bm_oom_tier1()
+                                        _bpm = _rl_mod.run_with_cuda_oom_recovery(
+                                            _build_binder_model_once,
+                                            stage=f"val_binder_prep(L={length})",
+                                            on_tier1=_bm_oom_tier1,
+                                            on_tier2=_bm_oom_tier2,
+                                            bg_compiler=_bg_compiler,
+                                            runtimes=(trajectory_runtime, validation_runtime),
+                                        )
+                                    else:
+                                        _bpm = _build_binder_model_once()
                                     if _traj_tel is not None:
                                         _traj_tel.add_sub("val_prep_monomer_s", time.monotonic() - _t_mono_prep)
                                         _traj_tel.val_monomer_cache_hit = bool(
@@ -3144,13 +3827,9 @@ try:
                                             _traj_tel.val_monomer_padded_capacity = getattr(
                                                 validation_runtime, "last_binder_capacity", None
                                             )
-                                _pba_kwargs = {"seed": int(seed), "use_pyrosetta": use_pyrosetta, "backend": scoring_backend, "filters": filters}
-                                if _traj_tel is not None:
-                                    _pba_kwargs["telemetry"] = _traj_tel
-                                _b_stats = predict_binder_alone(_bpm, _seq_str, _design_cand_name, length,
-                                                                trajectory_pdb, binder_chain, prediction_models, prediction_settings, design_paths,
-                                                                **_pba_kwargs)
+                                return _bpm
 
+                            def _finalize_monomer_rmsd_and_avgs(_b_stats, _design_cand_name):
                                 # extract RMSDs of binder to the original trajectory
                                 _t_mono_rmsd = time.monotonic() if _traj_tel is not None else 0.0
                                 for model_num in prediction_models:
@@ -3173,7 +3852,102 @@ try:
                                 _b_avgs = calculate_averages(_b_stats)
                                 if _traj_tel is not None:
                                     _traj_tel.add_sub("monomer_align_rmsd_s", time.monotonic() - _t_mono_rmsd)
+                                return _b_stats, _b_avgs
+
+                            def _run_phase0_binder_alone(_bpm, _seq_str, _design_cand_name, *, _batch_candidates=None):
+                                ### Predict binder alone in single sequence mode (lazy model instantiation)
+                                _cached_mono = _precomputed_monomers.pop(_design_cand_name, None)
+                                if _cached_mono is not None:
+                                    return _bpm, _cached_mono[0], _cached_mono[1]
+                                _bpm = _ensure_binder_prediction_model(_bpm)
+                                _pba_kwargs = {"seed": int(seed), "use_pyrosetta": use_pyrosetta, "backend": scoring_backend, "filters": filters}
+                                if _traj_tel is not None:
+                                    _pba_kwargs["telemetry"] = _traj_tel
+                                _mono_bs = _resolve_val_mono_bs(_bpm)
+                                if _mono_bs > 1 and _batch_candidates and len(_batch_candidates) >= 2:
+                                    _mono_slice = list(_batch_candidates[:_mono_bs])
+                                    _batch_stats = _metal_pba_batch_fn(
+                                        _bpm,
+                                        _mono_slice,
+                                        length,
+                                        trajectory_pdb,
+                                        binder_chain,
+                                        prediction_models,
+                                        prediction_settings,
+                                        design_paths,
+                                        batch_size=_mono_bs,
+                                        **_pba_kwargs,
+                                    )
+                                    _first_pair = None
+                                    for _m_item, _b_stats in zip(_mono_slice, _batch_stats):
+                                        _m_name = _m_item["name"] if isinstance(_m_item, dict) else _m_item[1]
+                                        _pair = _finalize_monomer_rmsd_and_avgs(_b_stats, _m_name)
+                                        if _m_name == _design_cand_name and _first_pair is None:
+                                            _first_pair = _pair
+                                        else:
+                                            _precomputed_monomers[_m_name] = _pair
+                                    if _first_pair is not None:
+                                        return _bpm, _first_pair[0], _first_pair[1]
+                                _bpm_box = [_bpm]
+                                def _run_serial_pba():
+                                    _bpm_box[0] = _ensure_binder_prediction_model(_bpm_box[0])
+                                    return predict_binder_alone(
+                                        _bpm_box[0], _seq_str, _design_cand_name, length,
+                                        trajectory_pdb, binder_chain, prediction_models, prediction_settings, design_paths,
+                                        **_pba_kwargs
+                                    )
+                                if _rl_mod is not None and hasattr(_rl_mod, "run_with_cuda_oom_recovery"):
+                                    def _pba_oom_tier1():
+                                        if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                            _apply_tmol_drain_result(_tmol_drain_slot.drain(run_traj_finalizer=False))
+                                    def _pba_oom_tier2():
+                                        global complex_prediction_model, binder_prediction_model
+                                        complex_prediction_model = None
+                                        binder_prediction_model = None
+                                        _bpm_box[0] = None
+                                        _pba_oom_tier1()
+                                    _b_stats = _rl_mod.run_with_cuda_oom_recovery(
+                                        _run_serial_pba,
+                                        stage=f"val_binder(L={length})",
+                                        on_tier1=_pba_oom_tier1,
+                                        on_tier2=_pba_oom_tier2,
+                                        bg_compiler=_bg_compiler,
+                                        runtimes=(trajectory_runtime, validation_runtime),
+                                    )
+                                else:
+                                    _b_stats = _run_serial_pba()
+                                _bpm = _bpm_box[0]
+                                _b_stats, _b_avgs = _finalize_monomer_rmsd_and_avgs(_b_stats, _design_cand_name)
                                 return _bpm, _b_stats, _b_avgs
+
+                            def _run_phase0_binder_alone_batch(_bpm, _wave_cands):
+                                ### Predict binder alone for a budget-bounded wave via jax.vmap (CUDA)
+                                _bpm = _ensure_binder_prediction_model(_bpm)
+                                _pba_b_kwargs = {
+                                    "seed": int(seed),
+                                    "use_pyrosetta": use_pyrosetta,
+                                    "backend": scoring_backend,
+                                    "filters": filters,
+                                    "max_batch_cap": _mono_batch_cap,
+                                }
+                                if _traj_tel is not None:
+                                    _pba_b_kwargs["telemetry"] = _traj_tel
+                                _batch_stats_list = _cuda_pba_batch_fn(
+                                    _bpm,
+                                    [(c["seq"], c["name"]) for c in _wave_cands],
+                                    length,
+                                    trajectory_pdb,
+                                    binder_chain,
+                                    prediction_models,
+                                    prediction_settings,
+                                    design_paths,
+                                    **_pba_b_kwargs,
+                                )
+                                _wave_out = {}
+                                for _wc, _ws in zip(_wave_cands, _batch_stats_list):
+                                    _ws_fin, _wa_fin = _finalize_monomer_rmsd_and_avgs(_ws, _wc["name"])
+                                    _wave_out[_wc["name"]] = (_ws_fin, _wa_fin)
+                                return _bpm, _wave_out
 
                             def _local_pass_count():
                                 return len(_traj_pool_staged) if _mol1_pool_active else _traj_accepted_mpnn_box[0]
@@ -3638,8 +4412,294 @@ try:
                                             claim_id=active_claim_id,
                                         )
 
+                            def _prepare_screen_candidate(_mpnn_idx, mpnn_sequence):
+                                global mpnn_n
+                                _seq_str = mpnn_sequence["seq"]
+                                if _cs_mod is not None:
+                                    if not _cs_mod.locked_reserve_mpnn_sequence(
+                                        target_settings["design_path"],
+                                        mpnn_csv,
+                                        _seq_str,
+                                        invocation_id=_invocation_id,
+                                        claim_id=active_claim_id,
+                                        rejected_csv=rejected_mpnn_full_stats_csv,
+                                    ):
+                                        return None
+                                    _traj_reserved_seqs.add(_seq_str)
+
+                                _cand_ordinal = int(mpnn_n)
+                                mpnn_n += 1
+                                mpnn_time = time.time()
+                                mpnn_design_name = design_name + "_mpnn" + str(_cand_ordinal)
+                                mpnn_score = round(mpnn_sequence['score'], 2)
+                                mpnn_seqid = round(mpnn_sequence['seqid'], 2)
+
+                                if advanced_settings["save_mpnn_fasta"] is True:
+                                    save_fasta(mpnn_design_name, _seq_str, design_paths)
+
+                                # Remove stale partial PDBs ONCE before screening (never again before relax).
+                                for model_num in prediction_models:
+                                    for stale_dir_key in ("MPNN", "MPNN/Relaxed", "MPNN/Binder"):
+                                        stale_dir = design_paths.get(stale_dir_key)
+                                        if stale_dir:
+                                            stale_pdb = os.path.join(stale_dir, f"{mpnn_design_name}_model{model_num+1}.pdb")
+                                            try:
+                                                os.remove(stale_pdb)
+                                            except FileNotFoundError:
+                                                pass
+
+                                if _traj_tel is not None:
+                                    _traj_tel.counts["n_mpnn_attempted"] += 1
+                                return {
+                                    "ordinal": _cand_ordinal,
+                                    "src_idx": _mpnn_idx,
+                                    "name": mpnn_design_name,
+                                    "seq": _seq_str,
+                                    "score": mpnn_score,
+                                    "seqid": mpnn_seqid,
+                                    "start_time": mpnn_time,
+                                }
+
+                            def _handle_screen_rejection(_entry, early_filter_details):
+                                mpnn_design_name = _entry["name"]
+                                _seq_str = _entry["seq"]
+                                print(f"Base AF2 filters not passed for {mpnn_design_name}, skipping full interface scoring.")
+                                failed_base = set()
+                                for key in (early_filter_details or {}).keys():
+                                    if key.startswith("Average_") and len(key) > len("Average_"):
+                                        failed_base.add(key[len("Average_"):])
+                                    else:
+                                        parts = key.split('_')
+                                        failed_base.add('_'.join(parts[1:]) if (len(parts) > 1 and parts[0].isdigit()) else key)
+                                if (not _screen_all_first) and _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                    _dr_ok, _dr_res = _tmol_drain_slot.drain_if_ready(run_traj_finalizer=False)
+                                    if _dr_ok:
+                                        _apply_tmol_drain_result(_dr_res)
+                                if (not _screen_all_first) and _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                    _defer_rej_owns_res = bool(_seq_str in _traj_reserved_seqs and _cs_mod is not None)
+                                    _rej_res_released = [False]
+
+                                    def _release_deferred_rej_res(
+                                        _owns=_defer_rej_owns_res,
+                                        _rel=_rej_res_released,
+                                        _s=_seq_str,
+                                        _cid=active_claim_id,
+                                    ):
+                                        if _owns and not _rel[0] and _cs_mod is not None:
+                                            _rel[0] = True
+                                            _cs_mod.locked_release_mpnn_sequence(
+                                                target_settings["design_path"],
+                                                _s,
+                                                invocation_id=_invocation_id,
+                                                claim_id=_cid,
+                                            )
+
+                                    def _flush_deferred_rej_and_release(
+                                        _n=mpnn_design_name,
+                                        _s=_seq_str,
+                                        _f=set(failed_base),
+                                        _rel_fn=_release_deferred_rej_res,
+                                        _acc_box=_traj_accepted_mpnn_box,
+                                        _pool_staged=_traj_pool_staged,
+                                        _pool_active=_mol1_pool_active,
+                                        _pass_lim=_local_pass_lim,
+                                        _tel_ref=_traj_tel,
+                                    ):
+                                        try:
+                                            _cur_local = (
+                                                len(_pool_staged)
+                                                if _pool_active
+                                                else _acc_box[0]
+                                            )
+                                            if (
+                                                _cur_local < _pass_lim
+                                                and _effective_design_slot_count() < _final_designs_lim
+                                            ):
+                                                _log_rejected_mpnn(_n, _s, _f)
+                                                if _tel_ref is not None:
+                                                    _tel_ref.counts["n_mpnn_rejected"] += 1
+                                        finally:
+                                            _rel_fn()
+
+                                    _tmol_drain_slot.append_deferred_reject(
+                                        _flush_deferred_rej_and_release,
+                                        abort_callback=_release_deferred_rej_res,
+                                    )
+                                    _traj_reserved_seqs.discard(_seq_str)
+                                else:
+                                    _log_rejected_mpnn(mpnn_design_name, _seq_str, failed_base)
+                                    _release_traj_seq_now(_seq_str)
+                                    if _traj_tel is not None:
+                                        _traj_tel.counts["n_mpnn_rejected"] += 1
+
+                            def _build_passer_dict(_entry, mpnn_complex_statistics, _inline_scope):
+                                def _unrounded_stat_mean(_stats_by_model, _raw_key, _fallback_key):
+                                    _raw_vals = []
+                                    _fb_vals = []
+                                    if isinstance(_stats_by_model, dict):
+                                        for _m_dict in _stats_by_model.values():
+                                            if not isinstance(_m_dict, dict):
+                                                continue
+                                            _rv = _m_dict.get(_raw_key)
+                                            if isinstance(_rv, (int, float)) and not isinstance(_rv, bool) and _math_mpnn.isfinite(float(_rv)):
+                                                _raw_vals.append(float(_rv))
+                                            _fv = _m_dict.get(_fallback_key)
+                                            if isinstance(_fv, (int, float)) and not isinstance(_fv, bool) and _math_mpnn.isfinite(float(_fv)):
+                                                _fb_vals.append(float(_fv))
+                                    if _raw_vals:
+                                        return sum(_raw_vals) / len(_raw_vals)
+                                    if _fb_vals:
+                                        return sum(_fb_vals) / len(_fb_vals)
+                                    return None
+
+                                _iptm_avg = _unrounded_stat_mean(mpnn_complex_statistics, "_raw_i_ptm", "i_pTM")
+                                _ipsae_avg = _unrounded_stat_mean(mpnn_complex_statistics, "_raw_ipSAE", "ipSAE")
+                                if _iptm_avg is None:
+                                    try:
+                                        _iptm_avg = calculate_averages(mpnn_complex_statistics).get("i_pTM")
+                                    except Exception:
+                                        _iptm_avg = None
+                                if _ipsae_avg is None:
+                                    try:
+                                        _ipsae_avg = calculate_averages(mpnn_complex_statistics).get("ipSAE")
+                                    except Exception:
+                                        _ipsae_avg = None
+
+                                _traj_uncommitted_screened[_entry["name"]] = _entry["seq"]
+                                return {
+                                    "ordinal": _entry["ordinal"],
+                                    "src_idx": _entry["src_idx"],
+                                    "name": _entry["name"],
+                                    "seq": _entry["seq"],
+                                    "score": _entry["score"],
+                                    "seqid": _entry["seqid"],
+                                    "start_time": _entry["start_time"],
+                                    "complex_stats": mpnn_complex_statistics,
+                                    "iptm_avg": _iptm_avg,
+                                    "ipsae_avg": _ipsae_avg,
+                                    "inline_scope": _inline_scope,
+                                }
+
                             def _screen_mpnn_candidates():
-                                global mpnn_n, _active_unadopted_tmol_scope
+                                global _active_unadopted_tmol_scope, complex_prediction_model, binder_prediction_model
+                                _pbc_base_kwargs = {"seed": int(seed), "use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
+                                if _mpnn_relax_backend is not None:
+                                    _pbc_base_kwargs["relax_backend"] = _mpnn_relax_backend
+                                if _traj_tel is not None:
+                                    _pbc_base_kwargs["telemetry"] = _traj_tel
+
+                                if _val_complex_bs > 1:
+                                    _metal_pbc_extra = {}
+                                    try:
+                                        if "val_backend" in _inspect_mpnn.signature(_metal_pbc_batch_fn).parameters:
+                                            _metal_pbc_extra["val_backend"] = "metal"
+                                    except Exception:
+                                        pass
+                                    _mpnn_cursor = 0
+                                    _total_mpnn = len(mpnn_sequences)
+                                    while _mpnn_cursor < _total_mpnn:
+                                        if not _screen_all_first:
+                                            if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                                _dr_ok, _dr_res = _tmol_drain_slot.drain_if_ready(run_traj_finalizer=False)
+                                                if _dr_ok:
+                                                    _apply_tmol_drain_result(_dr_res)
+                                            if (
+                                                _local_pass_count() >= _local_pass_lim
+                                                or _effective_design_slot_count() >= _final_designs_lim
+                                            ):
+                                                return
+                                        _wave_entries = []
+                                        while _mpnn_cursor < _total_mpnn and len(_wave_entries) < _val_complex_bs:
+                                            _w_idx = _mpnn_cursor
+                                            _mpnn_cursor += 1
+                                            _prepared = _prepare_screen_candidate(_w_idx, mpnn_sequences[_w_idx])
+                                            if _prepared is not None:
+                                                _wave_entries.append(_prepared)
+                                        if not _wave_entries:
+                                            continue
+                                        _wave_results = _metal_pbc_batch_fn(
+                                            complex_prediction_model,
+                                            [{"seq": e["seq"], "name": e["name"]} for e in _wave_entries],
+                                            target_settings["starting_pdb"],
+                                            target_settings["chains"],
+                                            length,
+                                            trajectory_pdb,
+                                            prediction_models,
+                                            prediction_settings,
+                                            filters,
+                                            design_paths,
+                                            failure_csv,
+                                            run_relax=False,
+                                            batch_size=_val_complex_bs,
+                                            **_metal_pbc_extra,
+                                            **_pbc_base_kwargs,
+                                        )
+                                        _wave_passers = []
+                                        for _w_entry, (_w_stats, _w_passed, _w_details) in zip(_wave_entries, _wave_results):
+                                            if _w_passed:
+                                                _wave_passers.append(_build_passer_dict(_w_entry, _w_stats, None))
+                                        if _wave_passers and not _screen_all_first:
+                                            _pending_mono_passers.clear()
+                                            _pending_mono_passers.extend(_wave_passers)
+                                        _wave_emitted_names = set()
+                                        try:
+                                            for _w_entry, (_w_stats, _w_passed, _w_details) in zip(_wave_entries, _wave_results):
+                                                if not _w_passed:
+                                                    _handle_screen_rejection(_w_entry, _w_details)
+                                                    if (not _screen_all_first) and (
+                                                        _local_pass_count() >= _local_pass_lim
+                                                        or _effective_design_slot_count() >= _final_designs_lim
+                                                    ):
+                                                        return
+                                                    continue
+                                                _pass_rec = next(p for p in _wave_passers if p["name"] == _w_entry["name"])
+                                                _wave_emitted_names.add(_pass_rec["name"])
+                                                yield _pass_rec
+                                        finally:
+                                            if not _screen_all_first:
+                                                for _p in _wave_passers:
+                                                    if _p["name"] not in _wave_emitted_names:
+                                                        _traj_uncommitted_screened.pop(_p["name"], None)
+                                                        _cleanup_surplus_candidate_files(_p["name"], include_relaxed_and_monomer=True)
+                                                        _release_traj_seq_now(_p["seq"])
+                                    return
+
+                                if _batch_complex_active:
+                                    _reserved_batch = [
+                                        _rec
+                                        for _mpnn_idx, mpnn_sequence in enumerate(mpnn_sequences)
+                                        if (_rec := _prepare_screen_candidate(_mpnn_idx, mpnn_sequence)) is not None
+                                    ]
+                                    if not _reserved_batch:
+                                        return
+                                    _pbc_b_kwargs = {
+                                        **_pbc_base_kwargs,
+                                        "run_relax": False,
+                                        "max_batch_cap": _complex_batch_cap,
+                                    }
+                                    _cplx_batch_out = _cuda_pbc_batch_fn(
+                                        complex_prediction_model,
+                                        [(r["seq"], r["name"]) for r in _reserved_batch],
+                                        target_settings["starting_pdb"],
+                                        target_settings["chains"],
+                                        length,
+                                        trajectory_pdb,
+                                        prediction_models,
+                                        prediction_settings,
+                                        filters,
+                                        design_paths,
+                                        failure_csv,
+                                        **_pbc_b_kwargs,
+                                    )
+                                    for _rec_b, (mpnn_complex_statistics, pass_af2_filters, early_filter_details) in zip(
+                                        _reserved_batch, _cplx_batch_out
+                                    ):
+                                        if not pass_af2_filters:
+                                            _handle_screen_rejection(_rec_b, early_filter_details)
+                                            continue
+                                        yield _build_passer_dict(_rec_b, mpnn_complex_statistics, None)
+                                    return
+
                                 for _mpnn_idx, mpnn_sequence in enumerate(mpnn_sequences):
                                     if not _screen_all_first:
                                         if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
@@ -3652,60 +4712,50 @@ try:
                                         ):
                                             return
 
-                                    _seq_str = mpnn_sequence["seq"]
-                                    if _cs_mod is not None:
-                                        if not _cs_mod.locked_reserve_mpnn_sequence(
-                                            target_settings["design_path"],
-                                            mpnn_csv,
-                                            _seq_str,
-                                            invocation_id=_invocation_id,
-                                            claim_id=active_claim_id,
-                                            rejected_csv=rejected_mpnn_full_stats_csv,
-                                        ):
-                                            continue
-                                        _traj_reserved_seqs.add(_seq_str)
-
-                                    _cand_ordinal = int(mpnn_n)
-                                    mpnn_n += 1
-                                    mpnn_time = time.time()
-                                    mpnn_design_name = design_name + "_mpnn" + str(_cand_ordinal)
-                                    mpnn_score = round(mpnn_sequence['score'], 2)
-                                    mpnn_seqid = round(mpnn_sequence['seqid'], 2)
-
-                                    if advanced_settings["save_mpnn_fasta"] is True:
-                                        save_fasta(mpnn_design_name, _seq_str, design_paths)
-
-                                    # Remove stale partial PDBs ONCE before screening (never again before relax).
-                                    for model_num in prediction_models:
-                                        for stale_dir_key in ("MPNN", "MPNN/Relaxed", "MPNN/Binder"):
-                                            stale_dir = design_paths.get(stale_dir_key)
-                                            if stale_dir:
-                                                stale_pdb = os.path.join(stale_dir, f"{mpnn_design_name}_model{model_num+1}.pdb")
-                                                try:
-                                                    os.remove(stale_pdb)
-                                                except FileNotFoundError:
-                                                    pass
-
-                                    if _traj_tel is not None:
-                                        _traj_tel.counts["n_mpnn_attempted"] += 1
-                                    _pbc_kwargs = {"seed": int(seed), "use_pyrosetta": use_pyrosetta, "backend": scoring_backend}
-                                    if _mpnn_relax_backend is not None:
-                                        _pbc_kwargs["relax_backend"] = _mpnn_relax_backend
-                                    if _traj_tel is not None:
-                                        _pbc_kwargs["telemetry"] = _traj_tel
+                                    _entry = _prepare_screen_candidate(_mpnn_idx, mpnn_sequence)
+                                    if _entry is None:
+                                        continue
+                                    _seq_str = _entry["seq"]
+                                    mpnn_design_name = _entry["name"]
+                                    _pbc_kwargs = dict(_pbc_base_kwargs)
 
                                     _inline_scope = None
                                     if _use_extracted_relax:
                                         _pbc_kwargs["run_relax"] = False
-                                        mpnn_complex_statistics, pass_af2_filters, early_filter_details = predict_binder_complex(
-                                            complex_prediction_model,
-                                            _seq_str, mpnn_design_name,
-                                            target_settings["starting_pdb"], target_settings["chains"],
-                                            length, trajectory_pdb, prediction_models, prediction_settings,
-                                            filters, design_paths, failure_csv, **_pbc_kwargs
-                                        )
+                                        def _run_serial_pbc():
+                                            global complex_prediction_model
+                                            if complex_prediction_model is None:
+                                                complex_prediction_model = _acquire_complex_prediction_model()
+                                            return predict_binder_complex(
+                                                complex_prediction_model,
+                                                _seq_str, mpnn_design_name,
+                                                target_settings["starting_pdb"], target_settings["chains"],
+                                                length, trajectory_pdb, prediction_models, prediction_settings,
+                                                filters, design_paths, failure_csv, **_pbc_kwargs
+                                            )
+                                        if _rl_mod is not None and hasattr(_rl_mod, "run_with_cuda_oom_recovery"):
+                                            def _pbc_oom_tier1():
+                                                if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
+                                                    _apply_tmol_drain_result(_tmol_drain_slot.drain(run_traj_finalizer=False))
+                                            def _pbc_oom_tier2():
+                                                global complex_prediction_model, binder_prediction_model
+                                                complex_prediction_model = None
+                                                binder_prediction_model = None
+                                                _pbc_oom_tier1()
+                                            mpnn_complex_statistics, pass_af2_filters, early_filter_details = _rl_mod.run_with_cuda_oom_recovery(
+                                                _run_serial_pbc,
+                                                stage=f"val_complex(L={length})",
+                                                on_tier1=_pbc_oom_tier1,
+                                                on_tier2=_pbc_oom_tier2,
+                                                bg_compiler=_bg_compiler,
+                                                runtimes=(trajectory_runtime, validation_runtime),
+                                            )
+                                        else:
+                                            mpnn_complex_statistics, pass_af2_filters, early_filter_details = _run_serial_pbc()
                                     else:
                                         # Legacy test-double compatibility path (predict_binder_complex runs relax inline).
+                                        if complex_prediction_model is None:
+                                            complex_prediction_model = _acquire_complex_prediction_model()
                                         _inline_scope = _make_async_relax_scope()
                                         _active_unadopted_tmol_scope = _inline_scope
                                         if _inline_scope is not None:
@@ -3740,74 +4790,7 @@ try:
                                         if _inline_scope is not None:
                                             _inline_scope.cleanup()
                                             _active_unadopted_tmol_scope = None
-                                        print(f"Base AF2 filters not passed for {mpnn_design_name}, skipping full interface scoring.")
-                                        failed_base = set()
-                                        for key in (early_filter_details or {}).keys():
-                                            if key.startswith("Average_") and len(key) > len("Average_"):
-                                                failed_base.add(key[len("Average_"):])
-                                            else:
-                                                parts = key.split('_')
-                                                failed_base.add('_'.join(parts[1:]) if (len(parts) > 1 and parts[0].isdigit()) else key)
-                                        if (not _screen_all_first) and _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
-                                            _dr_ok, _dr_res = _tmol_drain_slot.drain_if_ready(run_traj_finalizer=False)
-                                            if _dr_ok:
-                                                _apply_tmol_drain_result(_dr_res)
-                                        if (not _screen_all_first) and _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
-                                            _defer_rej_owns_res = bool(_seq_str in _traj_reserved_seqs and _cs_mod is not None)
-                                            _rej_res_released = [False]
-
-                                            def _release_deferred_rej_res(
-                                                _owns=_defer_rej_owns_res,
-                                                _rel=_rej_res_released,
-                                                _s=_seq_str,
-                                                _cid=active_claim_id,
-                                            ):
-                                                if _owns and not _rel[0] and _cs_mod is not None:
-                                                    _rel[0] = True
-                                                    _cs_mod.locked_release_mpnn_sequence(
-                                                        target_settings["design_path"],
-                                                        _s,
-                                                        invocation_id=_invocation_id,
-                                                        claim_id=_cid,
-                                                    )
-
-                                            def _flush_deferred_rej_and_release(
-                                                _n=mpnn_design_name,
-                                                _s=_seq_str,
-                                                _f=set(failed_base),
-                                                _rel_fn=_release_deferred_rej_res,
-                                                _acc_box=_traj_accepted_mpnn_box,
-                                                _pool_staged=_traj_pool_staged,
-                                                _pool_active=_mol1_pool_active,
-                                                _pass_lim=_local_pass_lim,
-                                                _tel_ref=_traj_tel,
-                                            ):
-                                                try:
-                                                    _cur_local = (
-                                                        len(_pool_staged)
-                                                        if _pool_active
-                                                        else _acc_box[0]
-                                                    )
-                                                    if (
-                                                        _cur_local < _pass_lim
-                                                        and _effective_design_slot_count() < _final_designs_lim
-                                                    ):
-                                                        _log_rejected_mpnn(_n, _s, _f)
-                                                        if _tel_ref is not None:
-                                                            _tel_ref.counts["n_mpnn_rejected"] += 1
-                                                finally:
-                                                    _rel_fn()
-
-                                            _tmol_drain_slot.append_deferred_reject(
-                                                _flush_deferred_rej_and_release,
-                                                abort_callback=_release_deferred_rej_res,
-                                            )
-                                            _traj_reserved_seqs.discard(_seq_str)
-                                        else:
-                                            _log_rejected_mpnn(mpnn_design_name, _seq_str, failed_base)
-                                            _release_traj_seq_now(_seq_str)
-                                            if _traj_tel is not None:
-                                                _traj_tel.counts["n_mpnn_rejected"] += 1
+                                        _handle_screen_rejection(_entry, early_filter_details)
                                         if (not _screen_all_first) and (
                                             _local_pass_count() >= _local_pass_lim
                                             or _effective_design_slot_count() >= _final_designs_lim
@@ -3815,52 +4798,7 @@ try:
                                             return
                                         continue
 
-                                    def _unrounded_stat_mean(_stats_by_model, _raw_key, _fallback_key):
-                                        _raw_vals = []
-                                        _fb_vals = []
-                                        if isinstance(_stats_by_model, dict):
-                                            for _m_dict in _stats_by_model.values():
-                                                if not isinstance(_m_dict, dict):
-                                                    continue
-                                                _rv = _m_dict.get(_raw_key)
-                                                if isinstance(_rv, (int, float)) and not isinstance(_rv, bool) and _math_mpnn.isfinite(float(_rv)):
-                                                    _raw_vals.append(float(_rv))
-                                                _fv = _m_dict.get(_fallback_key)
-                                                if isinstance(_fv, (int, float)) and not isinstance(_fv, bool) and _math_mpnn.isfinite(float(_fv)):
-                                                    _fb_vals.append(float(_fv))
-                                        if _raw_vals:
-                                            return sum(_raw_vals) / len(_raw_vals)
-                                        if _fb_vals:
-                                            return sum(_fb_vals) / len(_fb_vals)
-                                        return None
-
-                                    _iptm_avg = _unrounded_stat_mean(mpnn_complex_statistics, "_raw_i_ptm", "i_pTM")
-                                    _ipsae_avg = _unrounded_stat_mean(mpnn_complex_statistics, "_raw_ipSAE", "ipSAE")
-                                    if _iptm_avg is None:
-                                        try:
-                                            _iptm_avg = calculate_averages(mpnn_complex_statistics).get("i_pTM")
-                                        except Exception:
-                                            _iptm_avg = None
-                                    if _ipsae_avg is None:
-                                        try:
-                                            _ipsae_avg = calculate_averages(mpnn_complex_statistics).get("ipSAE")
-                                        except Exception:
-                                            _ipsae_avg = None
-
-                                    _traj_uncommitted_screened[mpnn_design_name] = _seq_str
-                                    yield {
-                                        "ordinal": _cand_ordinal,
-                                        "src_idx": _mpnn_idx,
-                                        "name": mpnn_design_name,
-                                        "seq": _seq_str,
-                                        "score": mpnn_score,
-                                        "seqid": mpnn_seqid,
-                                        "start_time": mpnn_time,
-                                        "complex_stats": mpnn_complex_statistics,
-                                        "iptm_avg": _iptm_avg,
-                                        "ipsae_avg": _ipsae_avg,
-                                        "inline_scope": _inline_scope,
-                                    }
+                                    yield _build_passer_dict(_entry, mpnn_complex_statistics, _inline_scope)
 
                             try:
                                 _screen_iter = _screen_mpnn_candidates()
@@ -3882,8 +4820,73 @@ try:
 
                                     _ranked_passers_list.sort(key=_af2_sort_key)
                                     _dispatch_candidates = _ranked_passers_list
+                                elif _mol1_pool_active and _use_extracted_relax and (_batch_monomer_active or _batch_complex_active):
+                                    # --mol1-pool all with CUDA batched validation active: collect complex
+                                    # passers in exact stock ordinal order (zero AF2 proxy bias) so monomer
+                                    # validation batches across all complex-passing candidates.
+                                    _ranked_passers_list = list(_screen_iter)
+                                    _dispatch_candidates = _ranked_passers_list
                                 else:
                                     _dispatch_candidates = _screen_iter
+
+                                def _resolve_phase0_binder_alone(_bpm, _cand_cur, _disp_idx_cur):
+                                    _cname = _cand_cur["name"]
+                                    if _cname in _precomputed_monomers:
+                                        _cached_bs, _cached_ba = _precomputed_monomers.pop(_cname)
+                                        _pending_mono_passers[:] = [
+                                            _p for _p in _pending_mono_passers if _p["name"] != _cname
+                                        ]
+                                        return _bpm, _cached_bs, _cached_ba
+                                    if _ranked_passers_list is not None and _batch_monomer_active:
+                                        _pend_n = (
+                                            int(getattr(_tmol_drain_slot, "pending_count", 0))
+                                            if (_tmol_drain_slot is not None and _tmol_drain_slot.has_pending)
+                                            else 0
+                                        )
+                                        _rem_loc = max(1, _local_pass_lim - _local_pass_count() - _pend_n)
+                                        _rem_glob = (
+                                            _rem_loc
+                                            if _mol1_pool_active
+                                            else max(1, _final_designs_lim - _effective_design_slot_count() - _pend_n)
+                                        )
+                                        _wave_lim = min(_rem_loc, _rem_glob, _mono_batch_width)
+                                        if _wave_lim >= 2:
+                                            _wave_cands = []
+                                            for _wc in _ranked_passers_list[_disp_idx_cur:]:
+                                                if _wc["name"] not in _precomputed_monomers:
+                                                    _wave_cands.append(_wc)
+                                                    if len(_wave_cands) >= _wave_lim:
+                                                        break
+                                            if len(_wave_cands) >= 2:
+                                                _bpm, _wave_res = _run_phase0_binder_alone_batch(_bpm, _wave_cands)
+                                                _precomputed_monomers.update(_wave_res)
+                                                _cached_bs, _cached_ba = _precomputed_monomers.pop(_cname)
+                                                return _bpm, _cached_bs, _cached_ba
+                                    _mono_candidates_here = (
+                                        [
+                                            {"seq": _p["seq"], "name": _p["name"]}
+                                            for _p in _ranked_passers_list[_disp_idx_cur:]
+                                            if _p["name"] not in _precomputed_monomers
+                                        ]
+                                        if _ranked_passers_list is not None
+                                        else [
+                                            {"seq": _p["seq"], "name": _p["name"]}
+                                            for _p in _pending_mono_passers
+                                            if _p["name"] not in _precomputed_monomers
+                                        ]
+                                    )
+                                    if not _mono_candidates_here or _mono_candidates_here[0]["name"] != _cname:
+                                        _mono_candidates_here = None
+                                    _bpm, _b_stats_val, _b_avgs_val = _run_phase0_binder_alone(
+                                        _bpm,
+                                        _cand_cur["seq"],
+                                        _cname,
+                                        _batch_candidates=_mono_candidates_here,
+                                    )
+                                    _pending_mono_passers[:] = [
+                                        _p for _p in _pending_mono_passers if _p["name"] != _cname
+                                    ]
+                                    return _bpm, _b_stats_val, _b_avgs_val
 
                                 _wide_pyro_batch = bool(
                                     _use_async_pyro
@@ -3975,8 +4978,8 @@ try:
 
                                         if _async_tmol_job is not None:
                                             try:
-                                                binder_prediction_model, _b_stats_val, _b_avgs_val = _run_phase0_binder_alone(
-                                                    binder_prediction_model, _cand_seq, mpnn_design_name
+                                                binder_prediction_model, _b_stats_val, _b_avgs_val = _resolve_phase0_binder_alone(
+                                                    binder_prediction_model, _cand, _disp_idx
                                                 )
                                                 _b_stats_box[0] = _b_stats_val
                                                 _b_avgs_box[0] = _b_avgs_val
@@ -4250,8 +5253,8 @@ try:
                                             _scope_adopted = True
                                             _active_unadopted_tmol_scope = None
                                             if isinstance(_phase1_res, dict) and _phase1_res.get("needs_phase0"):
-                                                binder_prediction_model, _b_stats_val, _b_avgs_val = _run_phase0_binder_alone(
-                                                    binder_prediction_model, _cand_seq, mpnn_design_name
+                                                binder_prediction_model, _b_stats_val, _b_avgs_val = _resolve_phase0_binder_alone(
+                                                    binder_prediction_model, _cand, _disp_idx
                                                 )
                                                 _b_stats_box[0] = _b_stats_val
                                                 _b_avgs_box[0] = _b_avgs_val
@@ -4292,17 +5295,23 @@ try:
                                 if _ranked_passers_list is not None and _stopped_before_idx is not None:
                                     for _rem_cand in _ranked_passers_list[_stopped_before_idx:]:
                                         _traj_uncommitted_screened.pop(_rem_cand["name"], None)
-                                        _cleanup_surplus_candidate_files(_rem_cand["name"], include_relaxed_and_monomer=False)
+                                        _had_pre_mono = _precomputed_monomers.pop(_rem_cand["name"], None) is not None
+                                        _cleanup_surplus_candidate_files(_rem_cand["name"], include_relaxed_and_monomer=_had_pre_mono)
                                         _release_traj_seq_now(_rem_cand["seq"])
                                         if _traj_tel is not None:
                                             _traj_tel.counts["n_mpnn_skipped_cap"] = (
                                                 _traj_tel.counts.get("n_mpnn_skipped_cap", 0) + 1
                                             )
                             finally:
+                                _pending_mono_passers.clear()
                                 for _leftover_name, _leftover_seq_s in list(_traj_uncommitted_screened.items()):
                                     _traj_uncommitted_screened.pop(_leftover_name, None)
-                                    _cleanup_surplus_candidate_files(_leftover_name, include_relaxed_and_monomer=False)
+                                    _had_pre_mono = _precomputed_monomers.pop(_leftover_name, None) is not None
+                                    _cleanup_surplus_candidate_files(_leftover_name, include_relaxed_and_monomer=_had_pre_mono)
                                     _release_traj_seq_now(_leftover_seq_s)
+                                for _leftover_mono_name in list(_precomputed_monomers.keys()):
+                                    _precomputed_monomers.pop(_leftover_mono_name, None)
+                                    _cleanup_surplus_candidate_files(_leftover_mono_name, include_relaxed_and_monomer=True)
                                 for _leftover_seq in list(_traj_reserved_seqs):
                                     _release_traj_seq_now(_leftover_seq)
 
@@ -4340,6 +5349,7 @@ try:
                                 )
                                 _can_handoff_cross = (
                                     not _tmol_drain_slot.is_ready()
+                                    and not _metal_batched_design_queue
                                     and _can_overlap_cross_trajectory_budget(
                                         pending_candidates=_handoff_eff_pend
                                     )
@@ -4659,6 +5669,10 @@ try:
     if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
         _apply_tmol_drain_result(_tmol_drain_slot.drain())
 except BaseException as _loop_exc:
+    if isinstance(_loop_exc, KeyboardInterrupt) or (
+        isinstance(_loop_exc, SystemExit) and _loop_exc.code == 143
+    ):
+        _bg_wait_on_close = False
     if _tmol_drain_slot is not None and _tmol_drain_slot.has_pending:
         if isinstance(_loop_exc, Exception) and _tmol_drain_slot.has_trajectory_finalizer:
             try:
@@ -4684,6 +5698,23 @@ except BaseException as _loop_exc:
             pass
     raise
 finally:
+    _discard_metal_batched_design_queue()
+    _wave_stage_dir_fin = (
+        os.path.join(design_paths["Trajectory"], ".metal_wave_stage")
+        if isinstance(design_paths, dict) and design_paths.get("Trajectory")
+        else None
+    )
+    if _wave_stage_dir_fin and os.path.isdir(_wave_stage_dir_fin):
+        try:
+            os.rmdir(_wave_stage_dir_fin)
+        except OSError:
+            pass
+    for _mbd_eng in _metal_batched_design_engines.values():
+        try:
+            _mbd_eng.clear_cache()
+        except Exception:
+            pass
+    _metal_batched_design_engines.clear()
     _pyro_mod_fin = globals().get("_pyrosetta_async_mod")
     if _pyro_mod_fin is not None and globals().get("_pyrosetta_async_pool") is not None:
         try:
@@ -4692,7 +5723,10 @@ finally:
             pass
     _bg_still_active = False
     if _bg_compiler is not None:
-        _bg_compiler.close(wait=False)
+        try:
+            _bg_compiler.close(wait=_bg_wait_on_close, cancel_queued=True)
+        except TypeError:
+            _bg_compiler.close(wait=_bg_wait_on_close)
         _bg_still_active = bool(
             hasattr(_bg_compiler, "has_active_task") and _bg_compiler.has_active_task()
         )

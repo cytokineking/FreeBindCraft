@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Pure-stdlib XLA_FLAGS preservation helper for ColabDesign imports.
 
@@ -68,27 +68,63 @@ def merge_colabdesign_xla_flags(
     return f"{pre_existing.strip()} {default_flag}"
 
 
+def _strip_gpu_xla_flags(flags: str | None) -> str | None:
+    """Remove GPU-only ``--xla_gpu_*`` flags inherited from mixed shell environments on TPU."""
+    if not flags or not flags.strip():
+        return None
+    kept = []
+    for token in _split_xla_flags(flags):
+        name = token.split("=", 1)[0].lstrip("-").lower()
+        if name.startswith("xla_gpu_") or name.startswith("noxla_gpu_"):
+            continue
+        kept.append(token)
+    return " ".join(kept) if kept else None
+
+
 @contextlib.contextmanager
 def preserve_xla_flags_for_colabdesign(
     environ: MutableMapping[str, str] | None = None,
 ) -> Iterator[str | None]:
     """Snapshot ``XLA_FLAGS`` across a ColabDesign import and restore caller flags afterward.
 
-    On normal exit, restores any caller-supplied flags and appends
+    On normal exit on GPU hosts, restores any caller-supplied flags and appends
     ``--xla_gpu_enable_triton_gemm=false`` only if ``--xla_gpu_enable_triton_gemm``
-    was not already provided by the caller. On exception, restores the exact
-    pre-existing environment state.
+    was not already provided by the caller. On Cloud TPU hosts, strips GPU-only
+    ``--xla_gpu_*`` flags (which can break PJRT/libtpu startup) and preserves all
+    non-GPU caller flags verbatim. On exception, restores the exact pre-existing state.
     """
     env = os.environ if environ is None else environ
     had_key = "XLA_FLAGS" in env
     pre_existing = env.get("XLA_FLAGS")
+    try:
+        import importlib.util as _ilu
+        import sys as _sys
+
+        mod = _sys.modules.get("_bindcraft_tpu_env")
+        if mod is None:
+            tp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tpu_env.py")
+            if os.path.isfile(tp):
+                spec = _ilu.spec_from_file_location("_bindcraft_tpu_env", tp)
+                if spec is not None and spec.loader is not None:
+                    mod = _ilu.module_from_spec(spec)
+                    _sys.modules["_bindcraft_tpu_env"] = mod
+                    spec.loader.exec_module(mod)
+        is_tpu = bool(mod is not None and mod.tpu_requested(env if environ is not None else None))
+    except Exception:
+        is_tpu = False
     succeeded = False
     try:
         yield pre_existing
         succeeded = True
     finally:
-        if succeeded:
+        if succeeded and not is_tpu:
             env["XLA_FLAGS"] = merge_colabdesign_xla_flags(pre_existing)
+        elif succeeded and is_tpu:
+            cleaned = _strip_gpu_xla_flags(pre_existing)
+            if cleaned is not None:
+                env["XLA_FLAGS"] = cleaned
+            else:
+                env.pop("XLA_FLAGS", None)
         elif had_key and pre_existing is not None:
             env["XLA_FLAGS"] = pre_existing
         else:

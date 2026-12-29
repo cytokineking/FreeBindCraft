@@ -116,23 +116,34 @@ if not args.skip_gpu_check:
     report['jit_loss'] = float(loss)
     report['gradient_max_absolute_error'] = float(np.max(np.abs(np.asarray(gradient) - reference_gradient)))
 
+    from functions import ariax_formers_bridge as _afm_bridge
     from functions.cuda_utils import _cuda_compute_capability, cuda_device_info, enable_cuda_fast_kernels
     cuda_info = cuda_device_info()
     enabled_cuda = enable_cuda_fast_kernels()
     report['cuda_device_info'] = cuda_info
     report['enabled_cuda_kernels'] = enabled_cuda
+    report['ariax_formers'] = {
+        'installed': _afm_bridge.is_ariax_formers_installed(),
+        'version': _afm_bridge.ariax_formers_version(),
+        'active': _afm_bridge.is_cuda_ariax_active(),
+        'requested_backend': _afm_bridge.parse_kernel_backend(),
+    }
     cc = _cuda_compute_capability()
     flash_pref = os.environ.get('FREEBINDCRAFT_CUDA_FLASH_ATTN', '1').strip().lower()
+    req_kb = _afm_bridge.parse_kernel_backend()
     if (
         os.environ.get('FREEBINDCRAFT_CUDA_FAST_KERNELS', '1').strip().lower() not in ('0', 'false', 'f', 'no', 'n', 'off')
+        and req_kb != 'off'
         and flash_pref in ('1', 'true', 'yes', 'on', 'auto', 'cueq', 'cuequivariance')
         and cuda_info.get('cueq_ops_version')
         and cc >= (8, 0)
-        and enabled_cuda.get('flash_attn') != 'cueq_tri_attn'
+        and enabled_cuda.get('flash_attn') not in ('ariax_formers', 'cueq_tri_attn')
     ):
         raise RuntimeError(
-            f'cuEquivariance ops {cuda_info["cueq_ops_version"]} is installed on sm_{cc[0]}{cc[1]} '
-            f'but flash_attn selected {enabled_cuda.get("flash_attn")!r} instead of cueq_tri_attn'
+            f'Accelerated CUDA backend unavailable on sm_{cc[0]}{cc[1]} '
+            f'(ariax_formers={cuda_info.get("ariax_formers_version")!r}, '
+            f'cueq_ops={cuda_info["cueq_ops_version"]!r}): '
+            f'flash_attn selected {enabled_cuda.get("flash_attn")!r} instead of ariax_formers or cueq_tri_attn'
         )
 
     system = openmm.System()

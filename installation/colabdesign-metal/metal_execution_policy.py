@@ -29,6 +29,10 @@ EXTRA_MSA_SKIP_MIN_PROCESS_BUDGET_BYTES = EXTRA_MSA_SKIP_MIN_PROCESS_BUDGET_GIB 
 EXTRA_MSA_SKIP_VALIDATION_OVERHEAD_406_GIB = 3.6
 LARGE_N_NAX_MIN_TOTAL_GIB = 128
 LARGE_N_NAX_MIN_TOTAL_BYTES = LARGE_N_NAX_MIN_TOTAL_GIB * _GIB
+LARGE_N_FBC6_DESIGN_MIN_TOTAL_GIB = 36
+LARGE_N_FBC6_DESIGN_MIN_TOTAL_BYTES = LARGE_N_FBC6_DESIGN_MIN_TOTAL_GIB * _GIB
+LARGE_N_FBC6_1280_MIN_TOTAL_GIB = 128
+LARGE_N_FBC6_1280_MIN_TOTAL_BYTES = LARGE_N_FBC6_1280_MIN_TOTAL_GIB * _GIB
 
 # Piecewise linear-in-N^2 Flash design anchors for N <= 406 (GiB at BF16, H=4).
 _FLASH_DESIGN_ANCHORS = (
@@ -36,6 +40,30 @@ _FLASH_DESIGN_ANCHORS = (
     (146, 8.4),
     (256, 14.5),
     (406, 22.0),
+)
+
+# Piecewise linear-in-N^2 fbc6+ (caps & 0x40, O(N^2) dBias) BF16 H=4 design anchors (GiB).
+# M5 Max verified ri_phys_footprint peaks: 640: 23.8, 768: 27.5, 896: 36.5, 1024: 38.5, 1280: 61.0 GiB.
+# Uses >= 1.20x safety margin (integer GiB ceiling) above each measured peak.
+_FLASH_DESIGN_ANCHORS_FBC6 = (
+    (0, 5.0),
+    (146, 8.4),
+    (256, 14.5),
+    (406, 22.0),
+    (640, 29.0),
+    (768, 33.0),
+    (896, 44.0),
+    (1024, 47.0),
+    (1280, 74.0),
+)
+
+# Piecewise linear-in-N^2 fbc6+ forward-only validation anchors (GiB at BF16, H=4).
+# M5 Max verified peaks: 640: 8.8, 1024: 10.9, 1280: 12.8 GiB (>= 1.20x margin, monotonic with N=406).
+_FLASH_VAL_ANCHORS_FBC6 = (
+    (406, 11.5),
+    (640, 11.5),
+    (1024, 13.5),
+    (1280, 16.0),
 )
 
 
@@ -66,6 +94,10 @@ def resolve_metal_flash_selection(caps, env=None, *, flash_disabled_override=Non
     has_nax = (c & 0x12) == 0x12
     has_r2_nax = (c & 0x1A) == 0x1A
     has_sg = (c & 0x30) == 0x30
+    o2_dbias = (c & 0x40) != 0
+    native_batched_ffi = (c & 0x80) != 0
+    super_kernels = (c & 0x100) != 0
+    wave5_kernels = (c & 0x200) != 0
 
     # Native C++ ForceSimdgroupFlash() checks literal getenv(...) == "1" only.
     force_sg = environ.get('METALJAX_FORCE_SIMDGROUP_FLASH') == '1'
@@ -133,18 +165,29 @@ def resolve_metal_flash_selection(caps, env=None, *, flash_disabled_override=Non
         'r2_qkvg_eligible': r2_qkvg_eligible,
         'support_d16': support_d16,
         'nax_qualified': nax_qualified,
+        'o2_dbias': o2_dbias,
+        'native_batched_ffi': native_batched_ffi,
+        'super_kernels': super_kernels,
+        'wave5_kernels': wave5_kernels,
     }
+
+
+def _interpolate_anchors_n2(total_residues, anchors):
+    """Piecewise linear-in-N^2 interpolation across calibrated (N, GiB) anchors."""
+    n = max(0, int(total_residues))
+    n2 = float(n * n)
+    if n <= anchors[0][0]:
+        return anchors[0][1]
+    for (n0, y0), (n1, y1) in zip(anchors, anchors[1:]):
+        if n <= n1:
+            t = (n2 - float(n0 * n0)) / float(n1 * n1 - n0 * n0)
+            return y0 + t * (y1 - y0)
+    return anchors[-1][1]
 
 
 def _interpolate_flash_design_gib(total_residues):
     """Piecewise linear-in-N^2 interpolation across calibrated N <= 406 Flash anchors."""
-    n = max(0, int(total_residues))
-    n2 = float(n * n)
-    for (n0, y0), (n1, y1) in zip(_FLASH_DESIGN_ANCHORS, _FLASH_DESIGN_ANCHORS[1:]):
-        if n <= n1:
-            t = (n2 - float(n0 * n0)) / float(n1 * n1 - n0 * n0)
-            return y0 + t * (y1 - y0)
-    return _FLASH_DESIGN_ANCHORS[-1][1]
+    return _interpolate_anchors_n2(total_residues, _FLASH_DESIGN_ANCHORS)
 
 
 def _nax_large_n_design_gib(total_residues):
@@ -155,15 +198,20 @@ def _nax_large_n_design_gib(total_residues):
 
 def _is_nax_large_n_qualified(*, flash_attention, nax_qualified, element_bytes,
                               num_heads, rematerialization=True, recycle_mode='last',
-                              total_bytes=None, co_tenants=1):
-    """Return True iff the workload qualifies for the M5 NAX 406 < N <= 1024 quadratic curve.
+                              total_bytes=None, co_tenants=1, o2_dbias=False,
+                              total_residues=None):
+    """Return True iff the workload qualifies for the calibrated M5 NAX large-N curve.
 
-    Strictly scoped to the physically measured envelope:
+    Legacy fbc5 (``o2_dbias=False``):
       - verified NAX Flash Attention (`flash_attention` and `nax_qualified`)
       - BF16/FP16 (`element_bytes <= 2`) and `num_heads == 4`
       - `rematerialization=True` and `recycle_mode == 'last'`
-      - 128 GiB+ unified memory (`total_bytes is not None and total_bytes >= 128 GiB`)
+      - 128 GiB+ unified memory (`total_bytes >= 128 GiB`), N <= 1024
       - solo worker (`co_tenants == 1`)
+
+    fbc6+ O(N^2) dBias (``o2_dbias=True``):
+      - same kernel/dtype/remat/recycle/solo invariants
+      - 36 GiB+ unified memory for N <= 1024; 128 GiB+ unified memory for 1024 < N <= 1280
     """
     if not (flash_attention and nax_qualified):
         return False
@@ -175,7 +223,14 @@ def _is_nax_large_n_qualified(*, flash_attention, nax_qualified, element_bytes,
         return False
     if total_bytes is None:
         return False
-    return int(total_bytes) >= LARGE_N_NAX_MIN_TOTAL_BYTES
+    tb = int(total_bytes)
+    if bool(o2_dbias):
+        if total_residues is not None and int(total_residues) > 1024:
+            return int(total_residues) <= 1280 and tb >= LARGE_N_FBC6_1280_MIN_TOTAL_BYTES
+        return tb >= LARGE_N_FBC6_DESIGN_MIN_TOTAL_BYTES
+    if total_residues is not None and int(total_residues) > 1024:
+        return False
+    return tb >= LARGE_N_NAX_MIN_TOTAL_BYTES
 
 
 def estimate_extra_msa_skip_validation_overhead_bytes(total_residues, element_bytes=2, num_heads=4):
@@ -195,7 +250,7 @@ def estimate_extra_msa_skip_validation_overhead_bytes(total_residues, element_by
 def estimate_metal_design_working_set_bytes(total_residues, num_heads=4, element_bytes=2, *,
                                             flash_attention=False, nax_qualified=False,
                                             rematerialization=True, recycle_mode='last',
-                                            total_bytes=None, co_tenants=1):
+                                            total_bytes=None, co_tenants=1, o2_dbias=False):
     """Single canonical owner for Metal design working-set estimates (bytes).
 
     Shared directly by both installed `metal_execution_policy.py` and the
@@ -212,7 +267,9 @@ def estimate_metal_design_working_set_bytes(total_residues, num_heads=4, element
     if total_residues <= 406:
         base_gib = _interpolate_flash_design_gib(total_residues)
         return int((5.0 + (base_gib - 5.0) * dtype_heads) * _GIB)
-    if total_residues <= 1024 and _is_nax_large_n_qualified(
+    o2_active = bool(o2_dbias)
+    max_n = 1280 if o2_active else 1024
+    if total_residues <= max_n and _is_nax_large_n_qualified(
         flash_attention=True,
         nax_qualified=nax_qualified,
         element_bytes=element_bytes,
@@ -221,7 +278,11 @@ def estimate_metal_design_working_set_bytes(total_residues, num_heads=4, element
         recycle_mode=recycle_mode,
         total_bytes=total_bytes,
         co_tenants=co_tenants,
+        o2_dbias=o2_active,
+        total_residues=total_residues,
     ):
+        if o2_active:
+            return int(_interpolate_anchors_n2(total_residues, _FLASH_DESIGN_ANCHORS_FBC6) * _GIB)
         return int(_nax_large_n_design_gib(total_residues) * _GIB)
     return cubic_bytes
 
@@ -230,14 +291,15 @@ def estimate_metal_validation_working_set_bytes(total_residues, num_heads=4, ele
                                                 flash_attention=False, extra_msa_skip=False,
                                                 nax_qualified=False, rematerialization=True,
                                                 recycle_mode='last', total_bytes=None,
-                                                co_tenants=1):
+                                                co_tenants=1, o2_dbias=False):
     """Estimate forward-only Metal validation working set in bytes.
 
     Calibrated against M5 Max BF16 complex validation at N=146 (4.53 GiB phys)
     and N=406 (9.84 GiB phys without extra_msa_skip; 13.27 GiB phys with
-    extra_msa_skip). Above 406 on qualified solo 128 GiB+ M5 NAX (<= 1024),
-    stays conservative at max(D_nax(N), V_quad_with_skip(N)) until direct
-    N=1024 validation is qualified.
+    extra_msa_skip). On legacy fbc5 (``o2_dbias=False``), stays conservative at
+    max(D_nax(N), V_quad(N)) for 406 < N <= 1024 on 128 GiB+ solo M5 NAX.
+    On fbc6+ (``o2_dbias=True``), interpolates verified M5 Max validation peaks
+    (640: 8.8 GiB, 1024: 10.9 GiB, 1280: 12.8 GiB) with >= 1.20x margin.
     """
     total_residues, num_heads, element_bytes = map(int, (total_residues, num_heads, element_bytes))
     if min(total_residues, num_heads, element_bytes) <= 0:
@@ -251,7 +313,9 @@ def estimate_metal_validation_working_set_bytes(total_residues, num_heads=4, ele
     v_quad_bytes = int((3.5 + (3.5 * min(r, 1.0) + 4.5 * (r ** 2)) * dtype_heads + skip_gib) * _GIB)
     if total_residues <= 406:
         return v_quad_bytes
-    if total_residues <= 1024 and _is_nax_large_n_qualified(
+    o2_active = bool(o2_dbias)
+    max_n = 1280 if o2_active else 1024
+    if total_residues <= max_n and _is_nax_large_n_qualified(
         flash_attention=True,
         nax_qualified=nax_qualified,
         element_bytes=element_bytes,
@@ -260,7 +324,12 @@ def estimate_metal_validation_working_set_bytes(total_residues, num_heads=4, ele
         recycle_mode=recycle_mode,
         total_bytes=total_bytes,
         co_tenants=co_tenants,
+        o2_dbias=o2_active,
+        total_residues=total_residues,
     ):
+        if o2_active:
+            base_val_gib = _interpolate_anchors_n2(total_residues, _FLASH_VAL_ANCHORS_FBC6)
+            return int((base_val_gib + skip_gib) * _GIB)
         d_nax_bytes = int(_nax_large_n_design_gib(total_residues) * _GIB)
         if extra_msa_skip:
             # Unmeasured large-N validation with extra_msa_skip enabled stays conservative
@@ -426,7 +495,7 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
                         recycle_mode='last', model_kind=None,
                         flash_attention=False, extra_msa_skip=False,
                         validation_only=False, nax_qualified=False,
-                        co_tenants=1):
+                        co_tenants=1, o2_dbias=False):
     """Estimate incremental headroom without counting retained memory twice.
 
     Process bytes are macOS physical footprint, not RSS. System claimed bytes
@@ -457,6 +526,7 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
     co_tenants_val = max(1, int(co_tenants)) if co_tenants is not None else 1
     flash_active = bool(flash_attention)
     nax_qual = bool(nax_qualified and flash_active)
+    o2_dbias_active = bool(o2_dbias and flash_active)
     extra_skip_active = bool(extra_msa_skip)
     val_only = bool(validation_only)
 
@@ -464,6 +534,9 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
         # Forward-only FlashAttention never allocates backward dBpart; bound only
         # the O(N^2) forward output [N, N, H, 32] + FP32 L[N, H, N, 2] normalizer.
         score_bytes = total_residues * total_residues * num_heads * (32 * element_bytes + 8)
+    elif o2_dbias_active:
+        # fbc6+ (caps & 0x40) replaces cubic dBpart [ceil(N/4), H, N, N] with O(N^2) dBslab.
+        score_bytes = total_residues * total_residues * num_heads * (32 * element_bytes + 16)
     elif flash_active:
         # Design Flash Triangle Attention eliminates dense [N, H, N, N] scores but
         # allocates legacy backward bias-gradient scratch [ceil(N/4), H, N, N].
@@ -480,8 +553,9 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
         and system_claimed_bytes is not None
         and system_ceiling_bytes is not None
     )
+    max_large_n = 1280 if o2_dbias_active else 1024
     large_n_workload_qualified = (
-        406 < total_residues <= 1024
+        406 < total_residues <= max_large_n
         and _is_nax_large_n_qualified(
             flash_attention=flash_active,
             nax_qualified=nax_qual,
@@ -491,13 +565,16 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
             recycle_mode=recycle_mode,
             total_bytes=total_bytes,
             co_tenants=co_tenants_val,
+            o2_dbias=o2_dbias_active,
+            total_residues=total_residues,
         )
     )
-    # Single qualified decision controlling BOTH the reduced 29/44/66 GiB working-set
+    # Single qualified decision controlling BOTH the reduced large-N working-set
     # envelope AND large_n_drift_cushion. Never activate large-N relaxation without BOTH
     # live headroom measurements (available_bytes and system_claimed_bytes + ceiling).
     large_n_nax_active = bool(large_n_workload_qualified and has_live_headroom_measurements)
     eff_nax_for_estimate = nax_qual if (total_residues <= 406 or large_n_nax_active) else False
+    eff_o2_for_estimate = o2_dbias_active if (total_residues <= 406 or large_n_nax_active) else False
     val_estimate = estimate_metal_validation_working_set_bytes(
         total_residues, num_heads, element_bytes,
         flash_attention=flash_active,
@@ -507,6 +584,7 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
         recycle_mode=recycle_mode,
         total_bytes=total_bytes,
         co_tenants=co_tenants_val,
+        o2_dbias=eff_o2_for_estimate,
     )
     calibrated = bool(rematerialization) and recycle_mode == 'last'
     if val_only:
@@ -520,6 +598,7 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
             recycle_mode=recycle_mode,
             total_bytes=total_bytes,
             co_tenants=co_tenants_val,
+            o2_dbias=eff_o2_for_estimate,
         )
         if extra_skip_active and not large_n_nax_active:
             estimate = max(estimate, val_estimate)
@@ -564,11 +643,22 @@ def assess_metal_memory(total_residues, num_heads, element_bytes, *, total_bytes
         'recycle_mode': str(recycle_mode), 'model_kind': model_kind,
         'flash_attention': flash_active,
         'nax_qualified': nax_qual,
+        'o2_dbias': o2_dbias_active,
         'large_n_nax_active': large_n_nax_active,
         'co_tenants': co_tenants_val,
         'extra_msa_skip': extra_skip_active,
         'validation_only': val_only,
         'measured_reference': (
+            (
+                {'residues': 1280, 'peak_process_footprint_gib': 12.8,
+                 'runtime': 'metaljax 0.11.9+fbc6+',
+                 'note': 'M5 Max BF16 complex validation with O(N^2) dBias Flash (640: 8.8, 1024: 10.9, 1280: 12.8 GiB); not a memory guarantee'}
+                if val_only else
+                {'residues': 1280, 'peak_process_footprint_gib': 61.0,
+                 'runtime': 'metaljax 0.11.9+fbc6+',
+                 'note': 'M5 Max BF16 multimer design with O(N^2) dBias Flash (640: 23.8, 768: 27.5, 896: 36.5, 1024: 38.5, 1280: 61.0 GiB); not a memory guarantee'}
+            )
+            if o2_dbias_active and total_residues > 406 else
             (
                 {'residues': 406, 'peak_process_footprint_gib': 13.27,
                  'runtime': 'metaljax 0.11.9+fbc4',
@@ -722,12 +812,98 @@ def _process_physical_footprint():
     return None
 
 
+def _system_claimed_memory_host_statistics64():
+    """Fast ctypes host_statistics64 path matching MetalJAX's claimed-memory formula."""
+    import ctypes
+    import ctypes.util
+    if sys.platform != 'darwin':
+        return None
+
+    class _VmStatistics64Rev1(ctypes.Structure):
+        _fields_ = [
+            ('free_count', ctypes.c_uint32),
+            ('active_count', ctypes.c_uint32),
+            ('inactive_count', ctypes.c_uint32),
+            ('wire_count', ctypes.c_uint32),
+            ('zero_fill_count', ctypes.c_uint64),
+            ('reactivations', ctypes.c_uint64),
+            ('pageins', ctypes.c_uint64),
+            ('pageouts', ctypes.c_uint64),
+            ('faults', ctypes.c_uint64),
+            ('cow_faults', ctypes.c_uint64),
+            ('lookups', ctypes.c_uint64),
+            ('hits', ctypes.c_uint64),
+            ('purges', ctypes.c_uint64),
+            ('purgeable_count', ctypes.c_uint32),
+            ('speculative_count', ctypes.c_uint32),
+            ('decompressions', ctypes.c_uint64),
+            ('compressions', ctypes.c_uint64),
+            ('swapins', ctypes.c_uint64),
+            ('swapouts', ctypes.c_uint64),
+            ('compressor_page_count', ctypes.c_uint32),
+            ('throttled_count', ctypes.c_uint32),
+            ('external_page_count', ctypes.c_uint32),
+            ('internal_page_count', ctypes.c_uint32),
+            ('total_uncompressed_pages_in_compressor', ctypes.c_uint64),
+        ]
+
+    libc = None
+    host = None
+    try:
+        lib_name = ctypes.util.find_library('c')
+        libc = ctypes.CDLL(lib_name) if lib_name else ctypes.CDLL(None)
+        mach_host_self = libc.mach_host_self
+        mach_host_self.argtypes = []
+        mach_host_self.restype = ctypes.c_uint32
+
+        host_page_size = libc.host_page_size
+        host_page_size.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t)]
+        host_page_size.restype = ctypes.c_int
+
+        host_statistics64 = libc.host_statistics64
+        host_statistics64.argtypes = [
+            ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ]
+        host_statistics64.restype = ctypes.c_int
+
+        host = mach_host_self()
+        page_sz = ctypes.c_size_t(0)
+        if host_page_size(host, ctypes.byref(page_sz)) != 0 or page_sz.value == 0:
+            page = 16384
+        else:
+            page = int(page_sz.value)
+        vm = _VmStatistics64Rev1()
+        count = ctypes.c_uint32(ctypes.sizeof(vm) // ctypes.sizeof(ctypes.c_int32))
+        if host_statistics64(host, 4, ctypes.byref(vm), ctypes.byref(count)) != 0:
+            return None
+        return page * (
+            int(vm.wire_count)
+            + max(0, int(vm.internal_page_count) - int(vm.purgeable_count))
+            + int(vm.compressor_page_count)
+        )
+    except (AttributeError, OSError, ValueError):
+        return None
+    finally:
+        if libc is not None and host:
+            try:
+                task_self = ctypes.c_uint32.in_dll(libc, 'mach_task_self_').value
+                dealloc = libc.mach_port_deallocate
+                dealloc.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+                dealloc.restype = ctypes.c_int
+                dealloc(task_self, host)
+            except (AttributeError, ValueError, OSError):
+                pass
+
+
 def _system_claimed_memory():
-    """Read MetalJAX's host_statistics64 claimed formula via macOS vm_stat."""
+    """Read MetalJAX's host_statistics64 claimed formula via ctypes with vm_stat fallback."""
     import re
     import subprocess
     if sys.platform != 'darwin':
         return None
+    fast = _system_claimed_memory_host_statistics64()
+    if fast is not None:
+        return fast
     try:
         env = dict(os.environ, LC_ALL='C')
         output = subprocess.run(['/usr/bin/vm_stat'], check=True, capture_output=True,
@@ -913,13 +1089,8 @@ def resolve_prep_flash_flags(bfloat16, *, environ=None):
     return (qkvg_val is not False), False
 
 
-def _resolve_runtime_flash_flags(flash_attention, nax_qualified, *, environ=None):
-    """Reconcile caller Flash flags with functions.metal_utils verification/fallback state.
-
-    If `enable_metal_flash_attention()` failed its startup probe (`verified is False`),
-    force `flash_attention=False` and `nax_qualified=False` so preflight reassesses
-    strictly with dense costs.
-    """
+def _resolve_runtime_flash_flags_with_o2(flash_attention, nax_qualified, o2_dbias=None, *, environ=None):
+    """Reconcile caller Flash, NAX, and fbc6+ o2_dbias flags with metal_utils state."""
     env = os.environ if environ is None else environ
     mod = sys.modules.get('functions.metal_utils')
     info = None
@@ -931,7 +1102,7 @@ def _resolve_runtime_flash_flags(flash_attention, nax_qualified, *, environ=None
             except Exception:
                 info = None
     if info is not None and info.get('verified') is False:
-        return False, False
+        return False, False, False
     has_live_plugin_caps = (
         info is not None
         and info.get('caps') is not None
@@ -955,7 +1126,7 @@ def _resolve_runtime_flash_flags(flash_attention, nax_qualified, *, environ=None
         if eff_flash and sel is not None and not sel['flash_memory_credit']:
             eff_flash = False
     if not eff_flash:
-        return False, False
+        return False, False, False
     if nax_qualified is None:
         if info is not None and info.get('active'):
             if sel is not None:
@@ -973,6 +1144,31 @@ def _resolve_runtime_flash_flags(flash_attention, nax_qualified, *, environ=None
             eff_nax = False
         elif info is not None and info.get('verified') is True and info.get('backend') != 'nax':
             eff_nax = False
+    if o2_dbias is None:
+        if info is not None and info.get('active'):
+            if sel is not None:
+                eff_o2 = bool(sel['o2_dbias'])
+            else:
+                eff_o2 = bool(info.get('o2_dbias', False))
+        else:
+            eff_o2 = False
+    else:
+        eff_o2 = bool(o2_dbias)
+        if sel is not None and not sel['o2_dbias']:
+            eff_o2 = False
+    return eff_flash, eff_nax, eff_o2
+
+
+def _resolve_runtime_flash_flags(flash_attention, nax_qualified, *, environ=None):
+    """Reconcile caller Flash flags with functions.metal_utils verification/fallback state.
+
+    If `enable_metal_flash_attention()` failed its startup probe (`verified is False`),
+    force `flash_attention=False` and `nax_qualified=False` so preflight reassesses
+    strictly with dense costs.
+    """
+    eff_flash, eff_nax, _eff_o2 = _resolve_runtime_flash_flags_with_o2(
+        flash_attention, nax_qualified, o2_dbias=None, environ=environ,
+    )
     return eff_flash, eff_nax
 
 
@@ -994,7 +1190,7 @@ def current_metal_memory(total_residues, num_heads, element_bytes, *,
                          reported_device_cache_bytes=None, model_params=None,
                          rematerialization=True, recycles=None, recycle_mode='last', model_kind=None,
                          flash_attention=False, extra_msa_skip=None, validation_only=False,
-                         nax_qualified=None, co_tenants=None):
+                         nax_qualified=None, co_tenants=None, o2_dbias=None):
     # Probe retained pages before the memory samples, so any settling of model
     # arrays is included in the footprint and available-memory measurements.
     retained, evidence = _verified_retained_model_pages(model_params)
@@ -1007,7 +1203,9 @@ def current_metal_memory(total_residues, num_heads, element_bytes, *,
         system_ceiling = int(total * 0.75)
 
     extra_skip = _active_extra_msa_skip_flag() if extra_msa_skip is None else bool(extra_msa_skip)
-    eff_flash, eff_nax = _resolve_runtime_flash_flags(flash_attention, nax_qualified)
+    eff_flash, eff_nax, eff_o2 = _resolve_runtime_flash_flags_with_o2(
+        flash_attention, nax_qualified, o2_dbias=o2_dbias,
+    )
     eff_co_tenants = _parse_co_tenants_env() if co_tenants is None else max(1, int(co_tenants))
 
     result = assess_metal_memory(
@@ -1021,6 +1219,6 @@ def current_metal_memory(total_residues, num_heads, element_bytes, *,
         recycle_mode=recycle_mode, model_kind=model_kind,
         flash_attention=eff_flash, extra_msa_skip=extra_skip,
         validation_only=validation_only, nax_qualified=eff_nax,
-        co_tenants=eff_co_tenants)
+        co_tenants=eff_co_tenants, o2_dbias=eff_o2)
     result['retained_model_measurement'] = evidence
     return result

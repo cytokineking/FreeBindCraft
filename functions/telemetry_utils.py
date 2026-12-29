@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Pure-stdlib lock-free sidecar stage, memory, and hardware telemetry for FreeBindCraft.
 
@@ -10,7 +10,9 @@ coordinator (never imports JAX, NumPy, PyTorch, or PyRosetta).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes
+import importlib.metadata
 import json
 import os
 import platform
@@ -161,6 +163,145 @@ def sample_macos_vm_stat() -> dict[str, int | None] | None:
         }
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+
+
+_GIB_BYTES = float(1 << 30)
+
+
+def _bytes_to_gib(value: Any) -> float | None:
+    num = _safe_float(value)
+    if num is None:
+        return None
+    return round(num / _GIB_BYTES, 6)
+
+
+def _load_metal_memory_policy_stdlib() -> Any | None:
+    """Lazily load functions/metal_memory_policy.py via bindcraft_stdlib without importing functions/__init__.py."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rel_path = os.path.join("functions", "metal_memory_policy.py")
+    full_path = os.path.join(repo_root, rel_path)
+    if not os.path.isfile(full_path):
+        return None
+    try:
+        import bindcraft_stdlib
+
+        return bindcraft_stdlib.load_stdlib_module(
+            "_bindcraft_metal_memory_policy_telemetry",
+            rel_path,
+            repo_root=repo_root,
+        )
+    except Exception:
+        pass
+    try:
+        import importlib.util
+
+        mod_name = "_bindcraft_metal_memory_policy_telemetry"
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            existing_file = getattr(existing, "__file__", None)
+            if existing_file is not None and os.path.realpath(existing_file) == os.path.realpath(full_path):
+                return existing
+        spec = importlib.util.spec_from_file_location(mod_name, full_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _metal_backend_active_for_alloc_stats() -> bool:
+    """Guard query_metal_allocator_bytes() so CPU-backend JAX never triggers MLX metal::load_device.
+
+    On macOS, JAX discovers and dyld-loads libmetal_pjrt_native.dylib even under
+    JAX_PLATFORMS=cpu, where calling metaljax_get_active_memory() can abort the
+    process with an uncaught C++ std::runtime_error if no Metal device is active.
+    """
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        return True
+    try:
+        return str(jax_mod.default_backend()).strip().lower() == "metal"
+    except Exception:
+        return False
+
+
+def _collect_metal_telemetry_snapshot_impl(
+    environ: Mapping[str, str] | None = None,
+    *,
+    vm_stat: dict[str, int | None] | None = None,
+) -> dict[str, Any]:
+    snap: dict[str, Any] = {
+        "phys_footprint_gib": None,
+        "mlx_active_gib": None,
+        "mlx_cache_gib": None,
+        "mlx_peak_gib": None,
+        "pressure_level": None,
+        "macos_pageouts": None,
+        "cbuf_ops": None,
+        "cbuf_mb": None,
+        "metal_plugin_caps": None,
+        "metal_plugin_version": None,
+    }
+    if sys.platform != "darwin":
+        return snap
+
+    mapping = os.environ if environ is None else environ
+    snap["cbuf_ops"] = _safe_int(mapping.get("MLX_MAX_OPS_PER_BUFFER"))
+    snap["cbuf_mb"] = _safe_int(mapping.get("MLX_MAX_MB_PER_BUFFER"))
+
+    try:
+        snap["metal_plugin_version"] = str(importlib.metadata.version("metaljax"))
+    except Exception:
+        snap["metal_plugin_version"] = None
+
+    vm = sample_macos_vm_stat() if vm_stat is None else vm_stat
+    if isinstance(vm, dict):
+        snap["macos_pageouts"] = _safe_int(vm.get("pageouts"))
+
+    pol = _load_metal_memory_policy_stdlib()
+    if pol is not None:
+        try:
+            fp_gib = pol.process_phys_footprint_gib()
+            snap["phys_footprint_gib"] = round(float(fp_gib), 6) if _safe_float(fp_gib) is not None else None
+        except Exception:
+            pass
+        if _metal_backend_active_for_alloc_stats():
+            try:
+                alloc = pol.query_metal_allocator_bytes()
+                if isinstance(alloc, Mapping):
+                    snap["mlx_active_gib"] = _bytes_to_gib(alloc.get("active_bytes"))
+                    snap["mlx_cache_gib"] = _bytes_to_gib(alloc.get("cache_bytes"))
+                    snap["mlx_peak_gib"] = _bytes_to_gib(alloc.get("peak_bytes"))
+            except Exception:
+                pass
+        try:
+            snap["pressure_level"] = _safe_int(pol.query_memory_pressure_level())
+        except Exception:
+            pass
+        try:
+            ident = pol.metal_plugin_identity(env=mapping)
+            if isinstance(ident, Mapping):
+                caps_val = ident.get("caps")
+                snap["metal_plugin_caps"] = str(caps_val) if caps_val is not None else None
+        except Exception:
+            pass
+
+    if snap["phys_footprint_gib"] is None:
+        phys_bytes, _ = sample_macos_process_footprint()
+        snap["phys_footprint_gib"] = _bytes_to_gib(phys_bytes)
+
+    return snap
+
+
+def collect_metal_telemetry_snapshot(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Collect a pure-stdlib Apple Silicon Metal telemetry snapshot (never imports JAX or functions/__init__.py).
+
+    Returns all 10 keys set to ``None`` gracefully on non-Darwin platforms.
+    """
+    return _collect_metal_telemetry_snapshot_impl(environ=environ)
 
 
 def sample_worker_memory() -> dict[str, Any]:
@@ -675,12 +816,15 @@ class DeviceTelemetrySampler:
             sample_dur_ns = time.monotonic_ns() - t0
             if vm is not None:
                 n_samples += 1
+                metal_snap = _collect_metal_telemetry_snapshot_impl(vm_stat=vm)
+                extra_metal = {k: v for k, v in metal_snap.items() if k not in vm and v is not None}
                 rec.emit(
                     "device_sample",
                     flush=(n_samples % 5 == 0),
                     platform="metal",
                     sample_duration_ns=sample_dur_ns,
                     **vm,
+                    **extra_metal,
                 )
             self._stop_event.wait(timeout=poll_s)
 
@@ -741,6 +885,14 @@ def collect_host_manifest(
         "cuda_max_unchunked_len": os.environ.get("FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"),
         "metal_budget_mb": os.environ.get("METALJAX_MEM_BUDGET_MB"),
         "metal_sys_mb": os.environ.get("METALJAX_MEM_SYS_MB"),
+        "metal_cbuf_profile": os.environ.get("FREEBINDCRAFT_METAL_CBUF_PROFILE"),
+        "metal_cbuf_ops": _safe_int(os.environ.get("MLX_MAX_OPS_PER_BUFFER")) if sys.platform == "darwin" else None,
+        "metal_cbuf_mb": _safe_int(os.environ.get("MLX_MAX_MB_PER_BUFFER")) if sys.platform == "darwin" else None,
+        "metal_selftest_cache_disabled": (
+            os.environ.get("FREEBINDCRAFT_METAL_NO_SELFTEST_CACHE")
+            if sys.platform == "darwin"
+            else None
+        ),
         "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
         "design_path": os.path.abspath(design_path) if design_path else None,
         "mono_anchor_ns": time.monotonic_ns(),
@@ -756,6 +908,10 @@ def collect_host_manifest(
                 info["jax_platform"] = str(getattr(devs[0], "platform", "") or "")
         except Exception:
             pass
+    if sys.platform == "darwin":
+        metal_snap = collect_metal_telemetry_snapshot()
+        info["metal_plugin_caps"] = metal_snap["metal_plugin_caps"]
+        info["metal_plugin_version"] = metal_snap["metal_plugin_version"]
     if extra:
         info.update(extra)
     return info

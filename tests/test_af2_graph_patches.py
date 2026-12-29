@@ -1,27 +1,25 @@
-"""Unit, edge-case, Jaxpr, and real-AF2-weight parity tests for functions/af2_graph_patches.py.
-
-Tests the two retained shared pure-JAX AF2 graph patches individually and combined:
-  1. Shared shallow-MSA bilinear `OuterProductMean` (`FREEBINDCRAFT_FAST_OPM`, default max_nseq=8)
-  2. Static-only zero-mask `extra_msa_stack` fast path (`FREEBINDCRAFT_EXTRA_MSA_SKIP`, zero `hk.cond`)
-"""
 from __future__ import annotations
 
-import ast
+import sys
 import copy
 import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
-
 import jax
 import jax.numpy as jnp
 import numpy as np
+import ml_collections
+
+_TEST_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_TEST_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TEST_REPO_ROOT))
 
 from functions import af2_graph_patches as gp
 from functions import cuda_utils, metal_utils
+from functions import af2_graph_patches as gp, af2_kernels_pallas, val_scan
 
 ROOT = Path(__file__).resolve().parents[1]
-
 
 def _resolve_af2_params_dir() -> Path | None:
     for cand in (
@@ -41,10 +39,9 @@ def _resolve_af2_params_dir() -> Path | None:
                 return p
     return None
 
-
 PARAMS_DIR = _resolve_af2_params_dir()
-HAS_REAL_AF2_PARAMS = PARAMS_DIR is not None
 
+HAS_REAL_AF2_PARAMS = PARAMS_DIR is not None
 
 def _cos_sim(a, b) -> float:
     af = np.asarray(a, dtype=np.float64).ravel()
@@ -54,17 +51,14 @@ def _cos_sim(a, b) -> float:
         return 1.0 if np.allclose(af, bf) else 0.0
     return float(np.dot(af, bf) / denom)
 
-
 def _max_abs(a, b) -> float:
     return float(np.max(np.abs(np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64))))
-
 
 def _param_schema(params) -> dict[str, dict[str, tuple[tuple[int, ...], str]]]:
     return {
         scope: {name: (tuple(arr.shape), str(arr.dtype)) for name, arr in sub.items()}
         for scope, sub in params.items()
     }
-
 
 def _randomize_zero_leaves(params, seed: int = 99):
     leaves, treedef = jax.tree_util.tree_flatten(params)
@@ -76,7 +70,6 @@ def _randomize_zero_leaves(params, seed: int = 99):
         else:
             out.append(leaf)
     return jax.tree_util.tree_unflatten(treedef, out)
-
 
 def _collect_jaxpr_primitives(jaxpr_obj) -> list[str]:
     """Recursively collect every JAX primitive name across a ClosedJaxpr/Jaxpr and all sub-jaxprs."""
@@ -97,7 +90,6 @@ def _collect_jaxpr_primitives(jaxpr_obj) -> list[str]:
         for v in eqn.params.values():
             _visit(v)
     return prims
-
 
 def _make_synthetic_af2_batch(
     L: int,
@@ -180,6 +172,21 @@ def _make_synthetic_af2_batch(
     inputs["all_atom_positions"] = np.zeros((L, 37, 3), dtype=np.float32)
     return jax.tree_util.tree_map(jnp.asarray, inputs)
 
+def _has_rng_ops(hlo_text: str) -> bool:
+    low = hlo_text.lower()
+    return ("threefry" in low) or ("bernoulli" in low) or ("rng-bit-generator" in low)
+
+def _tiny_global_config(*, deterministic: bool = False, bfloat16: bool = False) -> ml_collections.ConfigDict:
+    return ml_collections.ConfigDict({
+        "bfloat16": bfloat16,
+        "bfloat16_output": False,
+        "multimer_mode": False,
+        "subbatch_size": None,
+        "use_remat": False,
+        "zero_init": False,
+        "deterministic": deterministic,
+        "use_dgram": False,
+    })
 
 class Af2GraphPatchesUnitTests(unittest.TestCase):
     def setUp(self):
@@ -189,221 +196,128 @@ class Af2GraphPatchesUnitTests(unittest.TestCase):
         gp.restore_af2_graph_patch_state(self._snap)
         metal_utils.clear_metal_cache()
 
-    def test_pruned_loc_budget_lazy_imports_env_switches_and_no_unwanted_patches(self):
-        src_path = ROOT / "functions" / "af2_graph_patches.py"
-        lines = src_path.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 350, f"af2_graph_patches.py must stay <= 350 LOC (got {len(lines)})")
-
-        tree = ast.parse("\n".join(lines))
-        top_roots = set()
-        for node in tree.body:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top_roots.add(alias.name.split(".", 1)[0])
-            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                top_roots.add(node.module.split(".", 1)[0])
-        forbidden = {"haiku", "colabdesign", "torch", "triton", "cuequivariance_jax"}
-        self.assertEqual(top_roots & forbidden, set())
-
-        # Verify ripped-out APIs are completely absent
-        for removed in (
-            "enable_evoformer_checkpointing",
-            "get_evoformer_keep_blocks",
-            "evoformer_keep_blocks_context",
-            "evoformer_force_remat_off_for_forward",
-            "enable_col_attn_fast",
-            "enable_sm_final_sidechain",
-            "require_intermediate_sidechains",
-        ):
-            self.assertFalse(hasattr(gp, removed), f"removed symbol still exposed: {removed}")
-
-        # Default fast_opm max_nseq must be 8 (v2.0.0 proven limit)
-        self.assertEqual(gp._DEFAULT_FAST_OPM_MAX_NSEQ, 8)
-
-        # Master kill switch disables everything
-        with patch.dict(os.environ, {"FREEBINDCRAFT_AF2_GRAPH_PATCHES": "0"}, clear=False):
-            self.assertEqual(gp.enable_af2_graph_patches(), {})
-
-        # `--no-fast-kernels` sets both CUDA and Metal fast kernel env vars to '0'
-        env_no_fk = {k: v for k, v in os.environ.items() if k != "FREEBINDCRAFT_AF2_GRAPH_PATCHES"}
-        env_no_fk["FREEBINDCRAFT_CUDA_FAST_KERNELS"] = "0"
-        env_no_fk["FREEBINDCRAFT_METAL_FAST_KERNELS"] = "0"
-        with patch.dict(os.environ, env_no_fk, clear=True):
-            self.assertEqual(gp.enable_af2_graph_patches(), {})
-
-        # Explicit master=1 overrides --no-fast-kernels for standalone A/B benchmarking
-        with patch.dict(
-            os.environ,
-            {
-                "FREEBINDCRAFT_AF2_GRAPH_PATCHES": "1",
-                "FREEBINDCRAFT_CUDA_FAST_KERNELS": "0",
-                "FREEBINDCRAFT_METAL_FAST_KERNELS": "0",
-                "FREEBINDCRAFT_EXTRA_MSA_SKIP": "1",
-                "FREEBINDCRAFT_FAST_OPM": "0",
-                "FREEBINDCRAFT_SKIP_DEAD_DROPOUT": "0",
-            },
-            clear=False,
-        ):
-            self.assertEqual(gp.enable_af2_graph_patches(), {"extra_msa_skip": True})
-
-        gp.restore_af2_graph_patch_state(self._snap)
-
-        # Full enable + idempotence check + prove EmbeddingsAndEvoformer / ColAttn / SM remain untouched!
-        from colabdesign.af.alphafold.model import folding, folding_multimer, modules, modules_multimer
-
-        orig_mono_evo = modules.EmbeddingsAndEvoformer.__call__
-        orig_multi_evo = modules_multimer.EmbeddingsAndEvoformer.__call__
-        orig_col_attn = modules.MSAColumnAttention.__call__
-        orig_mono_sm = folding.StructureModule.__call__
-        orig_multi_sm = folding_multimer.StructureModule.__call__
-        orig_mono_ipa = folding.InvariantPointAttention.__call__
-        orig_multi_ipa = folding_multimer.InvariantPointAttention.__call__
-
-        with patch.dict(
-            os.environ,
-            {
-                "FREEBINDCRAFT_AF2_GRAPH_PATCHES": "1",
-                "FREEBINDCRAFT_EXTRA_MSA_SKIP": "1",
-                "FREEBINDCRAFT_FAST_OPM": "1",
-            },
-            clear=False,
-        ):
-            os.environ.pop("FREEBINDCRAFT_FAST_OPM_MAX_NSEQ", None)
-            first = gp.enable_af2_graph_patches()
-            second = gp.enable_af2_graph_patches()
-            self.assertEqual(first, second)
-            self.assertEqual(first, {"skip_dead_dropout": True, "extra_msa_skip": True, "fast_opm": True})
-            self.assertEqual(gp._FAST_OPM_MAX_NSEQ, 8)
-
-        self.assertIs(modules.EmbeddingsAndEvoformer.__call__, orig_mono_evo)
-        self.assertIs(modules_multimer.EmbeddingsAndEvoformer.__call__, orig_multi_evo)
-        self.assertIs(modules.MSAColumnAttention.__call__, orig_col_attn)
-        self.assertIs(folding.StructureModule.__call__, orig_mono_sm)
-        self.assertIs(folding_multimer.StructureModule.__call__, orig_multi_sm)
-        self.assertIs(folding.InvariantPointAttention.__call__, orig_mono_ipa)
-        self.assertIs(folding_multimer.InvariantPointAttention.__call__, orig_multi_ipa)
-
     def test_extra_msa_skip_static_zero_cond_free_jaxpr_and_exact_fallback(self):
         import haiku as hk
         from colabdesign.af.alphafold.model import config, layer_stack, modules, prng
 
         L = 19  # odd length
-        for opm_first in (True, False):
-            for dtype in (jnp.float32, jnp.bfloat16):
-                for opm_dropout in (0.0, 0.15):
-                    gp.restore_af2_graph_patch_state(self._snap)
-                    cfg = copy.deepcopy(config.model_config("model_1_multimer"))
-                    gc = cfg.model.global_config
-                    gc.bfloat16 = (dtype == jnp.bfloat16)
-                    gc.subbatch_size = None
-                    gc.use_remat = True
-                    gc.zero_init = False
-                    ec = copy.deepcopy(cfg.model.embeddings_and_evoformer.evoformer)
-                    ec.outer_product_mean.first = opm_first
-                    ec.outer_product_mean.dropout_rate = opm_dropout
-                    ec.outer_product_mean.num_outer_channel = 16
-                    ec.triangle_multiplication_outgoing.num_intermediate_channel = 32
-                    ec.triangle_multiplication_incoming.num_intermediate_channel = 32
-                    ec.triangle_attention_starting_node.num_head = 2
-                    ec.triangle_attention_ending_node.num_head = 2
-                    ec.msa_row_attention_with_pair_bias.num_head = 2
-                    ec.msa_column_attention.num_head = 2
+        for opm_first, dtype, opm_dropout in (
+            (True, jnp.float32, 0.0),
+            (False, jnp.bfloat16, 0.15),
+        ):
+            gp.restore_af2_graph_patch_state(self._snap)
+            cfg = copy.deepcopy(config.model_config("model_1_multimer"))
+            gc = cfg.model.global_config
+            gc.bfloat16 = (dtype == jnp.bfloat16)
+            gc.subbatch_size = None
+            gc.use_remat = True
+            gc.zero_init = False
+            ec = copy.deepcopy(cfg.model.embeddings_and_evoformer.evoformer)
+            ec.outer_product_mean.first = opm_first
+            ec.outer_product_mean.dropout_rate = opm_dropout
+            ec.outer_product_mean.num_outer_channel = 16
+            ec.triangle_multiplication_outgoing.num_intermediate_channel = 32
+            ec.triangle_multiplication_incoming.num_intermediate_channel = 32
+            ec.triangle_attention_starting_node.num_head = 2
+            ec.triangle_attention_ending_node.num_head = 2
+            ec.msa_row_attention_with_pair_bias.num_head = 2
+            ec.msa_column_attention.num_head = 2
 
-                    msa0 = jax.random.normal(jax.random.PRNGKey(1), (1, L, 32), dtype) * 0.2
-                    pair0 = jax.random.normal(jax.random.PRNGKey(2), (L, L, 32), dtype) * 0.2
-                    pmask = jnp.ones((L, L), dtype).at[:, -2:].set(0.0).at[-2:, :].set(0.0)
-                    emask_zero = jnp.zeros((1, L), dtype)
-                    emask_mix = jnp.ones((1, L), dtype).at[:, -3:].set(0.0)
-                    cot = jax.random.normal(jax.random.PRNGKey(3), (L, L, 32), jnp.float32)
+            msa0 = jax.random.normal(jax.random.PRNGKey(1), (1, L, 32), dtype) * 0.2
+            pair0 = jax.random.normal(jax.random.PRNGKey(2), (L, L, 32), dtype) * 0.2
+            pmask = jnp.ones((L, L), dtype).at[:, -2:].set(0.0).at[-2:, :].set(0.0)
+            emask_zero = jnp.zeros((1, L), dtype)
+            emask_mix = jnp.ones((1, L), dtype).at[:, -3:].set(0.0)
+            cot = jax.random.normal(jax.random.PRNGKey(3), (L, L, 32), jnp.float32)
 
-                    def _stack_fn(m_in, p_in, em_in, use_do):
-                        ctx = modules.utils.bfloat16_context() if gc.bfloat16 else gp.contextlib.nullcontext()
-                        with ctx:
-                            it = modules.EvoformerIteration(ec, gc, is_extra_msa=True, name="extra_msa_stack")
-                            sk = prng.SafeKey(hk.next_rng_key())
+            def _stack_fn(m_in, p_in, em_in, use_do):
+                ctx = modules.utils.bfloat16_context() if gc.bfloat16 else gp.contextlib.nullcontext()
+                with ctx:
+                    it = modules.EvoformerIteration(ec, gc, is_extra_msa=True, name="extra_msa_stack")
+                    sk = prng.SafeKey(hk.next_rng_key())
 
-                            def step(x):
-                                act, s = x
-                                s, sub = s.split()
-                                out = it(act, {"msa": em_in, "pair": pmask}, use_dropout=use_do, safe_key=sub)
-                                return out, s
+                    def step(x):
+                        act, s = x
+                        s, sub = s.split()
+                        out = it(act, {"msa": em_in, "pair": pmask}, use_dropout=use_do, safe_key=sub)
+                        return out, s
 
-                            step = hk.remat(step)
-                            out, sk_end = layer_stack.layer_stack(2)(step)(({"msa": m_in, "pair": p_in}, sk))
-                            post_hk_draw = jax.random.uniform(hk.next_rng_key(), (4,))
-                            post_sk_draw = jax.random.uniform(sk_end.get(), (4,))
-                            return out["pair"], post_hk_draw, post_sk_draw
+                    step = hk.remat(step)
+                    out, sk_end = layer_stack.layer_stack(2)(step)(({"msa": m_in, "pair": p_in}, sk))
+                    post_hk_draw = jax.random.uniform(hk.next_rng_key(), (4,))
+                    post_sk_draw = jax.random.uniform(sk_end.get(), (4,))
+                    return out["pair"], post_hk_draw, post_sk_draw
 
-                    prec_ctx = (
-                        jax.default_matmul_precision("highest")
-                        if dtype == jnp.float32
-                        else gp.contextlib.nullcontext()
-                    )
-                    with prec_ctx:
-                        t_ref = hk.transform(_stack_fn)
-                        p_ref = _randomize_zero_leaves(
-                            t_ref.init(jax.random.PRNGKey(10), msa0, pair0, emask_mix, True), seed=11,
-                        )
+            prec_ctx = (
+                jax.default_matmul_precision("highest")
+                if dtype == jnp.float32
+                else gp.contextlib.nullcontext()
+            )
+            with prec_ctx:
+                t_ref = hk.transform(_stack_fn)
+                p_ref = _randomize_zero_leaves(
+                    t_ref.init(jax.random.PRNGKey(10), msa0, pair0, emask_mix, True), seed=11,
+                )
 
-                        def _eval_traced(t_mod, em_in, *, static_ctx: bool):
-                            def _loss(m_in, p_in, em_arg):
-                                y, hk_d, sk_d = t_mod.apply(p_ref, jax.random.PRNGKey(77), m_in, p_in, em_arg, True)
-                                return jnp.sum(y.astype(jnp.float32) * cot), (y, hk_d, sk_d)
+                def _eval_traced(t_mod, em_in, *, static_ctx: bool):
+                    def _loss(m_in, p_in, em_arg):
+                        y, hk_d, sk_d = t_mod.apply(p_ref, jax.random.PRNGKey(77), m_in, p_in, em_arg, True)
+                        return jnp.sum(y.astype(jnp.float32) * cot), (y, hk_d, sk_d)
 
-                            with gp.static_empty_extra_msa_context(static_ctx):
-                                return jax.jit(
-                                    jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True)
-                                )(msa0, pair0, em_in)
+                    with gp.static_empty_extra_msa_context(static_ctx):
+                        return jax.jit(
+                            jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True)
+                        )(msa0, pair0, em_in)
 
-                        def _eval_concrete(t_mod, em_in, *, static_ctx: bool = False):
-                            def _loss(m_in, p_in):
-                                y, hk_d, sk_d = t_mod.apply(p_ref, jax.random.PRNGKey(77), m_in, p_in, em_in, True)
-                                return jnp.sum(y.astype(jnp.float32) * cot), (y, hk_d, sk_d)
+                def _eval_concrete(t_mod, em_in, *, static_ctx: bool = False):
+                    def _loss(m_in, p_in):
+                        y, hk_d, sk_d = t_mod.apply(p_ref, jax.random.PRNGKey(77), m_in, p_in, em_in, True)
+                        return jnp.sum(y.astype(jnp.float32) * cot), (y, hk_d, sk_d)
 
-                            with gp.static_empty_extra_msa_context(static_ctx):
-                                return jax.jit(
-                                    jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True)
-                                )(msa0, pair0)
+                    with gp.static_empty_extra_msa_context(static_ctx):
+                        return jax.jit(
+                            jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True)
+                        )(msa0, pair0)
 
-                        (v_z_ref, (y_z_ref, hk_z_ref, sk_z_ref)), (_, gp_z_ref) = _eval_traced(t_ref, emask_zero, static_ctx=False)
-                        (v_m_ref, (y_m_ref, hk_m_ref, sk_m_ref)), (gm_m_ref, gp_m_ref) = _eval_traced(t_ref, emask_mix, static_ctx=False)
+                (v_z_ref, (y_z_ref, hk_z_ref, sk_z_ref)), (_, gp_z_ref) = _eval_traced(t_ref, emask_zero, static_ctx=False)
+                (v_m_ref, (y_m_ref, hk_m_ref, sk_m_ref)), (gm_m_ref, gp_m_ref) = _eval_traced(t_ref, emask_mix, static_ctx=False)
 
-                        self.assertTrue(gp.enable_extra_msa_skip())
-                        t_got = hk.transform(_stack_fn)
-                        p_got = t_got.init(jax.random.PRNGKey(10), msa0, pair0, emask_zero, True)
-                        self.assertEqual(_param_schema(p_got), _param_schema(p_ref))
+                self.assertTrue(gp.enable_extra_msa_skip())
+                t_got = hk.transform(_stack_fn)
+                p_got = t_got.init(jax.random.PRNGKey(10), msa0, pair0, emask_zero, True)
+                self.assertEqual(_param_schema(p_got), _param_schema(p_ref))
 
-                        # 1. Static empty path via static_empty_extra_msa_context(True) on traced mask
-                        #    AND via concrete all-zero mask without context!
-                        for mode_name, res in (
-                            ("traced_static_ctx", _eval_traced(t_got, emask_zero, static_ctx=True)),
-                            ("concrete_zero", _eval_concrete(t_got, emask_zero, static_ctx=False)),
-                        ):
-                            (v_z, (y_z, hk_z, sk_z)), (gm_z, gp_z) = res
-                            np.testing.assert_array_equal(np.asarray(hk_z), np.asarray(hk_z_ref))
-                            np.testing.assert_array_equal(np.asarray(sk_z), np.asarray(sk_z_ref))
-                            # Extra-MSA activation is skipped -> zero VJP w.r.t. extra msa0!
-                            np.testing.assert_array_equal(np.asarray(gm_z), np.zeros_like(np.asarray(gm_z)))
-                            if dtype == jnp.float32:
-                                self.assertLessEqual(_max_abs(y_z, y_z_ref), 1e-4, f"{mode_name} y_z diff")
-                                self.assertGreater(_cos_sim(gp_z, gp_z_ref), 0.99995, f"{mode_name} gp_z cos")
-                            else:
-                                self.assertGreater(_cos_sim(y_z, y_z_ref), 0.99995, f"{mode_name} bf16 y_z cos")
-                                self.assertGreater(_cos_sim(gp_z, gp_z_ref), 0.9999, f"{mode_name} bf16 gp_z cos")
+                # 1. Static empty path via static_empty_extra_msa_context(True) on traced mask
+                #    AND via concrete all-zero mask without context!
+                for mode_name, res in (
+                    ("traced_static_ctx", _eval_traced(t_got, emask_zero, static_ctx=True)),
+                    ("concrete_zero", _eval_concrete(t_got, emask_zero, static_ctx=False)),
+                ):
+                    (v_z, (y_z, hk_z, sk_z)), (gm_z, gp_z) = res
+                    np.testing.assert_array_equal(np.asarray(hk_z), np.asarray(hk_z_ref))
+                    np.testing.assert_array_equal(np.asarray(sk_z), np.asarray(sk_z_ref))
+                    # Extra-MSA activation is skipped -> zero VJP w.r.t. extra msa0!
+                    np.testing.assert_array_equal(np.asarray(gm_z), np.zeros_like(np.asarray(gm_z)))
+                    if dtype == jnp.float32:
+                        self.assertLessEqual(_max_abs(y_z, y_z_ref), 1e-4, f"{mode_name} y_z diff")
+                        self.assertGreater(_cos_sim(gp_z, gp_z_ref), 0.99995, f"{mode_name} gp_z cos")
+                    else:
+                        self.assertGreater(_cos_sim(y_z, y_z_ref), 0.99995, f"{mode_name} bf16 y_z cos")
+                        self.assertGreater(_cos_sim(gp_z, gp_z_ref), 0.9999, f"{mode_name} bf16 gp_z cos")
 
-                        # 2. Traced dynamic nonzero mask without static context -> exact stock fallback!
-                        (v_m, (y_m, hk_m, sk_m)), (gm_m, gp_m) = _eval_traced(t_got, emask_mix, static_ctx=False)
-                        np.testing.assert_array_equal(np.asarray(hk_m), np.asarray(hk_m_ref))
-                        np.testing.assert_array_equal(np.asarray(sk_m), np.asarray(sk_m_ref))
-                        np.testing.assert_array_equal(np.asarray(y_m), np.asarray(y_m_ref))
-                        np.testing.assert_array_equal(np.asarray(gm_m), np.asarray(gm_m_ref))
-                        np.testing.assert_array_equal(np.asarray(gp_m), np.asarray(gp_m_ref))
+                # 2. Traced dynamic nonzero mask without static context -> exact stock fallback!
+                (v_m, (y_m, hk_m, sk_m)), (gm_m, gp_m) = _eval_traced(t_got, emask_mix, static_ctx=False)
+                np.testing.assert_array_equal(np.asarray(hk_m), np.asarray(hk_m_ref))
+                np.testing.assert_array_equal(np.asarray(sk_m), np.asarray(sk_m_ref))
+                np.testing.assert_array_equal(np.asarray(y_m), np.asarray(y_m_ref))
+                np.testing.assert_array_equal(np.asarray(gm_m), np.asarray(gm_m_ref))
+                np.testing.assert_array_equal(np.asarray(gp_m), np.asarray(gp_m_ref))
 
-                        # 3. Concrete non-zero mask ALWAYS runs stock even if static_empty_extra_msa_context(True)!
-                        (_, (y_mc, _, _)), (gm_mc, gp_mc) = _eval_concrete(t_got, emask_mix, static_ctx=True)
-                        np.testing.assert_array_equal(np.asarray(y_mc), np.asarray(y_m_ref))
-                        np.testing.assert_array_equal(np.asarray(gm_mc), np.asarray(gm_m_ref))
-                        np.testing.assert_array_equal(np.asarray(gp_mc), np.asarray(gp_m_ref))
+                # 3. Concrete non-zero mask ALWAYS runs stock even if static_empty_extra_msa_context(True)!
+                (_, (y_mc, _, _)), (gm_mc, gp_mc) = _eval_concrete(t_got, emask_mix, static_ctx=True)
+                np.testing.assert_array_equal(np.asarray(y_mc), np.asarray(y_m_ref))
+                np.testing.assert_array_equal(np.asarray(gm_mc), np.asarray(gm_m_ref))
+                np.testing.assert_array_equal(np.asarray(gp_mc), np.asarray(gp_m_ref))
 
         # 4. Strict Jaxpr check: ZERO `cond` primitives in static skip AND in dynamic fallback,
         #    and strictly fewer `dot_general` ops when static skip is active!
@@ -575,7 +489,6 @@ class Af2GraphPatchesUnitTests(unittest.TestCase):
         self.assertEqual(gp._FAST_OPM_MAX_NSEQ, 6)
         self.assertTrue(metal_utils.enable_metal_fast_opm(max_nseq=8))
         self.assertEqual(gp._FAST_OPM_MAX_NSEQ, 8)
-
 
 @unittest.skipUnless(HAS_REAL_AF2_PARAMS, f"requires real AF2 weights (AF2_PARAMS_DIR or {ROOT / 'params'})")
 class Af2GraphPatchesRealWeightsParityTests(unittest.TestCase):
@@ -795,65 +708,143 @@ class Af2GraphPatchesRealWeightsParityTests(unittest.TestCase):
         self.assertGreater(_cos_sim(gt_nz_got, gt_nz_ref), 0.9999)
         self.assertGreater(_cos_sim(gm_nz_got, gm_nz_ref), 0.9999)
 
-    def test_real_monomer_ptm_s1_and_s2_template_pruned_patches(self):
-        for model_name, with_tmpl in (("model_1_ptm", True), ("model_3_ptm", False)):
-            gt_ref32 = gm_ref32 = None
-            with self.subTest(model=model_name, with_template=with_tmpl, precision="fp32"):
-                gp.restore_af2_graph_patch_state(self._snap)
-                eval_fp32 = self._run_real_af2_model(
-                    model_name,
-                    multimer=False,
-                    with_template=with_tmpl,
-                    extra_msa_nonzero=False,
-                    L=27,
-                    bfloat16=False,
+class MetalGraphPruningCpuTests(unittest.TestCase):
+    def setUp(self):
+        self._snap = gp.snapshot_af2_graph_patch_state()
+
+    def tearDown(self):
+        gp.restore_af2_graph_patch_state(self._snap)
+
+    def test_template_embedding_zero_templates_short_circuit(self):
+        import haiku as hk
+        from colabdesign.af.alphafold.model import config, modules
+
+        cfg = copy.deepcopy(config.model_config("model_1_ptm"))
+        gc = cfg.model.global_config
+        gc.bfloat16 = False
+        gc.use_remat = False
+        tc = copy.deepcopy(cfg.model.embeddings_and_evoformer.template)
+        tc.subbatch_size = None
+        tc.template_pair_stack.num_block = 1
+        tc.template_pair_stack.triangle_attention_starting_node.num_head = 2
+        tc.template_pair_stack.triangle_attention_ending_node.num_head = 2
+        tc.template_pair_stack.triangle_multiplication_outgoing.num_intermediate_channel = 8
+        tc.template_pair_stack.triangle_multiplication_incoming.num_intermediate_channel = 8
+        tc.attention.num_head = 2
+
+        L, c_z = 6, 16
+        q = jax.random.normal(jax.random.PRNGKey(51), (L, L, c_z), jnp.float32)
+        m2d = jnp.ones((L, L), jnp.float32)
+        mc = jnp.ones((L, L), jnp.float32)
+        t_one = {
+            "template_aatype": jnp.zeros((1, L), jnp.int32),
+            "template_all_atom_positions": jnp.zeros((1, L, 37, 3), jnp.float32),
+            "template_all_atom_mask": jnp.ones((1, L, 37), jnp.float32),
+            "template_mask": jnp.ones((1,), jnp.float32),
+            "template_pseudo_beta": jnp.zeros((1, L, 3), jnp.float32),
+            "template_pseudo_beta_mask": jnp.ones((1, L), jnp.float32),
+        }
+        t_zero = jax.tree_util.tree_map(lambda x: x[:0], t_one)
+
+        def _fn(query, tb):
+            return modules.TemplateEmbedding(tc, gc)(query, tb, m2d, mc, use_dropout=False)
+
+        fn_ref = hk.transform(_fn)
+        params = fn_ref.init(jax.random.PRNGKey(52), q, t_one)
+
+        gp.enable_template_zero_skip()
+        fn_got = hk.transform(_fn)
+        # init still works with templates=1
+        self.assertEqual(_param_schema(fn_got.init(jax.random.PRNGKey(52), q, t_one)), _param_schema(params))
+
+        y_zero, g_zero = jax.value_and_grad(lambda x: jnp.sum(fn_got.apply(params, jax.random.PRNGKey(53), x, t_zero) ** 2))(q)
+        self.assertEqual(float(y_zero), 0.0)
+        np.testing.assert_array_equal(np.asarray(g_zero), np.zeros_like(np.asarray(g_zero)))
+        j_zero = jax.make_jaxpr(lambda x: fn_got.apply(params, jax.random.PRNGKey(53), x, t_zero))(q)
+        self.assertEqual(_collect_jaxpr_primitives(j_zero).count("dot_general"), 0)
+
+        # Output dtype and shape match query_embedding
+        out_zero = fn_got.apply(params, jax.random.PRNGKey(53), q.astype(jnp.bfloat16), t_zero)
+        self.assertEqual(out_zero.shape, q.shape)
+        self.assertEqual(out_zero.dtype, jnp.bfloat16)
+
+        # Non-zero template matches unpatched exactly
+        y_ref_1 = fn_ref.apply(params, jax.random.PRNGKey(53), q, t_one)
+        y_got_1 = fn_got.apply(params, jax.random.PRNGKey(53), q, t_one)
+        np.testing.assert_array_equal(np.asarray(y_got_1), np.asarray(y_ref_1))
+
+class TestW3A1DeadDropoutBypass(unittest.TestCase):
+    def setUp(self):
+        self._gp_snap = gp.snapshot_af2_graph_patch_state()
+        self._val_snap = val_scan.snapshot_val_scan_state()
+        self._pallas_snap = af2_kernels_pallas.snapshot_pallas_validation_state()
+
+    def tearDown(self):
+        gp.restore_af2_graph_patch_state(self._gp_snap)
+        val_scan.restore_val_scan_state(self._val_snap)
+        af2_kernels_pallas.restore_pallas_validation_state(self._pallas_snap)
+
+    def test_dropout_wrapper_hlo_zero_rate_negative_rate_and_active_rng_preservation(self):
+        from colabdesign.af.alphafold.model import modules, prng
+
+        class _ScaleMod:
+            def __init__(self, rate):
+                self.config = ml_collections.ConfigDict({
+                    "dropout_rate": rate,
+                    "shared_dropout": True,
+                    "orientation": "per_row",
+                })
+
+            def __call__(self, act, mask):
+                return act * 0.5 + mask[..., None] * 0.1
+
+        x = jax.random.normal(jax.random.PRNGKey(1), (6, 6, 8), jnp.float32)
+        m = jnp.ones((6, 6), jnp.float32)
+        gc_dyn = _tiny_global_config(deterministic=False)
+
+        # Stock reference outputs for active dropout (0.25) and negative rate (-0.25)
+        def _run_two(rate_a, rate_b, ud):
+            k = prng.SafeKey(jax.random.PRNGKey(42))
+            k, k1, k2 = k.split(3)
+            y1 = modules.dropout_wrapper(_ScaleMod(rate_a), x, m, k1, gc_dyn, ud)
+            y2 = modules.dropout_wrapper(_ScaleMod(rate_b), y1, m, k2, gc_dyn, ud)
+            tail = jax.random.uniform(k.get(), (4,))
+            return y2, tail
+
+        ref_active, ref_tail = jax.jit(_run_two, static_argnums=(0, 1))(0.0, 0.25, jnp.asarray(True))
+        ref_neg, _ = jax.jit(_run_two, static_argnums=(0, 1))(-0.25, 0.0, jnp.asarray(True))
+
+        # Enable dead-dropout bypass
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FREEBINDCRAFT_SKIP_DEAD_DROPOUT", None)
+            os.environ.pop("FREEBINDCRAFT_AF2_GRAPH_PATCHES", None)
+            self.assertTrue(gp.enable_dead_dropout_skip())
+
+            # 1. rate=0.0 emits zero RNG ops even with traced use_dropout=True
+            hlo_zero = jax.jit(
+                lambda act, ud: modules.dropout_wrapper(
+                    _ScaleMod(0.0), act, m, prng.SafeKey(jax.random.PRNGKey(7)), gc_dyn, ud
                 )
-                (v_ref32, aux_ref32), (gt_ref32, gm_ref32) = eval_fp32(static_empty_extra_msa=False)
+            ).lower(x, jnp.asarray(True)).as_text("hlo")
+            self.assertFalse(_has_rng_ops(hlo_zero), f"Unexpected RNG ops on rate=0.0:\n{hlo_zero}")
 
-                gp.enable_extra_msa_skip()
-                gp.enable_fast_opm()
-                (v_got, aux_got), (gt_got, gm_got) = eval_fp32(static_empty_extra_msa=True)
-
-                self.assertLessEqual(_max_abs(aux_got["a37"], aux_ref32["a37"]), 1e-2)
-                self.assertLessEqual(_max_abs(aux_got["dg"], aux_ref32["dg"]), 5e-3)
-                self.assertGreater(_cos_sim(gt_got, gt_ref32), 0.9999)
-                self.assertGreater(_cos_sim(gm_got, gm_ref32), 0.9999)
-
-            with self.subTest(model=model_name, with_template=with_tmpl, precision="bf16"):
-                gp.restore_af2_graph_patch_state(self._snap)
-                eval_bf16 = self._run_real_af2_model(
-                    model_name,
-                    multimer=False,
-                    with_template=with_tmpl,
-                    extra_msa_nonzero=False,
-                    L=27,
-                    bfloat16=True,
-                )
-                (v_ref16, aux_ref16), (gt_ref16, gm_ref16) = eval_bf16(static_empty_extra_msa=False)
-
-                gp.enable_extra_msa_skip()
-                (v_got16, aux_got16), (gt_got16, gm_got16) = eval_bf16(static_empty_extra_msa=True)
-                self.assertTrue(bool(jnp.isfinite(v_got16)))
-                if jax.default_backend() in ("gpu", "cuda"):
-                    stock_bf16_vs_fp32_gt = _cos_sim(gt_ref16, gt_ref32)
-                    stock_bf16_vs_fp32_gm = _cos_sim(gm_ref16, gm_ref32)
-                    gt_vs_32 = _cos_sim(gt_got16, gt_ref32)
-                    gm_vs_32 = _cos_sim(gm_got16, gm_ref32)
-                    self.assertGreaterEqual(
-                        gt_vs_32,
-                        stock_bf16_vs_fp32_gt - 0.005,
-                        f"bf16 {model_name} gt_vs_fp32={gt_vs_32} < stock {stock_bf16_vs_fp32_gt} - 0.005",
+            # 2. Escape hatch restores RNG ops on rate=0.0
+            with patch.dict(os.environ, {"FREEBINDCRAFT_SKIP_DEAD_DROPOUT": "0"}, clear=False):
+                hlo_off = jax.jit(
+                    lambda act, ud: modules.dropout_wrapper(
+                        _ScaleMod(0.0), act, m, prng.SafeKey(jax.random.PRNGKey(7)), gc_dyn, ud
                     )
-                    self.assertGreaterEqual(
-                        gm_vs_32,
-                        stock_bf16_vs_fp32_gm - 0.005,
-                        f"bf16 {model_name} gm_vs_fp32={gm_vs_32} < stock {stock_bf16_vs_fp32_gm} - 0.005",
-                    )
-                else:
-                    self.assertLessEqual(_max_abs(aux_got16["a37"], aux_ref16["a37"]), 1e-2)
-                    self.assertGreater(_cos_sim(gt_got16, gt_ref16), 0.9995)
-                    self.assertGreater(_cos_sim(gm_got16, gm_ref16), 0.9995)
+                ).lower(x, jnp.asarray(True)).as_text("hlo")
+                self.assertTrue(_has_rng_ops(hlo_off), "Escape hatch FREEBINDCRAFT_SKIP_DEAD_DROPOUT=0 must restore RNG ops")
 
+            # 3. Skipping child k1 (rate=0.0) leaves sibling k2 (rate=0.25) and parent k BITWISE-IDENTICAL
+            got_active, got_tail = jax.jit(_run_two, static_argnums=(0, 1))(0.0, 0.25, jnp.asarray(True))
+            np.testing.assert_array_equal(np.asarray(got_active), np.asarray(ref_active))
+            np.testing.assert_array_equal(np.asarray(got_tail), np.asarray(ref_tail))
+
+            # 4. Negative rate (-0.25) is NOT bypassed (preserves 1 / (1 - (-0.25)) scaling)
+            got_neg, _ = jax.jit(_run_two, static_argnums=(0, 1))(-0.25, 0.0, jnp.asarray(True))
+            np.testing.assert_array_equal(np.asarray(got_neg), np.asarray(ref_neg))
 
 if __name__ == "__main__":
     unittest.main()

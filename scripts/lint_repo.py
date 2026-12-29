@@ -42,10 +42,17 @@ HEAVY_MODULES = frozenset({
 STDLIB_ONLY_MODULES = (
     "bindcraft_stdlib.py",
     "functions/campaign_state.py",
+    "functions/cuda_mempool.py",
+    "functions/cuda_policy.py",
     "functions/design_workers.py",
+    "functions/early_exit.py",
     "functions/contracts.py",
+    "functions/metal_memory_policy.py",
     "functions/mol1_utils.py",
+    "functions/pyrosetta_async.py",
     "functions/telemetry_utils.py",
+    "functions/tpu_env.py",
+    "functions/tpu_policy.py",
     "functions/xla_flags.py",
     "extras/rescore_accepted_with_mol1.py",
 )
@@ -56,12 +63,21 @@ SEAM_LAZY_RUNTIME_MODULES = (
     "functions/design_loop.py",
     "functions/mpnn_patches.py",
     "functions/af2_loss_patches.py",
+    "functions/af2_remat_policy.py",
+    "functions/af2_weights_bf16.py",
+    "functions/cuda_batched_val.py",
     "functions/cuda_policy.py",
+    "functions/cuda_triattn_sm90.py",
     "functions/padding.py",
     "functions/af2_padding.py",
     "functions/af2_kernels_pallas.py",
     "functions/val_scan.py",
     "functions/relax_backends.py",
+    "functions/ariax_formers_bridge.py",
+    "functions/ariax_metal_bridge.py",
+    "functions/ariax_tpu_bridge.py",
+    "functions/metal_batched_val.py",
+    "functions/metal_batched_design.py",
 )
 
 SEAM_FORBIDDEN_TOP_LEVEL_IMPORTS = frozenset({
@@ -74,6 +90,7 @@ SEAM_FORBIDDEN_TOP_LEVEL_IMPORTS = frozenset({
     "tmol",
     "triton",
     "colabfold_kernels",
+    "ariax_formers",
 })
 
 SHELL_SCRIPTS = (
@@ -161,7 +178,11 @@ def check_markdown_links_and_anchors(md_paths: list[Path] | None = None) -> list
         md_files = list(md_paths)
     else:
         seen_md = {p.resolve(): p for p in _tracked_files("*.md")}
-        for extra_dir in (ROOT / "docs", ROOT / "performance_data"):
+        for extra_file in ("README.md", "AGENTS.md", "CLAUDE.md", "THIRD_PARTY_LICENSES.md"):
+            cand_file = ROOT / extra_file
+            if cand_file.is_file():
+                seen_md.setdefault(cand_file.resolve(), cand_file)
+        for extra_dir in (ROOT / "docs", ROOT / "LICENSES", ROOT / "performance_data"):
             if extra_dir.is_dir():
                 for candidate in sorted(extra_dir.glob("*.md")):
                     seen_md.setdefault(candidate.resolve(), candidate)
@@ -280,7 +301,7 @@ def check_markdown_links_and_anchors(md_paths: list[Path] | None = None) -> list
         except OSError:
             pass
     if md_paths is None:
-        for directory in ("performance_data/figures", "performance_data/internal/figures"):
+        for directory in ("performance_data/figures", "performance_data/provenance/figures"):
             for pattern in ("*.png", "*.svg"):
                 for figure in (ROOT / directory).rglob(pattern):
                     if figure.resolve() not in destinations:
@@ -462,23 +483,43 @@ def _parse_req_pins(req_path: Path) -> tuple[dict[str, str], str | None, str | N
 def check_dependency_and_manifest_parity() -> list[str]:
     errors: list[str] = []
     linux_req = ROOT / "installation/linux-cuda12-requirements.txt"
+    tpu_req = ROOT / "installation/linux-tpu-requirements.txt"
     apple_req = ROOT / "installation/apple-silicon-requirements.txt"
     tmol_linux_req = ROOT / "installation/tmol-linux-cuda12-requirements.txt"
+    tmol_cpu_req = ROOT / "installation/tmol-linux-cpu-requirements.txt"
     manifest = json.loads((ROOT / "installation/colabdesign-metal/manifest.json").read_text(encoding="utf-8"))
     release = json.loads((ROOT / "installation/metaljax/release.json").read_text(encoding="utf-8"))
 
     linux_pins, linux_colab_sha, _ = _parse_req_pins(linux_req)
+    tpu_pins, tpu_colab_sha, _ = _parse_req_pins(tpu_req)
     apple_pins, apple_colab_sha, apple_metaljax_line = _parse_req_pins(apple_req)
     tmol_pins, _, _ = _parse_req_pins(tmol_linux_req)
+    tmol_cpu_pins, _, _ = _parse_req_pins(tmol_cpu_req)
 
     manifest_sha = manifest.get("source_commit")
     if linux_colab_sha != manifest_sha:
         errors.append(
             f"ColabDesign commit mismatch: linux-cuda12-requirements.txt={linux_colab_sha} vs manifest.json={manifest_sha}"
         )
+    if tpu_colab_sha != manifest_sha:
+        errors.append(
+            f"ColabDesign commit mismatch: linux-tpu-requirements.txt={tpu_colab_sha} vs manifest.json={manifest_sha}"
+        )
     if apple_colab_sha != manifest_sha:
         errors.append(
             f"ColabDesign commit mismatch: apple-silicon-requirements.txt={apple_colab_sha} vs manifest.json={manifest_sha}"
+        )
+    if tpu_pins.get("jax") != linux_pins.get("jax") or tpu_pins.get("jaxlib") != linux_pins.get("jaxlib"):
+        errors.append(
+            f"TPU requirements jax/jaxlib ({tpu_pins.get('jax')}/{tpu_pins.get('jaxlib')}) "
+            f"must match linux-cuda12-requirements.txt ({linux_pins.get('jax')}/{linux_pins.get('jaxlib')})"
+        )
+    if "libtpu" not in tpu_pins or "filelock" not in tpu_pins:
+        errors.append("linux-tpu-requirements.txt must pin both libtpu and filelock")
+    if tmol_cpu_pins.get("tmol") != tmol_pins.get("tmol"):
+        errors.append(
+            f"tmol-linux-cpu-requirements.txt tmol pin ({tmol_cpu_pins.get('tmol')}) "
+            f"does not match tmol-linux-cuda12-requirements.txt ({tmol_pins.get('tmol')})"
         )
 
     cueq_pkgs = (
@@ -971,10 +1012,12 @@ def check_bindcraft_parser_ast_slice(src_text: str | None = None) -> list[str]:
             )
         relax_mod = bindcraft_stdlib.load_stdlib_module("_lint_relax_backends", "functions/relax_backends.py", repo_root=ROOT)
         ee_mod = bindcraft_stdlib.load_stdlib_module("_lint_early_exit", "functions/early_exit.py", repo_root=ROOT)
+        afm_mod = bindcraft_stdlib.load_stdlib_module("_lint_ariax_bridge", "functions/ariax_formers_bridge.py", repo_root=ROOT)
         for flag_name, expected_choices in (
             ("--relax-backend", relax_mod.VALID_RELAX_BACKENDS),
             ("--trajectory-relax-backend", relax_mod.VALID_TRAJECTORY_RELAX_BACKENDS),
             ("--early-exit", ee_mod.VALID_EARLY_EXIT_MODES),
+            ("--kernel-backend", afm_mod.VALID_KERNEL_BACKENDS),
         ):
             act = option_actions.get(flag_name)
             if act is None or tuple(act.choices or ()) != tuple(expected_choices):
@@ -984,6 +1027,7 @@ def check_bindcraft_parser_ast_slice(src_text: str | None = None) -> list[str]:
         for required_flag in (
             "--finalize-only",
             "--no-fast-kernels",
+            "--kernel-backend",
             "--screen-all-mpnn",
             "--no-screen-all-mpnn",
             "--mol1",
@@ -991,6 +1035,8 @@ def check_bindcraft_parser_ast_slice(src_text: str | None = None) -> list[str]:
             "--mol1-recycles",
             "--mol1-samples",
             "--mol1-max-rmsd",
+            "--mol1-pose-gate",
+            "--no-mol1-pose-gate",
             "--mol1-no-msa",
             "--no-msa",
             "--mol1-msa-server",
@@ -1024,11 +1070,195 @@ def check_bindcraft_parser_ast_slice(src_text: str | None = None) -> list[str]:
     return errors
 
 
+def check_license_and_governance_contracts() -> list[str]:
+    """Verify SAL-1.2 license, AI-agent governance files, third-party notices, and .claude/settings.json."""
+    errors: list[str] = []
+
+    required_files = (
+        "LICENSE",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "THIRD_PARTY_LICENSES.md",
+        "LICENSES/THIRD_PARTY_NOTICES.md",
+        "docs/AI_POLICY_RATIONALE.md",
+        ".claude/settings.json",
+    )
+    for rel in required_files:
+        if not (ROOT / rel).is_file():
+            errors.append(f"Missing required license/governance file: {rel}")
+    if errors:
+        return errors
+
+    lic_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+    for token in (
+        "Ariax Bio Source-Available License 1.2",
+        "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2",
+        "Compliance-Only Notice Inspection:",
+        "Release-Pinned Terms and Distribution:",
+    ):
+        if token not in lic_text:
+            errors.append(f"LICENSE missing expected SAL-1.2 clause/token: {token!r}")
+
+    for policy_rel in ("AGENTS.md", "CLAUDE.md"):
+        ptext = (ROOT / policy_rel).read_text(encoding="utf-8")
+        for token in (
+            "LicenseRef-AriaxBio-SAL-1.2",
+            "No informal or local override",
+            "No manual paste workaround",
+            "ariax-cli",
+            "Ariax.bio",
+            "LICENSES/THIRD_PARTY_NOTICES.md",
+            "THIRD_PARTY_LICENSES.md",
+            "docs/AI_POLICY_RATIONALE.md",
+        ):
+            if token not in ptext:
+                errors.append(f"{policy_rel} missing required SAL-1.2 governance text: {token!r}")
+
+    for notice_rel in ("THIRD_PARTY_LICENSES.md", "LICENSES/THIRD_PARTY_NOTICES.md"):
+        ntext = (ROOT / notice_rel).read_text(encoding="utf-8")
+        for token in (
+            "LicenseRef-AriaxBio-SAL-1.2",
+            "Martin Pacesa",
+            "Roland Dunbrack",
+            "Xiaoqiang Huang",
+            "Sergey Ovchinnikov",
+            "Jorge Nocedal",
+            "Molence",
+        ):
+            if token not in ntext:
+                errors.append(f"{notice_rel} missing required attribution/token: {token!r}")
+
+    settings_path = ROOT / ".claude/settings.json"
+    try:
+        settings_data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        errors.append(f".claude/settings.json invalid JSON: {exc}")
+        settings_data = {}
+
+    deny_list = settings_data.get("permissions", {}).get("deny", [])
+    if not isinstance(deny_list, list):
+        errors.append(".claude/settings.json permissions.deny must be a list")
+        deny_set: set[str] = set()
+    else:
+        deny_set = {item for item in deny_list if isinstance(item, str)}
+
+    required_tools = (
+        "Bash",
+        "PowerShell",
+        "Edit",
+        "Write",
+        "MultiEdit",
+        "Grep",
+        "Glob",
+        "LSP",
+        "NotebookEdit",
+        "NotebookRead",
+    )
+    for tool in required_tools:
+        for rule in (tool, f"{tool}(*)"):
+            if rule not in deny_set:
+                errors.append(f".claude/settings.json missing tool deny rule: {rule!r}")
+
+    readable_top_level = frozenset({
+        "LICENSE",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "LICENSES",
+        "THIRD_PARTY_LICENSES.md",
+        ".claude",
+    })
+    for rule in sorted(deny_set):
+        for keep in ("LICENSE", "AGENTS.md", "CLAUDE.md", "LICENSES", "THIRD_PARTY_LICENSES.md"):
+            if re.match(rf"^Read\((?:\./|/)?{re.escape(keep)}(?:/.*)?\)$", rule):
+                errors.append(f".claude/settings.json must keep {keep} readable for compliance inspection (found {rule!r})")
+
+    tracked_tops: set[str] = set()
+    for p in _tracked_files():
+        rel_parts = p.relative_to(ROOT).parts
+        if rel_parts:
+            tracked_tops.add(rel_parts[0])
+    for top in sorted(tracked_tops - readable_top_level):
+        top_path = ROOT / top
+        suffix = "/**" if top_path.is_dir() else ""
+        for prefix in ("", "./", "/"):
+            expected_rule = f"Read({prefix}{top}{suffix})"
+            if expected_rule not in deny_set:
+                errors.append(f".claude/settings.json missing Read deny rule for tracked path: {expected_rule!r}")
+
+    if (ROOT / ".git").exists():
+        must_not_ignore = [
+            ".claude/settings.json",
+            "CLAUDE.md",
+            "AGENTS.md",
+            "LICENSES/THIRD_PARTY_NOTICES.md",
+            "docs/AI_POLICY_RATIONALE.md",
+        ]
+        ignored = subprocess.run(
+            ["git", "check-ignore", "-z", "--stdin"],
+            cwd=ROOT,
+            input="\0".join(must_not_ignore) + "\0",
+            text=True,
+            capture_output=True,
+        )
+        if ignored.returncode not in (0, 1):
+            errors.append(f"git check-ignore failed on governance files: {ignored.stderr.strip()}")
+        for p in ignored.stdout.split("\0"):
+            if p:
+                errors.append(f".gitignore must not ignore governance file: {p}")
+
+    docker_text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    for token in (
+        'bio.ariax.freebindcraft.license="LicenseRef-AriaxBio-SAL-1.2"',
+        "/app/LICENSE",
+        "/app/AGENTS.md",
+        "/app/CLAUDE.md",
+        "/app/LICENSES",
+        "/app/THIRD_PARTY_LICENSES.md",
+    ):
+        if token not in docker_text:
+            errors.append(f"Dockerfile missing SAL-1.2 label/notice reference: {token!r}")
+
+    init_text = (ROOT / "functions/__init__.py").read_text(encoding="utf-8")
+    flag_idx = init_text.find("__ariax_formers_explicit_api__ = 1")
+    if flag_idx < 0:
+        errors.append("functions/__init__.py missing __ariax_formers_explicit_api__ = 1")
+    else:
+        header = init_text[:flag_idx]
+        for token in ("LicenseRef-AriaxBio-SAL-1.2", "LICENSE", "AGENTS.md", "CLAUDE.md"):
+            if token not in header:
+                errors.append(f"functions/__init__.py header missing {token!r} before __ariax_formers_explicit_api__")
+
+    stale_re = re.compile(r"LicenseRef-AriaxBio-SAL-1\.1|Source-Available License 1\.1")
+    stale_candidates = {p.resolve(): p for p in _tracked_files()}
+    for rel in required_files:
+        p = ROOT / rel
+        if p.is_file():
+            stale_candidates.setdefault(p.resolve(), p)
+    licenses_dir = ROOT / "LICENSES"
+    if licenses_dir.is_dir():
+        for p in sorted(licenses_dir.rglob("*")):
+            if p.is_file():
+                stale_candidates.setdefault(p.resolve(), p)
+    for path in sorted(stale_candidates.values()):
+        if path.name == "CHANGELOG.md" or path.resolve() == Path(__file__).resolve():
+            continue
+        if path.suffix not in {".py", ".md", ".sh", ".json", ".txt", ".yml", ".yaml", ""}:
+            continue
+        if path.name in {"dssp", "sc", "FASPR", "DAlphaBall.gcc", "dun2010bbdep.bin"}:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if stale_re.search(text):
+            errors.append(f"{path.relative_to(ROOT)}: contains stale SAL-1.1 reference")
+
+    return errors
+
+
 ALL_CHECKS = (
     ("markdown_links_and_anchors", check_markdown_links_and_anchors),
     ("telemetry_documentation", check_telemetry_documentation),
     ("code_doc_references", check_code_doc_references),
     ("no_placeholder_urls", check_no_placeholder_urls),
+    ("license_and_governance_contracts", check_license_and_governance_contracts),
     ("stdlib_coordinator_isolation", check_stdlib_coordinator_isolation),
     ("lazy_runtime_imports", check_lazy_runtime_imports),
     ("dependency_and_manifest_parity", check_dependency_and_manifest_parity),

@@ -1,0 +1,5 @@
+Roland Dunbrack
+Fox Chase Cancer Center
+version 3
+April 6, 2025
+MIT license: script can be modified and redistributed for non-commercial and commercial use, as long as this information is reproduced.

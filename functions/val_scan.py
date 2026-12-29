@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Lane B1 validation recycle & single-trunk ``jax.lax.scan`` hooks.
 
@@ -68,6 +68,16 @@ def _is_cuda_backend() -> bool:
         return False
 
 
+def _is_metal_backend() -> bool:
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        return False
+    try:
+        return str(jax_mod.default_backend()).lower() == "metal"
+    except Exception:
+        return False
+
+
 def _cuda_fast_kernels_disabled(*, environ: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
     raw = env.get(CUDA_FAST_KERNELS_ENV)
@@ -124,7 +134,10 @@ def is_validation_only_model(model) -> bool:
     if gc is not None and _has_fbc_val_only_flag(gc):
         return af2_kernels_pallas.is_validation_only_config(gc)
 
-    return bool(getattr(model, "_fbc_cuda_validation_only", False))
+    return bool(
+        getattr(model, "_fbc_cuda_validation_only", False)
+        or getattr(model, "_fbc_tpu_validation_only", False)
+    )
 
 
 def _resolve_active_runner(model_dict: Mapping[str, Any]):
@@ -196,22 +209,41 @@ def _parse_bool_toggle(
     return bool(default)
 
 
+def _is_tpu_backend() -> bool:
+    try:
+        import jax
+
+        return str(jax.default_backend()).lower() == "tpu"
+    except Exception:
+        return False
+
+
+def _tpu_fast_kernels_disabled(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    return str(env.get("FREEBINDCRAFT_TPU_FAST_KERNELS", "1")).strip().lower() in _FALSE_ENV_VALUES
+
+
 def val_single_trunk_scan_enabled(
     advanced_settings: Mapping[str, Any] | None = None,
     *,
     model=None,
     environ: Mapping[str, str] | None = None,
     is_cuda: bool | None = None,
+    is_tpu: bool | None = None,
 ) -> bool:
     """Return True when single-trunk ``jax.lax.scan`` validation is enabled.
 
-    Enabled **by default on CUDA** when ``FREEBINDCRAFT_CUDA_FAST_KERNELS`` is
-    not disabled; opt out via ``BINDCRAFT_VAL_SINGLE_TRUNK_SCAN=0|false|off``,
-    ``advanced_settings["val_single_trunk_scan"] = False``, or
-    ``FREEBINDCRAFT_CUDA_FAST_KERNELS=0``. Always ``False`` on CPU/Metal.
+    Enabled **by default on CUDA and Cloud TPU** when backend fast kernels are
+    not disabled; opt out via ``BINDCRAFT_VAL_SINGLE_TRUNK_SCAN=0|false|off`` or
+    ``advanced_settings["val_single_trunk_scan"] = False``. Always ``False`` on CPU/Metal.
     """
-    # Validate explicit env/settings types eagerly even on non-CUDA hosts.
+    # Validate explicit env/settings types eagerly even on non-CUDA/TPU hosts.
     cuda_active = _is_cuda_backend() if is_cuda is None else bool(is_cuda)
+    tpu_active = (
+        False
+        if (is_cuda is True and is_tpu is None)
+        else (_is_tpu_backend() if is_tpu is None else bool(is_tpu))
+    )
     toggled = _parse_bool_toggle(
         VAL_SINGLE_TRUNK_SCAN_ENV,
         "val_single_trunk_scan",
@@ -220,11 +252,15 @@ def val_single_trunk_scan_enabled(
         environ=environ,
         default=True,
     )
-    if _cuda_fast_kernels_disabled(environ=environ):
-        return False
-    if not cuda_active:
-        return False
-    return bool(toggled)
+    if cuda_active:
+        if _cuda_fast_kernels_disabled(environ=environ):
+            return False
+        return bool(toggled)
+    if tpu_active:
+        if _tpu_fast_kernels_disabled(environ=environ):
+            return False
+        return bool(toggled)
+    return False
 
 
 def val_device_scalars_enabled(
@@ -273,6 +309,10 @@ def can_use_single_trunk_scan(
         return False
     if n_rec <= 0:
         return False
+    # Keep single-trunk model scan strictly CUDA-only on Metal so it never
+    # interferes with sequence-batched Metal validation (functions/metal_batched_val.py).
+    if is_cuda is None and _is_metal_backend():
+        return False
     if not val_single_trunk_scan_enabled(
         advanced_settings=advanced_settings,
         model=model,
@@ -317,11 +357,11 @@ def _resolve_cuda_ln_policy(
     environ: Mapping[str, str] | None = None,
     is_cuda: bool | None = None,
     role: str = "val",
-) -> tuple[str, str]:
-    """Return ``(cuda_ln_mode, cuda_ln_scope)`` safely for cache and policy signatures."""
+) -> tuple[str, str, tuple[object, ...] | None]:
+    """Return ``(cuda_ln_mode, cuda_ln_scope, cuda_ln_tuning_sig)`` safely for cache and policy signatures."""
     eff_cuda = _is_cuda_backend() if is_cuda is None else bool(is_cuda)
     if not eff_cuda:
-        return "stock", "off"
+        return "stock", "off", None
     env = os.environ if environ is None else environ
     try:
         cuda_mod = sys.modules.get("functions.cuda_utils")
@@ -332,10 +372,56 @@ def _resolve_cuda_ln_policy(
             mode = cuda_mod.active_cuda_layernorm_mode(
                 env=env, is_cuda=True, role=role
             )
-            return mode, scope
+            tuning_sig = None
+            if mode == "pallas":
+                ln_mod = sys.modules.get("functions.pallas_ln_cuda")
+                if ln_mod is None:
+                    from . import pallas_ln_cuda as ln_mod
+                if ln_mod is not None:
+                    tuning_sig = ln_mod.resolve_ln_policy_signature(env=env, is_cuda=True)
+            return mode, scope, tuning_sig
     except Exception:
         pass
-    return "stock", "off"
+    return "stock", "off", None
+
+
+def _resolve_cuda_transition_policy(
+    *,
+    environ: Mapping[str, str] | None = None,
+    is_cuda: bool | None = None,
+) -> tuple[object, ...]:
+    """Return canonical hashable CUDA Transition policy tuple for cache/policy signatures."""
+    eff_cuda = _is_cuda_backend() if is_cuda is None else bool(is_cuda)
+    if not eff_cuda:
+        return ("stock",)
+    env = os.environ if environ is None else environ
+    try:
+        pt_mod = sys.modules.get("functions.pallas_transition_cuda")
+        if pt_mod is None:
+            from . import pallas_transition_cuda as pt_mod
+        if pt_mod is not None:
+            return pt_mod.resolve_transition_policy_signature(env=env, is_cuda=True)
+    except Exception:
+        pass
+    return ("stock",)
+
+
+def _resolve_tpu_policy_sig_tokens(
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Return canonical TPU attention/remat policy tokens for compile signatures."""
+    env = os.environ if environ is None else environ
+    tpu_attn = (
+        "off"
+        if (
+            _tpu_fast_kernels_disabled(environ=env)
+            or str(env.get("FREEBINDCRAFT_TPU_FLASH_ATTN", "1")).strip().lower() in _FALSE_ENV_VALUES
+        )
+        else str(env.get("FREEBINDCRAFT_TPU_TRI_ATTN_IMPL", "auto")).strip().lower()
+    )
+    tpu_remat = str(env.get("FREEBINDCRAFT_TPU_REMAT_POLICY", "auto")).strip().lower()
+    return f"tpu_attn:{tpu_attn}", f"tpu_remat:{tpu_remat}"
 
 
 def _cuda_ln_val_ctx(active: bool):
@@ -403,12 +489,83 @@ def resolve_validation_static_no_dropout(
     return bool(allow_missing_opt)
 
 
+def _resolve_cuda_tri_attn_policy_sig(
+    *,
+    environ: Mapping[str, str] | None = None,
+    is_cuda: bool,
+) -> tuple[str, int, str | int]:
+    """Return canonical TriAttn policy signature without importing JAX/CUDA runtime."""
+    from . import cuda_triattn_sm90
+
+    return cuda_triattn_sm90.resolve_tri_attn_policy_signature(
+        is_cuda=bool(is_cuda), environ=environ
+    )
+
+
+def _resolve_cuda_remat_policy_sig(
+    *,
+    environ: Mapping[str, str] | None = None,
+    is_cuda: bool,
+    validation_mode: bool = False,
+) -> tuple[str, int | None]:
+    """Return canonical Evoformer remat policy signature without importing JAX/Haiku."""
+    from . import af2_remat_policy
+
+    return af2_remat_policy.resolve_remat_policy_signature(
+        is_cuda=bool(is_cuda),
+        validation_mode=bool(validation_mode),
+        environ=environ,
+    )
+
+
+def _metal_fast_kernels_disabled(*, environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    raw = env.get("FREEBINDCRAFT_METAL_FAST_KERNELS")
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in _FALSE_ENV_VALUES
+
+
+def _resolve_graph_pruning_and_metal_policy_tokens(
+    *,
+    environ: Mapping[str, str],
+    is_cuda: bool,
+    is_tpu: bool,
+    is_metal: bool,
+) -> tuple[object, ...]:
+    """Capture shared 6f91e3c AF2 graph-pruning and Metal fbc7 kernel policy knobs."""
+    no_fk = str(environ.get("FREEBINDCRAFT_NO_FAST_KERNELS", "")).strip().lower() in _TRUE_ENV_VALUES
+    gp_on = (
+        str(environ.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _FALSE_ENV_VALUES
+        and not no_fk
+        and not (is_cuda and _cuda_fast_kernels_disabled(environ=environ))
+        and not (is_tpu and _tpu_fast_kernels_disabled(environ=environ))
+        and not (is_metal and _metal_fast_kernels_disabled(environ=environ))
+    )
+    msacol = gp_on and str(environ.get("FREEBINDCRAFT_MSACOL_NSEQ1_COLLAPSE", "1")).strip().lower() not in _FALSE_ENV_VALUES
+    dead_prng = gp_on and str(environ.get("FREEBINDCRAFT_SKIP_DEAD_PRNG", "1")).strip().lower() not in _FALSE_ENV_VALUES
+    tmpl_skip = gp_on and str(environ.get("FREEBINDCRAFT_TEMPLATE_ZERO_SKIP", "1")).strip().lower() not in _FALSE_ENV_VALUES
+    if not is_metal:
+        return (msacol, dead_prng, tmpl_skip, None)
+    metal_fk = (not no_fk) and (not _metal_fast_kernels_disabled(environ=environ))
+    sm_hoist = gp_on and str(environ.get("FREEBINDCRAFT_SM_HOIST_IPA_BIAS", "1")).strip().lower() not in _FALSE_ENV_VALUES
+    sm_sc = gp_on and str(environ.get("FREEBINDCRAFT_SM_FINAL_ITER_SC", "1")).strip().lower() not in _FALSE_ENV_VALUES
+    trimul_ln = metal_fk and str(environ.get("FREEBINDCRAFT_METAL_TRIMUL_FUSED_LN", "1")).strip().lower() not in _FALSE_ENV_VALUES
+    pair_nax = metal_fk and str(environ.get("FREEBINDCRAFT_METAL_PAIR_TRANS_NAX", "1")).strip().lower() not in _FALSE_ENV_VALUES
+    evo_post = (
+        "off"
+        if (not metal_fk or str(environ.get("FREEBINDCRAFT_METAL_EVO_POST_OP", "auto")).strip().lower() in _FALSE_ENV_VALUES)
+        else (str(environ.get("FREEBINDCRAFT_METAL_EVO_POST_OP", "auto")).strip().lower() or "auto")
+    )
+    return (msacol, dead_prng, tmpl_skip, (metal_fk, sm_hoist, sm_sc, trimul_ln, pair_nax, evo_post))
+
+
 def resolve_validation_policy_signature(
     advanced_settings: Mapping[str, Any] | None = None,
     *,
     backend: str | None = None,
     environ: Mapping[str, str] | None = None,
-) -> tuple[bool, bool, str | None, int, bool, bool, bool, str, str]:
+) -> tuple[object, ...]:
     """Return canonical validation-policy tuple for resident models and disk shape keys."""
     from . import af2_kernels_pallas
 
@@ -418,8 +575,18 @@ def resolve_validation_policy_signature(
         if backend is not None
         else _is_cuda_backend()
     )
+    is_tpu = (
+        str(backend).lower() == "tpu"
+        if backend is not None
+        else _is_tpu_backend()
+    )
+    is_metal = (
+        str(backend).lower() == "metal"
+        if backend is not None
+        else _is_metal_backend()
+    )
     use_scan = val_single_trunk_scan_enabled(
-        advanced_settings=advanced_settings, environ=env, is_cuda=is_cuda
+        advanced_settings=advanced_settings, environ=env, is_cuda=is_cuda, is_tpu=is_tpu
     )
     use_scalars = val_device_scalars_enabled(
         advanced_settings=advanced_settings, environ=env
@@ -431,7 +598,15 @@ def resolve_validation_policy_signature(
         str(env.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _FALSE_ENV_VALUES
         and str(env.get("FREEBINDCRAFT_SKIP_DEAD_DROPOUT", "1")).strip().lower() not in _FALSE_ENV_VALUES
         and not (is_cuda and _cuda_fast_kernels_disabled(environ=env))
+        and not (is_tpu and _tpu_fast_kernels_disabled(environ=env))
     )
+    sm_opt = (
+        str(env.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _FALSE_ENV_VALUES
+        and str(env.get("FREEBINDCRAFT_AF2_SM_OPT", "1")).strip().lower() not in _FALSE_ENV_VALUES
+        and not (is_cuda and _cuda_fast_kernels_disabled(environ=env))
+        and not (is_tpu and _tpu_fast_kernels_disabled(environ=env))
+    )
+    sm_final_sc = str(env.get("FREEBINDCRAFT_AF2_SM_FINAL_ONLY_SC", "auto")).strip().lower() or "auto"
     raw_tm_pb = str(env.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
     trimul_post_bias = (
         "off"
@@ -443,8 +618,29 @@ def resolve_validation_policy_signature(
         )
         else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
     )
-    cuda_ln_mode, cuda_ln_scope = _resolve_cuda_ln_policy(
-        environ=env, is_cuda=is_cuda, role="val"
+    tri_attn_sig = _resolve_cuda_tri_attn_policy_sig(environ=env, is_cuda=is_cuda)
+    if is_tpu:
+        cuda_ln_mode, cuda_ln_scope = _resolve_tpu_policy_sig_tokens(environ=env)
+        cuda_ln_tuning = None
+    else:
+        cuda_ln_mode, cuda_ln_scope, cuda_ln_tuning = _resolve_cuda_ln_policy(
+            environ=env, is_cuda=is_cuda, role="val"
+        )
+    cuda_trans_policy = _resolve_cuda_transition_policy(
+        environ=env, is_cuda=is_cuda
+    )
+    from . import af2_weights_bf16
+
+    bf16_weights = bool(
+        af2_weights_bf16.bf16_weights_enabled(env=env, is_cuda=is_cuda)
+    )
+    gp_metal_tokens = _resolve_graph_pruning_and_metal_policy_tokens(
+        environ=env, is_cuda=is_cuda, is_tpu=is_tpu, is_metal=is_metal
+    )
+    from . import ariax_formers_bridge
+
+    ariax_token = ariax_formers_bridge.resolve_policy_signature_token(
+        is_cuda=is_cuda, is_tpu=is_tpu, is_metal=is_metal, environ=env
     )
     return (
         use_scan,
@@ -453,22 +649,39 @@ def resolve_validation_policy_signature(
         val_tm_min_n,
         val_strict,
         skip_dead_dropout,
+        sm_opt,
+        sm_final_sc,
         trimul_post_bias,
+        cuda_ln_tuning,
+        cuda_trans_policy,
+        tri_attn_sig,
+        bf16_weights,
+        gp_metal_tokens,
         cuda_ln_mode,
         cuda_ln_scope,
+        ariax_token,
     )
+
+
+# Canonical length & index of `val_tm` inside `resolve_validation_policy_signature()`.
+# Shared with `runtime_lifecycle._recompute_shape_key_after_val_cueq_fallback()` so
+# adding fields to the signature can never silently shift the fallback mutation offset.
+VAL_POLICY_SIG_LEN: int = 17
+VAL_POLICY_SIG_VAL_TM_IDX: int = 2
 
 
 def resolve_design_graph_policy_signature(
     *,
     backend: str | None = None,
     environ: Mapping[str, str] | None = None,
-) -> tuple[bool, bool, str, str, str]:
-    """Return canonical design graph-policy tuple ``(a1_env, a1_active, a2_post_bias, ln_mode, ln_scope)``.
+) -> tuple[object, ...]:
+    """Return canonical design graph-policy tuple for resident models and compile keys.
 
     Ensures resident ``TrajectoryDesignRuntime`` models and disk/compile keys invalidate
-    immediately whenever A1 (dead-dropout skip), A2 (tri-mul post-bias), or CUDA Pallas
-    LayerNorm scope/backend policies toggle.
+    immediately whenever A1 (dead-dropout skip), 1A (StructureModule IPA/sidechain opt),
+    A2 (tri-mul post-bias), CUDA Pallas LayerNorm scope/tuning knobs, CUDA fused
+    Transition, SM90 TriAttn backend/min-len/chunk_b knobs, Evoformer remat policies,
+    shared AF2 graph-pruning toggles, or Metal fbc7 kernel toggles change.
     """
     env = os.environ if environ is None else environ
     is_cuda = (
@@ -476,12 +689,30 @@ def resolve_design_graph_policy_signature(
         if backend is not None
         else _is_cuda_backend()
     )
+    is_tpu = (
+        str(backend).lower() == "tpu"
+        if backend is not None
+        else _is_tpu_backend()
+    )
+    is_metal = (
+        str(backend).lower() == "metal"
+        if backend is not None
+        else _is_metal_backend()
+    )
     a1_env = (
         str(env.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _FALSE_ENV_VALUES
         and str(env.get("FREEBINDCRAFT_SKIP_DEAD_DROPOUT", "1")).strip().lower() not in _FALSE_ENV_VALUES
         and not (is_cuda and _cuda_fast_kernels_disabled(environ=env))
+        and not (is_tpu and _tpu_fast_kernels_disabled(environ=env))
+    )
+    sm_opt_env = (
+        str(env.get("FREEBINDCRAFT_AF2_GRAPH_PATCHES", "1")).strip().lower() not in _FALSE_ENV_VALUES
+        and str(env.get("FREEBINDCRAFT_AF2_SM_OPT", "1")).strip().lower() not in _FALSE_ENV_VALUES
+        and not (is_cuda and _cuda_fast_kernels_disabled(environ=env))
+        and not (is_tpu and _tpu_fast_kernels_disabled(environ=env))
     )
     a1_active = False
+    sm_opt_active = False
     try:
         gp_mod = sys.modules.get("functions.af2_graph_patches")
         if gp_mod is None:
@@ -491,8 +722,14 @@ def resolve_design_graph_policy_signature(
             if environ is None
             else bool(getattr(gp_mod, "_SKIP_DEAD_DROPOUT_ENABLED", False) and a1_env)
         )
+        sm_opt_active = (
+            bool(gp_mod.is_af2_sm_opt_active())
+            if environ is None
+            else bool(getattr(gp_mod, "_AF2_SM_OPT_ENABLED", False) and sm_opt_env)
+        )
     except Exception:
         a1_active = False
+        sm_opt_active = False
     raw_tm_pb = str(env.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
     a2_post_bias = (
         "off"
@@ -504,10 +741,51 @@ def resolve_design_graph_policy_signature(
         )
         else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
     )
-    cuda_ln_mode, cuda_ln_scope = _resolve_cuda_ln_policy(
-        environ=env, is_cuda=is_cuda, role="design"
+    tri_attn_sig = _resolve_cuda_tri_attn_policy_sig(environ=env, is_cuda=is_cuda)
+    remat_sig = _resolve_cuda_remat_policy_sig(
+        environ=env, is_cuda=is_cuda, validation_mode=False
     )
-    return (a1_env, a1_active, a2_post_bias, cuda_ln_mode, cuda_ln_scope)
+    if is_tpu:
+        cuda_ln_mode, cuda_ln_scope = _resolve_tpu_policy_sig_tokens(environ=env)
+        cuda_ln_tuning = None
+    else:
+        cuda_ln_mode, cuda_ln_scope, cuda_ln_tuning = _resolve_cuda_ln_policy(
+            environ=env, is_cuda=is_cuda, role="design"
+        )
+    cuda_trans_policy = _resolve_cuda_transition_policy(
+        environ=env, is_cuda=is_cuda
+    )
+    from . import af2_weights_bf16
+
+    bf16_weights = bool(
+        af2_weights_bf16.bf16_weights_enabled(env=env, is_cuda=is_cuda)
+    )
+    sm_final_sc = str(env.get("FREEBINDCRAFT_AF2_SM_FINAL_ONLY_SC", "auto")).strip().lower() or "auto"
+    gp_metal_tokens = _resolve_graph_pruning_and_metal_policy_tokens(
+        environ=env, is_cuda=is_cuda, is_tpu=is_tpu, is_metal=is_metal
+    )
+    from . import ariax_formers_bridge
+
+    ariax_token = ariax_formers_bridge.resolve_policy_signature_token(
+        is_cuda=is_cuda, is_tpu=is_tpu, is_metal=is_metal, environ=env
+    )
+    return (
+        a1_env,
+        a1_active,
+        sm_opt_env,
+        sm_opt_active,
+        sm_final_sc,
+        a2_post_bias,
+        cuda_ln_tuning,
+        cuda_trans_policy,
+        tri_attn_sig,
+        remat_sig,
+        bf16_weights,
+        gp_metal_tokens,
+        cuda_ln_mode,
+        cuda_ln_scope,
+        ariax_token,
+    )
 
 
 def is_val_single_trunk_scan_active() -> bool:
@@ -536,13 +814,15 @@ def enable_val_single_trunk_scan(
     global _VAL_SINGLE_TRUNK_SCAN_ACTIVE
 
     cuda_active = _is_cuda_backend()
+    tpu_active = _is_tpu_backend()
     if require_cuda and not cuda_active:
         _VAL_SINGLE_TRUNK_SCAN_ACTIVE = False
         return False
 
     if not val_single_trunk_scan_enabled(
         environ=environ,
-        is_cuda=cuda_active if require_cuda else True,
+        is_cuda=False if tpu_active else (cuda_active if require_cuda else True),
+        is_tpu=tpu_active,
     ):
         _VAL_SINGLE_TRUNK_SCAN_ACTIVE = False
         return False
@@ -876,7 +1156,9 @@ def _build_real_af2_trunk_and_heads(model, runner, *, static_no_dropout: bool = 
                         emb = modules_multimer.EmbeddingsAndEvoformer(cfg.embeddings_and_evoformer, gc)
                         reps = emb(recycled_batch, safe_key=safe_subkey)
                     fold_mod = folding_multimer.StructureModule(cfg.heads.structure_module, gc)
-                    sm_out = dict(fold_mod(reps, recycled_batch))
+                    from . import af2_graph_patches as _af2_gp_sm
+                    with _af2_gp_sm.sm_all_sidechains_context(keep_sidechains):
+                        sm_out = dict(fold_mod(reps, recycled_batch))
                     sm_act = sm_out.pop("act")
                     prev_pos = sm_out.pop("final_atom_positions")
                     new_prev = {
@@ -896,7 +1178,9 @@ def _build_real_af2_trunk_and_heads(model, runner, *, static_no_dropout: bool = 
                     emb = modules.EmbeddingsAndEvoformer(cfg.embeddings_and_evoformer, gc)
                     reps = emb(recycled_batch)
                 fold_mod = folding.StructureModule(cfg.heads.structure_module, gc)
-                sm_out = dict(fold_mod(reps, recycled_batch))
+                from . import af2_graph_patches as _af2_gp_sm
+                with _af2_gp_sm.sm_all_sidechains_context(keep_sidechains):
+                    sm_out = dict(fold_mod(reps, recycled_batch))
                 sm_reps = sm_out.pop("representations")
                 sm_act = sm_reps["structure_module"]
                 prev_pos = sm_out.pop("final_atom_positions")
@@ -1203,11 +1487,23 @@ def build_single_trunk_validation_fns(
             trunk_res = trunk_fn(params, model_params, shared_inputs, init_prev, keys_arr)
             return heads_fn(params, model_params, shared_inputs, trunk_res)
 
+    from . import ariax_formers_bridge
+
+    scan_cfg = getattr(active_runner, "config", None) if active_runner is not None else getattr(model, "_cfg", None)
+    predict_jitted = ariax_formers_bridge.wrap_af2_jitted_callable(
+        _predict_single_trunk,
+        cfg=scan_cfg,
+        stopped_recycle=False,
+        model_params_idx=1,
+        inputs_idx=2,
+        jax_mod=jax_mod,
+    )
+
     return {
         "mode": split_mode,
         "trunk_fn": trunk_fn,
         "heads_fn": heads_fn,
-        "predict_fn": jax_mod.jit(_predict_single_trunk),
+        "predict_fn": predict_jitted,
     }
 
 
@@ -1460,9 +1756,11 @@ def build_validation_scan_cache_sig(
     keep_sidechains = bool(getattr(model, "protocol", "") == "partial" and a.get("use_sidechains", False))
     raw_tm_pb = str(os.environ.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
     trimul_post_bias = "off" if raw_tm_pb in _FALSE_ENV_VALUES else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
-    cuda_ln_mode, cuda_ln_scope = _resolve_cuda_ln_policy(
+    cuda_ln_mode, cuda_ln_scope, cuda_ln_tuning = _resolve_cuda_ln_policy(
         role="val" if is_validation_only_model(model) else "design"
     )
+    cuda_trans_policy = _resolve_cuda_transition_policy()
+    tri_attn_sig = _resolve_cuda_tri_attn_policy_sig(is_cuda=_is_cuda_backend())
     if getattr(model, "_fbc_padded_validation", False):
         len_sig = (
             "padded",
@@ -1476,6 +1774,11 @@ def build_validation_scan_cache_sig(
             getattr(model, "_binder_len", None),
             tuple(getattr(model, "_lengths", ()) or ()),
         )
+    from . import ariax_formers_bridge
+
+    ariax_token = ariax_formers_bridge.resolve_policy_signature_token(
+        is_cuda=_is_cuda_backend(), is_tpu=_is_tpu_backend(), is_metal=_is_metal_backend()
+    )
     return (
         id(active_runner),
         id(raw_fn),
@@ -1498,9 +1801,14 @@ def build_validation_scan_cache_sig(
         af2_kernels_pallas.active_validation_strict_backend(),
         resolved_static_no_dropout,
         af2_graph_patches.is_dead_dropout_skip_active(),
+        af2_graph_patches.is_af2_sm_opt_active(),
         trimul_post_bias,
+        cuda_ln_tuning,
+        cuda_trans_policy,
+        tri_attn_sig,
         cuda_ln_mode,
         cuda_ln_scope,
+        ariax_token,
     )
 
 
@@ -1685,15 +1993,21 @@ def _sync_single_pass_val_policy(model) -> tuple:
 
     raw_tm_pb = str(os.environ.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
     trimul_post_bias = "off" if raw_tm_pb in _FALSE_ENV_VALUES else ("all" if raw_tm_pb in ("all", "force", "grad") else "val_aligned8")
-    cuda_ln_mode, cuda_ln_scope = _resolve_cuda_ln_policy(
+    cuda_ln_mode, cuda_ln_scope, cuda_ln_tuning = _resolve_cuda_ln_policy(
         role="val" if is_validation_only_model(model) else "design"
     )
+    cuda_trans_policy = _resolve_cuda_transition_policy()
+    tri_attn_sig = _resolve_cuda_tri_attn_policy_sig(is_cuda=_is_cuda_backend())
     cur_policy = (
         af2_kernels_pallas.active_validation_tri_mul_backend(),
         af2_kernels_pallas.active_validation_strict_backend(),
         af2_kernels_pallas._val_trimul_min_n(),
         af2_graph_patches.is_dead_dropout_skip_active(),
+        af2_graph_patches.is_af2_sm_opt_active(),
         trimul_post_bias,
+        cuda_ln_tuning,
+        cuda_trans_policy,
+        tri_attn_sig,
         cuda_ln_mode,
         cuda_ln_scope,
     )
@@ -1920,9 +2234,11 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                             raw_prev_fn = getattr(raw_prev_fn, "_fbc_compile_lock_orig", raw_prev_fn)
                         raw_tm_pb_f = str(os.environ.get("FREEBINDCRAFT_CUDA_TRIMUL_POST_BIAS", "1")).strip().lower()
                         trimul_post_bias_f = "off" if raw_tm_pb_f in _FALSE_ENV_VALUES else ("all" if raw_tm_pb_f in ("all", "force", "grad") else "val_aligned8")
-                        cuda_ln_mode_f, cuda_ln_scope_f = _resolve_cuda_ln_policy(
+                        cuda_ln_mode_f, cuda_ln_scope_f, cuda_ln_tuning_f = _resolve_cuda_ln_policy(
                             role="val" if is_validation_only_model(self) else "design"
                         )
+                        cuda_trans_policy_f = _resolve_cuda_transition_policy()
+                        tri_attn_sig_f = _resolve_cuda_tri_attn_policy_sig(is_cuda=_is_cuda_backend())
                         c_sig = (
                             id(raw_fn),
                             id(raw_prev_fn) if raw_prev_fn is not None else None,
@@ -1930,10 +2246,14 @@ def install_validation_recycle_hooks(cdu_mod=None) -> bool:
                             is_static_empty,
                             static_no_dropout,
                             _af2_gp.is_dead_dropout_skip_active(),
+                            _af2_gp.is_af2_sm_opt_active(),
                             trimul_post_bias_f,
                             af2_kernels_pallas.active_validation_tri_mul_backend(),
                             int(af2_kernels_pallas._val_trimul_min_n()),
                             af2_kernels_pallas.active_validation_strict_backend(),
+                            cuda_ln_tuning_f,
+                            cuda_trans_policy_f,
+                            tri_attn_sig_f,
                             cuda_ln_mode_f,
                             cuda_ln_scope_f,
                             bool(getattr(self, "_fbc_padded_validation", False)),

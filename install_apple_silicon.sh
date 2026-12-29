@@ -5,19 +5,31 @@ cd "$(dirname "$0")"
 repo_dir="$PWD"
 install_pyrosetta=false
 install_tmol=true
-for argument in "$@"; do
-  case "$argument" in
-    --with-pyrosetta) install_pyrosetta=true ;;
-    --no-pyrosetta|-n) install_pyrosetta=false ;;
-    --no-tmol) install_tmol=false ;;
+install_ariax_formers=true
+ariax_formers_spec="${FREEBINDCRAFT_ARIAX_FORMERS_SPEC:-ariax-formers>=0.1.0}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ariax-formers=*)
+      set -- "${1%%=*}" "${1#*=}" "${@:2}"
+      continue ;;
+    --with-pyrosetta) install_pyrosetta=true; shift ;;
+    --no-pyrosetta|-n) install_pyrosetta=false; shift ;;
+    --no-tmol) install_tmol=false; shift ;;
+    --no-ariax-formers) install_ariax_formers=false; shift ;;
+    --ariax-formers)
+      [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || { echo "Missing value for $1" >&2; exit 2; }
+      install_ariax_formers=true
+      ariax_formers_spec="$2"
+      shift 2 ;;
     --help|-h)
-      printf 'Usage: %s [--with-pyrosetta | --no-pyrosetta] [--no-tmol]\n' "$0"
+      printf 'Usage: %s [--with-pyrosetta | --no-pyrosetta] [--no-tmol] [--ariax-formers SPEC | --no-ariax-formers]\n' "$0"
       printf 'Requires Apple Command Line Tools. Downloads local uv/Rust, Python dependencies,\n'
-      printf 'native helpers, and AlphaFold weights. Installs PyTorch + tmol by default; omits PyRosetta.\n'
+      printf 'native helpers, ariax-formers, and AlphaFold weights. Installs PyTorch + tmol by default; omits PyRosetta.\n'
       printf 'MetalJAX: frozen FreeBindCraft wheel by default; FREEBINDCRAFT_METALJAX=stock opts out.\n'
       printf 'FREEBINDCRAFT_METALJAX_WHEEL=/absolute/path.whl takes precedence over that selection.\n'
+      printf 'FREEBINDCRAFT_ARIAX_FORMERS_SPEC overrides the ariax-formers install spec (default: ariax-formers>=0.1.0 from PyPI).\n'
       exit 0 ;;
-    *) echo "Unknown Apple installation option: $argument" >&2; exit 2 ;;
+    *) echo "Unknown Apple installation option: $1" >&2; exit 2 ;;
   esac
 done
 if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
@@ -113,6 +125,10 @@ python_options=(--python "$repo_dir/.venv-metaljax/bin/python" --uv "$repo_dir/.
 [[ "$install_tmol" == false ]] && python_options+=(--no-tmol)
 .venv-metaljax/bin/python installation/install_apple_python.py \
   "${python_options[@]}"
+if [[ "$install_ariax_formers" == true && -n "$ariax_formers_spec" ]]; then
+  printf 'Installing ariax-formers (%s) into .venv-metaljax\n' "$ariax_formers_spec"
+  .local/bin/uv pip install --no-deps --python "$repo_dir/.venv-metaljax/bin/python" "$ariax_formers_spec"
+fi
 
 ensure_source() {
   local url="$1" destination="$2" revision="$3"
@@ -171,6 +187,38 @@ if [[ "$install_pyrosetta" == true ]]; then
   .venv-metaljax/bin/python installation/build_dalphaball_apple.py
 fi
 
+download_alphafold_params() {
+  local url="$1" archive="$2" max_attempts=8 attempt=1 rc=0 delay=3
+  while (( attempt <= max_attempts )); do
+    rc=0
+    curl -fL --continue-at - \
+      --connect-timeout 30 \
+      --speed-time 30 \
+      --speed-limit 10240 \
+      --retry 3 \
+      --retry-delay 2 \
+      -o "$archive" "$url" || rc=$?
+    if (( rc == 0 )); then
+      return 0
+    fi
+    if [[ -s "$archive" ]] && tar -tf "$archive" >/dev/null 2>&1; then
+      return 0
+    fi
+    if (( rc == 22 || rc == 33 )); then
+      rm -f "$archive"
+    fi
+    if (( attempt == max_attempts )); then
+      echo "Failed to download AlphaFold parameters from $url after ${max_attempts} attempts (last curl exit: ${rc})." >&2
+      return "$rc"
+    fi
+    delay=$(( attempt < 5 ? attempt * 3 : 15 ))
+    echo "AlphaFold parameter download interrupted (curl exit ${rc}; attempt ${attempt}/${max_attempts}); resuming in ${delay}s..." >&2
+    sleep "$delay"
+    attempt=$(( attempt + 1 ))
+  done
+}
+
+mkdir -p params
 need_params=false
 for model in 1 2 3 4 5; do
   for variant in '' _ptm _multimer_v3; do
@@ -178,10 +226,20 @@ for model in 1 2 3 4 5; do
   done
 done
 if [[ "$need_params" == true ]]; then
-  curl -fL --retry 3 --continue-at - -o params/alphafold_params_2022-12-06.tar \
-    https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar
-  tar -xf params/alphafold_params_2022-12-06.tar -C params
-  rm params/alphafold_params_2022-12-06.tar
+  archive=params/alphafold_params_2022-12-06.tar
+  download_alphafold_params \
+    https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar \
+    "$archive"
+  tar -tf "$archive" >/dev/null
+  tar -xf "$archive" -C params
+  for model in 1 2 3 4 5; do
+    for variant in '' _ptm _multimer_v3; do
+      [[ -s "params/params_model_${model}${variant}.npz" ]] || {
+        echo "Missing AlphaFold parameter file for model ${model}${variant}" >&2; exit 1;
+      }
+    done
+  done
+  rm "$archive"
 fi
 
 # Check the actual GPU and optional native Rosetta installation.

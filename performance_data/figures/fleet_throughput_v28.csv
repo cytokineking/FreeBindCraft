@@ -1,0 +1,92 @@
+platform,sku_tag,hardware_label,driver_or_runtime,arm_id,ok,workload,residues,version,backend,workers,mps_active,fast_kernels,completed_trajs,num_seqs,wall_s,ttfd_s,external_traj_per_hr,warm_traj_per_hr,same_sku_vs_v107_ext,vs_ref_rtx6000_v107_ext_index,peak_mem_gib,rc_sha
+cuda,a100_80gb,NVIDIA A100 80GB PCIe,615.71.09,u146_rc_tmol_auto,True,U146,146,v2.8.0,tmol,auto,False,True,6,4,451.2,,47.87,,4.06,3.17,,1a873c8d995a
+cuda,a100_80gb,NVIDIA A100 80GB PCIe,615.71.09,u146_rc_openmm_auto,True,U146,146,v2.8.0,openmm,auto,False,True,6,4,354.1,,61.01,,5.17,4.05,,1a873c8d995a
+cuda,a100_80gb,NVIDIA A100 80GB PCIe,615.71.09,c406_rc_tmol_w1,True,C406,406,v2.8.0,tmol,1,False,True,2,4,810.6,,8.88,9.32,3.89,2.47,,1a873c8d995a
+cuda,a100_80gb,NVIDIA A100 80GB PCIe,615.71.09,c406_rc_openmm_w1,True,C406,406,v2.8.0,openmm,1,False,True,2,4,624.09,335.421,11.54,12.82,5.06,3.21,65.763,1a873c8d995a
+cuda,a100_80gb,NVIDIA A100 80GB PCIe,615.71.09,u146_v107_openmm_w1,True,U146,146,v1.0.7,openmm,1,False,True,6,4,1832.79,145.0,11.79,,1.0,0.78,61.012,1a873c8d995a
+cuda,a100_80gb,NVIDIA A100 80GB PCIe,615.71.09,c406_v107_openmm_w1,True,C406,406,v1.0.7,openmm,1,False,True,2,4,3161.95,1321.0,2.28,,1.0,0.64,61.045,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,u146_rc_tmol_auto,True,U146,146,v2.8.0,tmol,auto,False,True,6,4,303.7,,71.13,,4.53,4.72,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,u146_rc_openmm_auto,True,U146,146,v2.8.0,openmm,auto,False,True,6,4,234.9,,91.94,,5.85,6.1,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,u146_rc_tmol_mps_w3,True,U146,146,v2.8.0,tmol,3,True,True,9,4,292.4,,110.83,,7.05,7.35,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,u146_rc_openmm_mps_w3,True,U146,146,v2.8.0,openmm,3,True,True,9,4,236.3,,137.12,,8.73,9.09,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,p218_rc_tmol_auto,True,P218,218,v2.8.0,tmol,auto,False,True,6,4,453.2,,47.66,,,,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,p218_rc_openmm_auto,True,P218,218,v2.8.0,openmm,auto,False,True,6,4,375.9,,57.46,,,,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,u146_v270_tmol_auto,True,U146,146,v2.7.0,tmol,auto,False,True,6,4,311.7,,69.3,,4.41,4.6,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,u146_v270_openmm_mps_w3,True,U146,146,v2.7.0,openmm,3,True,True,9,4,249.1,,130.06,,8.28,8.62,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,c406_rc_tmol_w1,True,C406,406,v2.8.0,tmol,1,False,True,2,4,435.2,,16.54,18.13,5.07,4.61,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,c406_rc_openmm_w1,True,C406,406,v2.8.0,openmm,1,False,True,2,4,381.4,,18.88,22.07,5.79,5.26,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,u146_v107_openmm_w1,True,U146,146,v1.0.7,openmm,1,False,True,6,4,1374.7,,15.71,,1.0,1.04,,1a873c8d995a
+cuda,h100_sxm,NVIDIA H100 80GB HBM3,595.99.02,c406_v107_openmm_w1,True,C406,406,v1.0.7,openmm,1,False,True,2,4,2205.72,901.0,3.26,,1.0,0.91,61.408,1a873c8d995a
+cuda,l40,NVIDIA L40,615.71.09,u146_rc_tmol_auto,True,U146,146,v2.8.0,tmol,auto,False,True,6,4,364.0,,59.34,,5.04,3.94,,1a873c8d995a
+cuda,l40,NVIDIA L40,615.71.09,u146_rc_openmm_auto,True,U146,146,v2.8.0,openmm,auto,False,True,6,4,300.7,,71.83,,6.1,4.76,,1a873c8d995a
+cuda,l40,NVIDIA L40,615.71.09,c406_rc_tmol_w1,True,C406,406,v2.8.0,tmol,1,False,True,2,4,839.8,,8.57,9.18,3.6,2.39,,1a873c8d995a
+cuda,l40,NVIDIA L40,615.71.09,c406_rc_openmm_w1,True,C406,406,v2.8.0,openmm,1,False,True,2,4,793.7,,9.07,9.97,3.81,2.53,,1a873c8d995a
+cuda,l40,NVIDIA L40,615.71.09,u146_v107_openmm_w1,True,U146,146,v1.0.7,openmm,1,False,True,6,4,1833.9,,11.78,,1.0,0.78,,1a873c8d995a
+cuda,l40,NVIDIA L40,615.71.09,c406_v107_openmm_w1,True,C406,406,v1.0.7,openmm,1,False,True,2,4,3024.83,1246.0,2.38,,1.0,0.66,35.478,1a873c8d995a
+cuda,l40s,NVIDIA L40S,610.57.04,u146_rc_tmol_auto,True,U146,146,v2.8.0,tmol,2,False,True,6,4,355.81,221.84,60.71,88.21,3.58,4.03,35.262,1a873c8d995a
+cuda,l40s,NVIDIA L40S,610.57.04,u146_rc_openmm_auto,True,U146,146,v2.8.0,openmm,2,False,True,6,4,240.68,110.593,89.75,115.4,5.29,5.95,35.234,1a873c8d995a
+cuda,l40s,NVIDIA L40S,610.57.04,c406_rc_tmol_w1,True,C406,406,v2.8.0,tmol,1,False,True,2,4,791.53,402.744,9.1,9.42,3.4,2.53,37.263,1a873c8d995a
+cuda,l40s,NVIDIA L40S,610.57.04,c406_rc_openmm_w1,True,C406,406,v2.8.0,openmm,1,False,True,2,4,745.47,390.375,9.66,10.3,3.6,2.69,36.905,1a873c8d995a
+cuda,l40s,NVIDIA L40S,610.57.04,u146_v107_openmm_w1,True,U146,146,v1.0.7,openmm,1,False,True,6,4,1272.06,105.0,16.98,,1.0,1.13,34.725,1a873c8d995a
+cuda,l40s,NVIDIA L40S,610.57.04,c406_v107_openmm_w1,True,C406,406,v1.0.7,openmm,1,False,True,2,4,2681.87,1159.0,2.68,,1.0,0.75,35.463,1a873c8d995a
+metal,m5_max_128gb,Apple M5 Max,27.0.1,u146_rc_tmol_batched_8x4,True,U146,146,v2.8.0,tmol,1,False,True,8,4,922.0,323.016,31.24,30.26,,2.07,12.45,1a873c8d995a
+metal,m5_max_128gb,Apple M5 Max,27.0.1,u146_rc_tmol_batched_6x4,True,U146,146,v2.8.0,tmol,1,False,True,6,4,717.61,351.509,30.1,29.12,,2.0,9.706,1a873c8d995a
+metal,m5_max_128gb,Apple M5 Max,27.0.1,u146_rc_tmol_scalar_4x4,True,U146,146,v2.8.0,tmol,1,False,True,4,4,481.94,120.108,29.88,31.91,,1.98,9.099,1a873c8d995a
+metal,m5_max_128gb,Apple M5 Max,27.0.1,u146_rc_tmol_fkoff_3x4,True,U146,146,v2.8.0,tmol,1,False,False,3,4,705.07,228.827,15.32,15.42,,1.02,8.772,1a873c8d995a
+metal,m5_max_128gb,Apple M5 Max,27.0.1,p218_rc_tmol_batched_8x4,True,P218,218,v2.8.0,tmol,1,False,True,8,4,2128.47,810.854,13.53,12.9,,,17.775,1a873c8d995a
+metal,m5_max_128gb,Apple M5 Max,27.0.1,c406_rc_tmol_2x4,True,C406,406,v2.8.0,tmol,1,False,True,2,4,1546.63,744.579,4.66,4.55,,1.3,16.264,1a873c8d995a
+metal,m5_max_128gb,Apple M5 Max,27.0.1,c406_rc_tmol_fkoff_2x4,False,C406,406,v2.8.0,tmol,1,False,False,1,4,3600.11,,1.0,,,,20.996,1a873c8d995a
+cuda,rtx_4090,NVIDIA GeForce RTX 4090,620.73.04,u146_rc_tmol_auto,True,U146,146,v2.8.0,tmol,1,False,True,6,4,393.99,168.209,54.82,81.99,4.32,3.64,18.687,1a873c8d995a
+cuda,rtx_4090,NVIDIA GeForce RTX 4090,620.73.04,u146_rc_openmm_auto,True,U146,146,v2.8.0,openmm,1,False,True,6,4,309.98,138.604,69.68,108.38,5.49,4.62,18.577,1a873c8d995a
+cuda,rtx_4090,NVIDIA GeForce RTX 4090,620.73.04,c406_rc_tmol_w1,True,C406,406,v2.8.0,tmol,1,False,True,2,4,791.89,467.504,9.09,11.29,3.29,2.53,19.347,1a873c8d995a
+cuda,rtx_4090,NVIDIA GeForce RTX 4090,620.73.04,c406_rc_openmm_w1,True,C406,406,v2.8.0,openmm,1,False,True,2,4,737.15,435.459,9.77,12.13,3.54,2.72,19.216,1a873c8d995a
+cuda,rtx_4090,NVIDIA GeForce RTX 4090,620.73.04,u146_v107_openmm_w1,True,U146,146,v1.0.7,openmm,1,False,True,6,4,1701.94,176.0,12.69,,1.0,0.84,18.951,1a873c8d995a
+cuda,rtx_4090,NVIDIA GeForce RTX 4090,620.73.04,c406_v107_openmm_w1,True,C406,406,v1.0.7,openmm,1,False,True,2,4,2612.0,1117.0,2.76,,1.0,0.77,19.621,1a873c8d995a
+cuda,rtx_5090,NVIDIA GeForce RTX 5090,580.178.04,u146_rc_tmol_auto,True,U146,146,v2.8.0,tmol,1,False,True,6,4,264.17,89.241,81.77,105.97,3.93,5.42,25.624,1a873c8d995a
+cuda,rtx_5090,NVIDIA GeForce RTX 5090,580.178.04,u146_rc_openmm_auto,True,U146,146,v2.8.0,openmm,1,False,True,6,4,189.44,65.977,114.02,150.69,5.48,7.56,25.374,1a873c8d995a
+cuda,rtx_5090,NVIDIA GeForce RTX 5090,580.178.04,c406_rc_tmol_w1,True,C406,406,v2.8.0,tmol,1,False,True,2,4,450.9,247.765,15.97,18.11,4.06,4.45,25.667,1a873c8d995a
+cuda,rtx_5090,NVIDIA GeForce RTX 5090,580.178.04,c406_rc_openmm_w1,True,C406,406,v2.8.0,openmm,1,False,True,2,4,402.36,219.196,17.89,20.1,4.55,4.98,25.378,1a873c8d995a
+cuda,rtx_5090,NVIDIA GeForce RTX 5090,580.178.04,u146_v107_openmm_w1,True,U146,146,v1.0.7,openmm,1,False,True,6,4,1038.47,86.0,20.8,,1.0,1.38,25.156,1a873c8d995a
+cuda,rtx_5090,NVIDIA GeForce RTX 5090,580.178.04,c406_v107_openmm_w1,True,C406,406,v1.0.7,openmm,1,False,True,2,4,1834.29,771.0,3.93,,1.0,1.09,25.189,1a873c8d995a
+cuda,rtx_a4000,NVIDIA RTX A4000,595.112.07,u146_rc_tmol_auto,True,U146,146,v2.8.0,tmol,auto,False,True,6,4,830.9,,26.0,,2.83,1.72,,1a873c8d995a
+cuda,rtx_a4000,NVIDIA RTX A4000,595.112.07,u146_rc_openmm_auto,True,U146,146,v2.8.0,openmm,auto,False,True,6,4,714.9,,30.21,,3.28,2.0,,1a873c8d995a
+cuda,rtx_a4000,NVIDIA RTX A4000,595.112.07,c406_rc_tmol_w1,True,C406,406,v2.8.0,tmol,1,False,True,2,4,1956.9,,3.68,3.89,,1.03,,1a873c8d995a
+cuda,rtx_a4000,NVIDIA RTX A4000,595.112.07,c406_rc_openmm_w1,True,C406,406,v2.8.0,openmm,1,False,True,2,4,1860.2,,3.87,4.07,,1.08,,1a873c8d995a
+cuda,rtx_a4000,NVIDIA RTX A4000,595.112.07,u146_v107_openmm_w1,True,U146,146,v1.0.7,openmm,1,False,True,6,4,2348.21,264.0,9.2,,1.0,0.61,12.329,1a873c8d995a
+cuda,rtx_a4000,NVIDIA RTX A4000,595.112.07,c406_v107_openmm_w1,False,C406,406,v1.0.7,openmm,1,False,True,1,4,4500.4,,0.8,,,,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,u146_rc_tmol_auto,True,U146,146,v2.8.0,tmol,auto,False,True,6,4,296.7,,72.8,,4.83,4.83,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,u146_rc_openmm_auto,True,U146,146,v2.8.0,openmm,auto,False,True,6,4,210.7,,102.53,,6.8,6.8,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,u146_rc_tmol_mps_w3,True,U146,146,v2.8.0,tmol,3,True,True,9,4,288.1,,112.48,,7.46,7.46,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,u146_rc_openmm_mps_w3,True,U146,146,v2.8.0,openmm,3,True,True,9,4,226.6,,142.99,,9.48,9.48,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,p218_rc_tmol_auto,True,P218,218,v2.8.0,tmol,auto,False,True,6,4,441.4,,48.94,,,,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,p218_rc_openmm_auto,True,P218,218,v2.8.0,openmm,auto,False,True,6,4,357.9,,60.34,,,,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,u146_v270_tmol_auto,True,U146,146,v2.7.0,tmol,auto,False,True,6,4,313.0,,69.02,,4.58,4.58,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,u146_v270_openmm_mps_w3,True,U146,146,v2.7.0,openmm,3,True,True,9,4,257.6,,125.78,,8.34,8.34,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,c406_rc_tmol_w1,True,C406,406,v2.8.0,tmol,1,False,True,2,4,458.5,,15.7,18.19,4.37,4.37,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,c406_rc_openmm_w1,True,C406,406,v2.8.0,openmm,1,False,True,2,4,402.0,,17.91,21.26,4.99,4.99,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,u146_v107_openmm_w1,True,U146,146,v1.0.7,openmm,1,False,True,6,4,1432.2,,15.08,,1.0,1.0,,1a873c8d995a
+cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 Blackwell Server Edition,620.70.10,c406_v107_openmm_w1,True,C406,406,v1.0.7,openmm,1,False,True,2,4,2005.3,822.0,3.59,,1.0,1.0,73.099,1a873c8d995a
+tpu,tpu_v5e_1,tpu_v5e_1,v5e,u146_rc_tmol_1chip,True,U146,146,v2.8.0,tmol,1,False,True,6,4,1106.66,205.315,19.52,20.33,,1.29,,1a873c8d995a
+tpu,tpu_v5e_1,tpu_v5e_1,v5e,p218_rc_tmol_1chip,True,P218,218,v2.8.0,tmol,1,False,True,6,4,1631.36,251.876,13.24,13.2,,,,1a873c8d995a
+tpu,tpu_v5e_1,tpu_v5e_1,v5e,c406_rc_tmol_1chip,True,C406,406,v2.8.0,tmol,1,False,True,2,4,1319.61,553.865,5.46,4.8,,1.52,,1a873c8d995a
+tpu,tpu_v5e_1,tpu_v5e_1,v5e,u146_rc_tmol_fkoff_1chip,True,U146,146,v2.8.0,tmol,1,False,False,3,4,655.83,214.71,16.47,16.54,,1.09,,1a873c8d995a
+tpu,tpu_v5e_1,tpu_v5e_1,v5e,c406_rc_tmol_fkoff_1chip,True,C406,406,v2.8.0,tmol,1,False,False,2,4,1911.14,868.076,3.77,3.47,,1.05,,1a873c8d995a
+tpu,tpu_v5e_4,tpu_v5e_4,v5e,u146_rc_tmol_multichip,True,U146,146,v2.8.0,tmol,4,False,True,12,4,797.5,323.271,54.17,62.93,,3.59,,1a873c8d995a
+tpu,tpu_v5e_4,tpu_v5e_4,v5e,p218_rc_tmol_multichip,True,P218,218,v2.8.0,tmol,4,False,True,8,4,819.78,445.301,35.13,40.21,,,,1a873c8d995a
+tpu,tpu_v5e_4,tpu_v5e_4,v5e,c406_rc_tmol_multichip,True,C406,406,v2.8.0,tmol,4,False,True,8,4,1699.9,902.183,16.94,17.89,,4.72,,1a873c8d995a
+tpu,tpu_v5p_8,tpu_v5p_8,v5p,u146_rc_tmol_1chip,True,U146,146,v2.8.0,tmol,1,False,True,6,4,870.1,,24.83,29.22,,1.65,,1a873c8d995a
+tpu,tpu_v5p_8,tpu_v5p_8,v5p,p218_rc_tmol_1chip,True,P218,218,v2.8.0,tmol,1,False,True,6,4,1320.7,,16.36,18.34,,,,1a873c8d995a
+tpu,tpu_v5p_8,tpu_v5p_8,v5p,c406_rc_tmol_1chip,True,C406,406,v2.8.0,tmol,1,False,True,2,4,814.1,,8.84,6.73,,2.46,,1a873c8d995a
+tpu,tpu_v5p_8,tpu_v5p_8,v5p,u146_rc_tmol_fkoff_1chip,True,U146,146,v2.8.0,tmol,1,False,False,3,4,531.6,,20.32,19.35,,1.35,,1a873c8d995a
+tpu,tpu_v5p_8,tpu_v5p_8,v5p,c406_rc_tmol_fkoff_1chip,True,C406,406,v2.8.0,tmol,1,False,False,2,4,1359.4,,5.3,4.82,,1.48,,1a873c8d995a
+tpu,tpu_v5p_8,tpu_v5p_8,v5p,u146_rc_tmol_multichip,True,U146,146,v2.8.0,tmol,4,False,True,12,4,599.0,,72.12,,,4.78,,1a873c8d995a
+tpu,tpu_v5p_8,tpu_v5p_8,v5p,p218_rc_tmol_multichip,True,P218,218,v2.8.0,tmol,4,False,True,8,4,610.8,,47.15,,,,,1a873c8d995a
+tpu,tpu_v5p_8,tpu_v5p_8,v5p,c406_rc_tmol_multichip,True,C406,406,v2.8.0,tmol,4,False,True,8,4,1053.14,552.791,27.35,28.62,,7.62,,1a873c8d995a
+tpu,tpu_v6e_1,tpu_v6e_1,v6e,u146_rc_tmol_1chip,True,U146,146,v2.8.0,tmol,1,False,True,6,4,852.34,130.159,25.34,25.65,,1.68,,1a873c8d995a
+tpu,tpu_v6e_1,tpu_v6e_1,v6e,p218_rc_tmol_1chip,True,P218,218,v2.8.0,tmol,1,False,True,6,4,1319.38,172.119,16.37,15.97,,,,1a873c8d995a
+tpu,tpu_v6e_1,tpu_v6e_1,v6e,c406_rc_tmol_1chip,True,C406,406,v2.8.0,tmol,1,False,True,2,4,898.3,319.986,8.02,6.45,,2.23,,1a873c8d995a
+tpu,tpu_v6e_1,tpu_v6e_1,v6e,u146_rc_tmol_fkoff_1chip,True,U146,146,v2.8.0,tmol,1,False,False,3,4,522.98,183.172,20.65,21.66,,1.37,,1a873c8d995a
+tpu,tpu_v6e_1,tpu_v6e_1,v6e,c406_rc_tmol_fkoff_1chip,True,C406,406,v2.8.0,tmol,1,False,False,2,4,1368.93,653.849,5.26,5.09,,1.47,,1a873c8d995a
+tpu,tpu_v6e_4,tpu_v6e_4,v6e,u146_rc_tmol_multichip,True,U146,146,v2.8.0,tmol,4,False,True,12,4,581.85,235.436,74.25,87.71,,4.92,,1a873c8d995a
+tpu,tpu_v6e_4,tpu_v6e_4,v6e,p218_rc_tmol_multichip,True,P218,218,v2.8.0,tmol,4,False,True,8,4,641.78,358.283,44.88,52.27,,,,1a873c8d995a
+tpu,tpu_v6e_4,tpu_v6e_4,v6e,c406_rc_tmol_multichip,True,C406,406,v2.8.0,tmol,4,False,True,8,4,1158.06,593.16,24.87,26.49,,6.93,,1a873c8d995a

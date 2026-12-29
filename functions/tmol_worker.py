@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Standalone PyTorch/tmol worker for relaxation and interface scoring.
 
@@ -1873,6 +1873,9 @@ def _resolve_relax_batch_size(torch_device=None, max_batch_size=None):
         return DEFAULT_RELAX_BATCH_CHUNK_SIZE_SMALL_CUDA
 
     if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        return DEFAULT_RELAX_BATCH_CHUNK_SIZE_LARGE
+
+    if os.environ.get("TPU_ACCELERATOR_TYPE") or os.environ.get("TPU_VISIBLE_CHIPS") or os.path.exists("/dev/accel0"):
         return DEFAULT_RELAX_BATCH_CHUNK_SIZE_LARGE
 
     return DEFAULT_RELAX_BATCH_CHUNK_SIZE_SMALL_CUDA

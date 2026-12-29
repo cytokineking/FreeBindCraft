@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Lane B2 orthogonal structure-relaxation dispatch seam and ``omm-cuda`` integration.
 
@@ -80,6 +80,18 @@ def clear_relax_binary_caches() -> None:
         _RESOLVED_FASPR_BIN_CACHE.clear()
 
 
+def _trim_cuda_async_mempool_before_gpu_subprocess() -> bool:
+    """Release idle cached JAX ``cuda_async`` mempool pages before launching ``omm-relax``."""
+    try:
+        if __package__:
+            from . import cuda_mempool
+        else:
+            from functions import cuda_mempool
+        return bool(cuda_mempool.trim_cuda_async_mempool())
+    except Exception:
+        return False
+
+
 class OmmRelaxUnavailableError(RuntimeError):
     """Raised when ``omm-cuda`` relaxation is requested but the binary cannot be found."""
 
@@ -151,12 +163,88 @@ def _resolve_valid_auto_nvcc(cand: str | None) -> str | None:
     return real_nvcc
 
 
+def _pip_nvidia_roots() -> list[str]:
+    """Return candidate pip ``nvidia`` namespace roots (pure stdlib; zero heavy imports)."""
+    roots: list[str] = []
+    override = os.environ.get("_OMM_RELAX_PIP_NVIDIA_ROOT", "").strip()
+    if override:
+        for entry in override.split(os.pathsep):
+            if entry and os.path.isdir(entry):
+                roots.append(os.path.abspath(entry))
+        return roots
+
+    seen: set[str] = set()
+
+    def _add(path: str) -> None:
+        if path and os.path.isdir(path):
+            rp = os.path.realpath(path)
+            if rp not in seen:
+                seen.add(rp)
+                roots.append(path)
+
+    conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()
+    if conda_prefix:
+        for cand in sorted(glob.glob(os.path.join(conda_prefix, "lib", "python*", "site-packages", "nvidia"))):
+            _add(cand)
+    try:
+        import importlib.util as _ilu
+
+        spec = _ilu.find_spec("nvidia")
+        locs = getattr(spec, "submodule_search_locations", None) if spec is not None else None
+        for loc in locs or ():
+            _add(str(loc))
+    except Exception:
+        pass
+    return roots
+
+
+def _find_pip_cuda_nvcc(*, cuda_search_root: str = "/usr/local") -> str | None:
+    """Pair a headerless ``nvcc`` (e.g. conda-forge ``cuda-nvcc-tools``) with pip ``nvidia`` headers & libcudart."""
+    valid_nv_root: str | None = None
+    for nv_root in _pip_nvidia_roots():
+        inc_dirs = [d for d in sorted(glob.glob(os.path.join(nv_root, "*", "include"))) if os.path.isdir(d)]
+        has_rt_hdr = any(os.path.isfile(os.path.join(d, "cuda_runtime.h")) for d in inc_dirs)
+        has_cg_hdr = any(os.path.isfile(os.path.join(d, "cooperative_groups.h")) for d in inc_dirs)
+        if not (has_rt_hdr and has_cg_hdr):
+            continue
+        lib_dirs = [d for d in sorted(glob.glob(os.path.join(nv_root, "*", "lib"))) if os.path.isdir(d)]
+        has_cudart = any(
+            os.path.isfile(os.path.join(d, name))
+            for d in lib_dirs
+            for name in ("libcudart_static.a", "libcudart.so", "libcudart.so.12", "libcudart.so.13")
+        )
+        if has_cudart:
+            valid_nv_root = nv_root
+            break
+    if valid_nv_root is None:
+        return None
+
+    for path_entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not path_entry:
+            continue
+        cand = os.path.join(path_entry, "nvcc")
+        if _is_executable_file(cand):
+            return os.path.realpath(cand)
+    fallback_cands: list[str] = []
+    for env_key in ("CONDA_PREFIX", "CUDA_HOME", "CUDA_PATH"):
+        base = os.environ.get(env_key, "").strip()
+        if base:
+            fallback_cands.append(os.path.join(os.path.expanduser(base), "bin", "nvcc"))
+    fallback_cands.append(os.path.join(cuda_search_root, "cuda", "bin", "nvcc"))
+    fallback_cands.append(os.path.join(valid_nv_root, "cuda_nvcc", "bin", "nvcc"))
+    for cand in fallback_cands:
+        if _is_executable_file(cand):
+            return os.path.realpath(cand)
+    return None
+
+
 def find_nvcc(explicit_nvcc: str | None = None) -> str | None:
     """Locate an executable ``nvcc`` compiler or return ``None``.
 
     Explicit ``explicit_nvcc`` / ``OMM_RELAX_NVCC`` values are honored strictly with no
-    fallback. Auto-discovery resolves symlinks and skips wrapper/stub ``nvcc`` binaries
-    whose toolkit root lacks ``cuda_runtime.h``.
+    fallback. Auto-discovery resolves symlinks, skips wrapper/stub ``nvcc`` binaries whose
+    toolkit root lacks ``cuda_runtime.h``, and falls back to pip-installed ``nvidia`` CUDA
+    wheels when no system CUDA toolkit is present.
     """
     req = explicit_nvcc if (explicit_nvcc is not None and str(explicit_nvcc).strip()) else os.environ.get("OMM_RELAX_NVCC", "").strip()
     if req:
@@ -195,7 +283,7 @@ def find_nvcc(explicit_nvcc: str | None = None) -> str | None:
         resolved = _resolve_valid_auto_nvcc(cand)
         if resolved is not None:
             return resolved
-    return None
+    return _find_pip_cuda_nvcc(cuda_search_root=cuda_search_root)
 
 
 def _omm_relax_sources_sha256(vendor_dir: str | None = None) -> str | None:
@@ -810,10 +898,30 @@ def _resolve_cached_faspr_binary(explicit_path: str | None = None) -> tuple[str,
     return resolved
 
 
+def _is_tpu_host() -> bool:
+    try:
+        import importlib.util as _ilu
+
+        mod = sys.modules.get("_bindcraft_tpu_env")
+        if mod is None:
+            tp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tpu_env.py")
+            if os.path.isfile(tp):
+                spec = _ilu.spec_from_file_location("_bindcraft_tpu_env", tp)
+                if spec is not None and spec.loader is not None:
+                    mod = _ilu.module_from_spec(spec)
+                    sys.modules["_bindcraft_tpu_env"] = mod
+                    spec.loader.exec_module(mod)
+        return bool(mod is not None and mod.tpu_requested())
+    except Exception:
+        return False
+
+
 def is_auto_omm_cuda_host(*, platform: str | None = None) -> bool:
-    """Return True on Linux hosts eligible to prefer ``omm-cuda`` for ``--backend openmm``."""
+    """Return True on Linux NVIDIA hosts eligible to prefer ``omm-cuda`` for ``--backend openmm``."""
     plat = sys.platform if platform is None else str(platform)
-    return plat.startswith("linux")
+    if not plat.startswith("linux"):
+        return False
+    return not _is_tpu_host()
 
 
 def _raw_relax_choice(
@@ -941,6 +1049,16 @@ def resolve_runtime_relax_backends(
         scoring_backend=scoring_backend,
         platform=platform,
     )
+    if _is_tpu_host() and (
+        str(scoring_backend or "").strip().lower() == "openmm"
+        or eff_relax == "omm-cuda"
+        or eff_traj == "omm-cuda"
+    ):
+        raise ValueError(
+            "OpenMM / omm-cuda relaxation is not supported on Cloud TPU VMs. "
+            "Use --backend tmol (async CPU tmol, installed via installation/tmol-linux-cpu-requirements.txt) "
+            "or --backend pyrosetta (async CPU PyRosetta)."
+        )
     if eff_relax != "omm-cuda" and eff_traj != "omm-cuda":
         return eff_relax, eff_traj, None, None
 
@@ -1705,6 +1823,7 @@ def _run_omm_relax_oneshot(
         f"--tolerance={float(opts['tolerance'])}",
         f"--seed={int(opts['seed'])}",
     ]
+    _trim_cuda_async_mempool_before_gpu_subprocess()
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -1883,6 +2002,7 @@ class _PersistentOmmRelaxWorker:
                 abort_check is not None and abort_check()
             ):
                 raise _OmmWorkerAbortedError("omm-relax daemon aborted before spawn")
+            _trim_cuda_async_mempool_before_gpu_subprocess()
             proc = subprocess.Popen(
                 [self.binary_path, "--serve"],
                 stdin=subprocess.PIPE,
@@ -1937,6 +2057,7 @@ class _PersistentOmmRelaxWorker:
         start_gen: int | None = None,
         abort_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        _trim_cuda_async_mempool_before_gpu_subprocess()
         proc = self._start_and_probe(timeout, start_gen=start_gen, abort_check=abort_check)
         if proc is None:
             raise _ServeUnsupportedError()
@@ -2067,6 +2188,23 @@ class _PersistentOmmRelaxWorker:
             return
         _terminate_and_reap_proc(proc)
 
+    def shutdown_if_idle(self) -> bool:
+        """Gracefully terminate this persistent daemon only when idle (non-blocking)."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            with self._proc_lock:
+                if (
+                    self._current_owner_token is not None
+                    or self._proc is None
+                    or self._proc.poll() is not None
+                ):
+                    return False
+            self._cleanup_process(graceful=True)
+            return True
+        finally:
+            self._lock.release()
+
     def shutdown(self) -> None:
         with self._lock:
             self._cleanup_process(graceful=True)
@@ -2162,6 +2300,20 @@ def abort_omm_relax_workers(
     for proc in oneshot_procs:
         _terminate_and_reap_proc(proc)
     return revoked_all
+
+
+def shutdown_idle_omm_relax_workers() -> int:
+    """Gracefully terminate idle persistent ``omm-relax`` daemons to reclaim GPU VRAM."""
+    with _OMM_WORKERS_LOCK:
+        workers = list(_OMM_WORKERS.values())
+    stopped = 0
+    for worker in workers:
+        try:
+            if worker.shutdown_if_idle():
+                stopped += 1
+        except Exception:
+            continue
+    return stopped
 
 
 def shutdown_omm_relax_workers() -> None:

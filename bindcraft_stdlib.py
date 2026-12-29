@@ -60,3 +60,8 @@ def load_design_workers(*, repo_root: str | os.PathLike[str] | None = None) -> M
 def load_mol1_utils(*, repo_root: str | os.PathLike[str] | None = None) -> ModuleType:
     """Load ``functions/mol1_utils.py`` without importing ``functions/__init__.py``."""
     return load_stdlib_module("_bindcraft_mol1_utils", "functions/mol1_utils.py", repo_root=repo_root)
+
+
+def load_tpu_env(*, repo_root: str | os.PathLike[str] | None = None) -> ModuleType:
+    """Load ``functions/tpu_env.py`` without importing ``functions/__init__.py``."""
+    return load_stdlib_module("_bindcraft_tpu_env", "functions/tpu_env.py", repo_root=repo_root)

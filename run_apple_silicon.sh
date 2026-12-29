@@ -10,7 +10,8 @@ for arg in "$@"; do
       export METALJAX_EVO_ATTN=0
       export FREEBINDCRAFT_METAL_FLASH_ATTN=0 ;;
     --no-fast-kernels)
-      export FREEBINDCRAFT_METAL_FAST_KERNELS=0 ;;
+      export FREEBINDCRAFT_METAL_FAST_KERNELS=0
+      forwarded+=("$arg") ;;
     --help|-h)
       echo 'Apple launcher options: --no-attention-epilogues disables Metal attention kernels; --no-fast-kernels disables non-bit-exact fast Metal kernels; --gpu-memory-cap sets unified memory ceiling (default 0.75, max 0.90); --workers-per-gpu sets concurrent Metal workers (default 1).'
       forwarded+=("$arg") ;;
@@ -43,4 +44,38 @@ if [[ ! -x "$python" ]]; then
   echo 'Run ./install_bindcraft.sh before starting an Apple Silicon job.' >&2
   exit 1
 fi
+# Set MLX command-buffer cadence defaults (overwrite=0 semantics) when unset by user.
+# Mark auto-injected keys so design_workers.py can re-evaluate per target/plugin without
+# clobbering explicit user-exported MLX_MAX_* overrides.
+_fbc_cbuf_profile="$(printf '%s' "${FREEBINDCRAFT_METAL_CBUF_PROFILE:-low_mem}" | tr '[:upper:]' '[:lower:]')"
+case "$_fbc_cbuf_profile" in
+  low_mem|"")  _fbc_cbuf_ops=100; _fbc_cbuf_mb=128 ;;
+  balanced)    _fbc_cbuf_ops=150; _fbc_cbuf_mb=256 ;;
+  high_n)      _fbc_cbuf_ops=200; _fbc_cbuf_mb=512 ;;
+  legacy)      _fbc_cbuf_ops=800; _fbc_cbuf_mb=512 ;;
+  *)
+    echo "Unknown FREEBINDCRAFT_METAL_CBUF_PROFILE='${FREEBINDCRAFT_METAL_CBUF_PROFILE}'; expected low_mem, balanced, high_n, or legacy." >&2
+    exit 1
+    ;;
+esac
+_fbc_auto_cbuf_keys=""
+_fbc_ops_cur="${MLX_MAX_OPS_PER_BUFFER:-}"
+if [[ -z "${_fbc_ops_cur//[[:space:]]/}" ]]; then
+  export MLX_MAX_OPS_PER_BUFFER="$_fbc_cbuf_ops"
+  _fbc_auto_cbuf_keys="MLX_MAX_OPS_PER_BUFFER"
+fi
+_fbc_mb_cur="${MLX_MAX_MB_PER_BUFFER:-}"
+if [[ -z "${_fbc_mb_cur//[[:space:]]/}" ]]; then
+  export MLX_MAX_MB_PER_BUFFER="$_fbc_cbuf_mb"
+  if [[ -n "$_fbc_auto_cbuf_keys" ]]; then
+    _fbc_auto_cbuf_keys="${_fbc_auto_cbuf_keys},MLX_MAX_MB_PER_BUFFER"
+  else
+    _fbc_auto_cbuf_keys="MLX_MAX_MB_PER_BUFFER"
+  fi
+fi
+if [[ -n "$_fbc_auto_cbuf_keys" ]]; then
+  export _FBC_AUTO_MLX_CBUF=1
+  export _FBC_AUTO_MLX_CBUF_KEYS="$_fbc_auto_cbuf_keys"
+fi
+unset _fbc_cbuf_profile _fbc_cbuf_ops _fbc_cbuf_mb _fbc_auto_cbuf_keys _fbc_ops_cur _fbc_mb_cur
 exec "$python" -u bindcraft.py "$@"

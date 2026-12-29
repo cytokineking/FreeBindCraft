@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Crash-safe shared campaign state, locked CSV I/O, and single-owner ranking.
 
@@ -2378,6 +2378,45 @@ class CampaignState:
                 limits.append(max(0, int(inv_max) - int(state.get("invocation_claimed_attempts", 0))))
             return min(limits) if limits else None
 
+    def check_stop_before_queued_claim(
+        self,
+        *,
+        design_paths: dict[str, str],
+        enable_rejection_check: bool = False,
+        start_monitoring: int = 600,
+        acceptance_rate: float = 0.01,
+        expected_invocation_id: str | None = None,
+    ) -> str | None:
+        """Check ledger stopping criteria before dequeuing an already-claimed wave sibling."""
+        with self._locked_state() as state:
+            self._assert_invocation(state, expected_invocation_id)
+            latched = state.get("latched_stop_reason")
+            if latched == "worker_failed":
+                return "worker_failed"
+            matched = matched_accepted_designs(design_paths)
+            accepted = len(matched)
+            reserved = self._recompute_reserved_pool_slots_unlocked(state, matched)
+            state["accepted_designs"] = accepted
+            target = int(state.get("target_designs", 0))
+            if target > 0 and accepted >= target:
+                return "goal_reached"
+            if target > 0 and (accepted + reserved) >= target:
+                return "pool_ready"
+            if latched:
+                return str(latched)
+            completed = int(state.get("completed_trajectories", 0))
+            effective_pos = accepted + reserved
+            if (
+                enable_rejection_check
+                and start_monitoring is not None
+                and completed >= int(start_monitoring)
+                and completed > 0
+                and (effective_pos / completed) < float(acceptance_rate)
+            ):
+                state["latched_stop_reason"] = "low_acceptance_rate"
+                return "low_acceptance_rate"
+            return None
+
     def claim_trajectory(
         self,
         worker_id: int,
@@ -2866,7 +2905,7 @@ class CampaignState:
             if ok_cnt == 0:
                 print(
                     f"Warning: 0/{total_ranked} accepted design(s) passed the Mol-1 pose/clash gate "
-                    "(Tier 0); Accepted/Ranked/ contains disqualified/unscored designs in Tier 1/2.",
+                    "(Tier 0); Accepted/Ranked/ contains unverified/disqualified/unscored designs in Tier 1-3.",
                     flush=True,
                 )
             else:

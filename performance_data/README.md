@@ -6,25 +6,249 @@ require separate measurements.
 
 ## Hardware coverage and measurement protocols
 
-Two distinct, non-mixed datasets cover ten hardware platforms:
+Four non-mixed datasets cover **16 hardware configurations** across NVIDIA CUDA GPUs,
+Google Cloud TPUs, and Apple Silicon:
 
-| Hardware | Frozen Stack-Epoch releases (`v1.0.7`–`v2.6.0`) | Archived Dec 2026 baseline study (`v2.0.0` / `f7caa8c8`) |
-| --- | --- | --- |
-| **RTX PRO 6000 Server · 96 GB** | Same-host `v1.0.7 → v2.7.0` replicated ABBA hero (`tmol` & `openmm`, drv `620.70.10`), 20-pose relaxation replay, CUDA E1 release campaigns (`v1.0.7–v2.6.0`), same-host `v2.3.0 → v2.6.0` (6 matched paired campaigns + 1 unmatched PD-L1 observation, drv `580.178.04`) & `v2.5.0 → v2.6.0` equal-work E2E, paired `v2.2.0 → v2.3.0`, CUDA MPS packing, physical capacity (`146–1,280 aa`), Bridge replays, 20-traj soak | 4-GPU × 3-backend (`tmol` / OpenMM / PyRosetta) & NVML VRAM attribution |
-| **NVIDIA H200 SXM · 141 GB** | CUDA E1 `v2.2.0` 5-regime paired stack, flagship CUDA MPS packing, 70-complex `omm-cuda` concordance, calibrated green `v2.0.0` canary anchor | — |
-| **NVIDIA L40S · 48 GB** | `v2.3.0` unchunked capacity calibration (`768 → 960 aa`), `896→960→896` residency soak, & paired AF2 validation speedups | — |
-| **NVIDIA L40 · 48 GB** | CUDA E1 physical capacity (`146–1,152 aa`) | 4-GPU × 3-backend study & multi-worker packing |
-| **RTX 5090 · 32 GB** | `v2.3.0` unchunked capacity calibration (`768 aa` verified) | — |
-| **RTX 4090 · 24 GB** | CUDA E1 physical capacity (`146–896 aa`), `v2.3.0` unchunked calibration (`512 → 640 aa`), & `617→640→641` residency soak | — |
-| **RTX A4000 · 16 GB** | `v2.3.0` unchunked capacity calibration (`384 → 448 aa`) | — |
-| **H100 PCIe · 80 GB** | — | 4-GPU × 3-backend study & NVML VRAM attribution |
-| **A100 PCIe · 80 GB** | — | 4-GPU × 3-backend study & NVML VRAM attribution |
-| **Apple M5 Max · 128 GiB** | Metal E2 (`MetalJAX 0.11.9+fbc5`) steps, capacity (`146–768 aa`), `tmol` batch footprint, & campaigns | Fresh-process 3-backend timings, `fbc3 → fbc4`, & multi-worker packing |
+| Hardware | `v3.0.0` Equal-Work Fleet (`13` configs) | `v2.8.0` Multi-Platform Fleet (`15` configs) | Frozen Stack-Epoch (`v1.0.7`–`v2.7.0`) |
+| --- | --- | --- | --- |
+| **RTX PRO 6000 Server · 96 GB** | Same-host `v2.8.0 → v3.0.0` (`tmol`, `openmm*`, MPS `w=3`, `U146`/`P218`/`C406`, `256–1,536 aa` ceiling, 3-way parity & filtered PD-L1 smoke) | Same-host `v1.0.7 → v2.7.0 → v2.8.0` (`tmol`, `openmm*`, MPS `w=3`) | `v1.0.7 → v2.7.0` ABBA hero, 20-pose replay, MPS packing, `146–1,280 aa` |
+| **NVIDIA H100 SXM · 80 GB** | Same-host `v2.8.0 → v3.0.0` (`tmol`, `openmm*`, MPS `w=3`, `U146`/`P218`/`C406`, `256–1,536 aa` ceiling, Hopper guard) | Same-host `v1.0.7 → v2.7.0 → v2.8.0` (`tmol`, `openmm*`, MPS `w=3`, SM90 `1,280 aa`) | — |
+| **RTX 5090 · 32 GB** | Same-host `v2.8.0 → v3.0.0` (`tmol` & `openmm*`, `U146`/`P218`/`C406`, `256–768 aa` ceiling) | Same-host `v1.0.7 → v2.8.0` (`tmol` & `openmm*`, `U146` & `C406`) | `v2.3.0` unchunked capacity (`768 aa`) |
+| **NVIDIA L40S · 48 GB** | Same-host `v2.8.0 → v3.0.0` (`tmol` & `openmm*`, `U146`/`P218`/`C406`, `256–1,024 aa` ceiling) | Same-host `v1.0.7 → v2.8.0` (`tmol` & `openmm*`, `U146` & `C406`) | `v2.3.0` unchunked (`960 aa`), `v2.7.0` parallel PyRosetta |
+| **NVIDIA L40 · 48 GB** | — | Same-host `v1.0.7 → v2.8.0` (`tmol` & `openmm*`, `U146` & `C406`) | CUDA E1 capacity (`146–1,152 aa`) |
+| **RTX 4090 · 24 GB** | Same-host `v2.8.0 → v3.0.0` (`tmol` & `openmm*`, `U146`/`P218`/`C406`, `256–768 aa` ceiling) | Same-host `v1.0.7 → v2.8.0` (`tmol` & `openmm*`, `U146` & `C406`) | CUDA E1 & `v2.3.0` capacity (`640 aa`) |
+| **A100 PCIe · 80 GB** | Same-host `v2.8.0 → v3.0.0` (`tmol` & `openmm*`, `U146`/`P218`/`C406`, `256–1,536 aa` ceiling) | Same-host `v1.0.7 → v2.8.0` (`tmol` & `openmm*`, `U146` & `C406`) | 4-GPU × 3-backend & VRAM attribution (`v2.0.0`) |
+| **RTX A4000 · 16 GB** | Same-host `v2.8.0 → v3.0.0` (`tmol` & `openmm*`, `U146` & `C406`, `256–512 aa` ceiling) | Same-host `v1.0.7 → v2.8.0` (`tmol` & `openmm*`, `U146` & `C406`) | `v2.3.0` unchunked capacity (`448 aa`) |
+| **NVIDIA H200 SXM · 141 GB** | — | — | `v2.2.0` 5-regime paired stack, MPS packing, `omm-cuda` concordance |
+| **Cloud TPU `v6e-4` · 4×32 GiB** | Same-host `legacy` vs. `ariax` 10-op Mosaic (`U146`/`C406` + `P218`/`C406` parity; auto `ariax`) | `v2.8.0` 4-chip async CPU `tmol` (`U146`/`P218`/`C406`) | — *(v1.0.7 unsupported on TPU)* |
+| **Cloud TPU `v5p-8` · 4×96 GiB** | Same-host `legacy` vs. `ariax` 10-op Mosaic (`U146`/`P218`/`C406` + parity; auto `ariax`) | `v2.8.0` 1-chip & 4-chip async CPU `tmol` + `--no-fast-kernels` controls | — |
+| **Cloud TPU `v5e-4` · 4×16 GiB** | `v2.8.0` baseline (`v5litepod-4` Spot globally exhausted during `v3.0.0` re-run; `v5e-1` verified) | `v2.8.0` 4-chip async CPU `tmol` (`U146`/`P218`/`C406`) | — |
+| **Cloud TPU `v6e-1` · 32 GiB** | Same-host `legacy` vs. `ariax` 10-op Mosaic (`U146`/`P218`/`C406`; auto `ariax`) | `v2.8.0` 1-chip async CPU `tmol`, `--no-fast-kernels`, & live `mol1_tpu` | — |
+| **Cloud TPU `v5e-1` · 16 GiB** | Same-host `legacy` vs. `ariax` 10-op Mosaic (`U146`/`P218`/`C406` + parity; auto `ariax`) | `v2.8.0` 1-chip async CPU `tmol` + `--no-fast-kernels` controls | — |
+| **Apple M5 Max · 128 GiB** | Same-host `fbc7` vs. `MetalJAX 0.11.9+fbc8` + `ariax` (`U146`/`P218`/`C406`, `512–1,280 aa` `0` swap, parity) | `v2.8.0` `MetalJAX 0.11.9+fbc7` (`T=4` batched & scalar `U146`/`P218`/`C406`) | Metal E2 (`fbc5`) steps, `617 aa` capacity, `tmol` footprint |
 
 **Memory instruments (never mixed across tables):**
 - **JAX live peak (`GiB`):** Peak live memory inside JAX's GPU memory pool (`BFC`) measured in isolated fresh subprocesses (avoids reporting JAX's flat preallocated memory reserve).
 - **Physical GPU memory (`NVML` / `nvidia-smi` peak, `GiB`):** Whole-campaign GPU allocation reported by NVIDIA Management Library (`NVML`), including both main AlphaFold2 and `tmol` worker processes.
 - **Simultaneous process-tree physical footprint `ri_phys` (`GiB`):** Unified-memory measurement on Apple Silicon with verified zero swap pageouts (`pageouts_delta = 0`) and zero memory-governor stalls (`gov_stalls = 0`).
+
+## Improvements in `v3.0.0`
+
+`v3.0.0` integrates the standalone **[`ariax-formers`](https://github.com/cytokineking/ariax-formers)** engine (`0.1.0`, `--kernel-backend auto|ariax|legacy|off`) across all three accelerator families:
+- **NVIDIA CUDA GPUs (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a`):** Native CUDA 48-block
+  Evoformer, 4-block Extra-MSA, 2-block Template-Pair, and 8-layer IEEE-FP32 StructureModule
+  paired with FreeBindCraft's automatic `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async`, CUDA VMM
+  external activation tape (`AFM_EXTERNAL_TAPE=1`), reserve-guided headroom budgeting
+  (`AFM_EXTERNAL_TAPE_RESERVE_GIB`), eager FFI dispatch (`AFM_CMDBUF=0`), and Hopper
+  `AFM_SM90_EXTRA_FAST=0` monomer-validation guard.
+- **Google Cloud TPUs (`v5e`, `v5p`, `v6e` — all three generations auto-enabled):** Full 10-op
+  Pallas Mosaic stack (`pallas_ln_bf16`, `fused_pair_residual`, `opm_mosaic`,
+  `msa_row_ln_proj_bias`, `triattn_fused_v2_resident`, `trimul_3stage_resident`,
+  `pair_transition_mosaic`, `evo_pair_boundary_resident`, `fast_ipa_fp32`, and graded selective
+  rematerialization tiers) paired with 32-aligned length bucketing
+  (`FREEBINDCRAFT_TPU_ALIGN32=1`), eliminating the earlier Gen-5 compile blowup and accelerating
+  every TPU generation from cold start.
+- **Apple Silicon Metal (`MetalJAX 0.11.9+fbc8`, `caps=0xdffffbff`):** Full native Metal trunk
+  (`metal_slab_injector`, `evo_trunk_grad`, `extra_msa_pair_only`, `template_stack`,
+  `flash_ipa_fp32`, `lowercache`, and native RNG packing) plus high-memory flush scaling
+  (`FREEBINDCRAFT_METAL_M6_FLUSH_UNLOCK`, `METALJAX_FLUSH_FOOTPRINT_MB` = 84 GiB /
+  `METALJAX_FLUSH_CLEAR_MB` = 70 GiB on 128 GiB Macs). Existing `MetalJAX 0.11.9+fbc7`
+  (`caps=0x3ff`) installs stay cleanly capability-gated on the `v2.8.0` `fbc7` `T=4` path with
+  verified `0.0%` regression.
+
+**Strictly equal-work fleet protocol (`119` recorded arms across `7` NVIDIA GPUs spanning all
+`5` supported CUDA arches, `5` Cloud TPU topologies, and Apple M5 Max, `0` audit issues):**
+Every campaign arm ran filterless fixed-work campaigns (`no_filters.json`, `--early-exit off`,
+`FREEBINDCRAFT_BENCH_BYPASS_DESIGN_GATES=1`, `num_seqs=4`, verified `mpnn_rows == 4 × attempts`)
+from an empty private XLA disk cache, comparing `--kernel-backend legacy` (`v2.8.0`) directly
+against `--kernel-backend ariax` (`v3.0.0`) on the **exact same physical host**. Same-SKU
+`v1.0.7` speedups anchor against the `v2.8.0` same-SKU FreeBindCraft `v1.0.7` (`8a10b93a`,
+stock AF2 kernels, legacy OpenMM, `w=1`, uncached) baselines (`0` cross-SKU extrapolation).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_v30_ariax_speedup_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_v30_ariax_speedup_light.svg" />
+  <img src="figures/freebindcraft_v30_ariax_speedup_light.svg" width="100%" alt="Same-host FreeBindCraft v3.0.0 (ariax-formers) vs. v2.8.0 speedups across all 7 NVIDIA GPUs (1.39x to 1.68x on U146 tmol, 1.55x to 2.41x on C406 openmm*, up to -61% U146 VRAM), Apple M5 Max (1.19x U146, 1.49x P218, 1.53x C406), and Cloud TPUs v5p-8, v6e-4, v6e-1, and v5e-1 (1.10x to 1.14x C406, 1.52x to 1.62x AF2), plus unchunked design scaling on RTX PRO 6000 (256 to 1,536 aa) and Apple M5 Max (512 to 1,280 aa, 0 swap)." />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_fleet_throughput_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_fleet_throughput_light.svg" />
+  <img src="figures/freebindcraft_fleet_throughput_light.svg" width="100%" alt="Full FreeBindCraft fleet throughput across FreeBindCraft v1.0.7 (or unsupported symbol on Cloud TPU and Apple Silicon), v2.8.0, and v3.0.0 for both Ubiquitin 146 aa and CA2 406 aa across all 13 tested hardware configurations, showing every v3.0.0 device exceeding FreeBindCraft v1.0.7 H100 on both targets." />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_v107_speedup_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_v107_speedup_light.svg" />
+  <img src="figures/freebindcraft_v107_speedup_light.svg" width="100%" alt="FreeBindCraft v3.0.0 same-SKU NVIDIA speedups versus FreeBindCraft v1.0.7 on Ubiquitin 146 aa (3.6x to 19.0x) and CA2 406 aa (6.4x to 13.4x), plus Cloud TPU and Apple M5 Max cross-hardware index versus RTX PRO 6000 v1.0.7 and v3.0.0 vs. v2.8.0 C406 speedups (+9.6% to +53.2%)." />
+</picture>
+
+[Download raw v3.0.0 equal-work fleet CSV (`119` arms)](figures/fleet_throughput_v30.csv)
+
+### Table 1 (`v3.0.0`) — NVIDIA CUDA 7-GPU equal-work throughput (`external traj/hr`), same-host `v2.8.0` speedup & `v1.0.7` speedup
+
+| NVIDIA GPU (VRAM · Arch) | `U146` `tmol` `v2.8 → v3.0` (`vs v2.8` / `vs v1.0.7`) | `U146` `openmm*` `v2.8 → v3.0` (`vs v2.8` / `vs v1.0.7`) | `U146` MPS `w=3` `tmol` / `openmm*` (`vs v1.0.7`) | `P218` `tmol` / `openmm*` (`vs v2.8`) | `C406` `tmol` `v2.8 → v3.0` (`vs v2.8` / `vs v1.0.7`) | `C406` `openmm*` `v2.8 → v3.0` (`vs v2.8` / `vs v1.0.7`) | Peak VRAM delta (`U146` / `P218`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RTX PRO 6000** (`96 GB · sm_120a`) | `76.2 → 128.2` (**`1.68×`** / `8.50×`) | `102.9 → 192.0` (**`1.87×`** / `12.73×`) | `216.9` (`14.38×`) / **`285.7`** (**`18.95×`**) | `88.9` (`1.69×`) / `115.1` (`1.89×`) | `16.7 → 34.6` (**`2.07×`** / `9.65×`) | `18.3 → 44.0` (**`2.41×`** / `12.25×`) | `−61%` / **`−70%`** |
+| **H100 SXM** (`80 GB · sm_90a`) | `70.6 → 114.5` (**`1.62×`** / `7.29×`) | `91.6 → 193.5` (**`2.11×`** / `12.32×`) | `180.4` (`11.49×`) / **`268.9`** (**`17.12×`**) | `69.7` (`1.65×`) / `120.2` (`2.17×`) | `16.2 → 32.2` (**`1.98×`** / `9.87×`) | `18.9 → 43.6` (**`2.31×`** / **`13.39×`**) | `−58%` / `−65%` |
+| **RTX 5090** (`32 GB · sm_120a`) | `84.5 → 117.9` (**`1.39×`** / `5.67×`) | `115.8 → 182.3` (**`1.58×`** / `8.76×`) | — | `82.1` (`1.67×`) / `121.6` (`1.92×`) | `16.0 → 30.2` (**`1.90×`** / `7.69×`) | `17.8 → 36.3` (**`2.04×`** / `9.23×`) | `−41%` / `−13%` |
+| **RTX 4090** (`24 GB · sm_89`) | `62.8 → 90.7` (**`1.44×`** / `7.15×`) | `83.0 → 153.1` (**`1.85×`** / `12.07×`) | — | `61.7` (`1.65×`) / `88.8` (`2.01×`) | `10.0 → 20.2` (**`2.01×`** / `7.30×`) | `10.9 → 24.2` (**`2.22×`** / `8.75×`) | `−24%` / `+16%` |
+| **NVIDIA L40S** (`48 GB · sm_89`) | `50.9 → 70.6` (**`1.39×`** / `4.15×`) | `58.4 → 101.0` (**`1.73×`** / `5.95×`) | — | `54.2` (`1.80×`) / `62.3` (`1.86×`) | `8.3 → 17.1` (**`2.06×`** / `6.40×`) | `8.4 → 19.7` (**`2.33×`** / `7.33×`) | `−16%` / `−35%` |
+| **A100 PCIe** (`80 GB · sm_80`) | `46.6 → 72.1` (**`1.55×`** / `6.11×`) | `55.7 → 108.1` (**`1.94×`** / `9.17×`) | — | `47.2` (`1.77×`) / `57.2` (`1.85×`) | `9.0 → 14.9` (**`1.66×`** / `6.54×`) | `9.8 → 15.2` (**`1.55×`** / `6.65×`) | `−54%` / `−64%` |
+| **RTX A4000** (`16 GB · sm_86`) | `20.9 → 33.0` (**`1.57×`** / `3.58×`) | `24.5 → 43.5` (**`1.78×`** / `4.72×`) | — | — | `2.7 → 5.1` (**`1.85×`** / `>4.4×`) | `3.3 → 5.5` (**`1.69×`** / `>4.8×`) | `+27%` *(14.6 G)* |
+
+*\*OpenMM & early-exit note:* NVIDIA `openmm` runs mandatory `FASPR` + `omm-cuda` (noting five placeholder filter constants); `tmol` evaluates full Rosetta `beta_nov16` energies. Combining RTX PRO 6000's **`18.95×`** equal-work engine speedup (`14.38×` with `tmol`) with empirical early exit (`+5.2–24.7%` `safe` / `+12.5–43.4%` `balanced`) projects **`19.9–23.6×`** (`safe`) and **`21.3–27.2×`** (`balanced`) productive-hit throughput over `v1.0.7` (`15.1–17.9×` / `16.2–20.6×` with `tmol`). On 16 GB RTX A4000, the external VMM tape pool raises NVML peak modestly (`11.5 → 14.6 GiB`) while staying cleanly inside 16 GB and accelerating `C406` warm AF2 `1,104 → 554 s` (`1.99×`).
+
+### Table 2 (`v3.0.0`) — Unchunked AF2 multimer design-step scaling & ceilings across all 7 NVIDIA GPUs
+
+Isolated fresh-subprocess multimer `grad_fn` warm step medians (`ms`, lower is faster) and
+maximum passing unchunked complex length (`aa`) comparing `--kernel-backend legacy` (`v2.8.0`)
+against `--kernel-backend ariax` (`v3.0.0`, `cuda_async` + auto `AFM_EXTERNAL_TAPE_RESERVE_GIB`).
+Parenthetical GiB values at the new ceiling report total physical **NVML peak** (for example,
+RTX PRO 6000 at `1,536 aa` uses `57.8 GiB` JAX live peak and `61.4 GiB` total NVML peak):
+
+| NVIDIA GPU (VRAM) | `L=256` (`v2.8 → v3.0`) | `L=512` (`v2.8 → v3.0`) | `L=768` (`v2.8 → v3.0`) | `L=1,024` (`v2.8 → v3.0`) | `L=1,280` (`v2.8 → v3.0`) | `L=1,536` (`v2.8 → v3.0`) | Max Unchunked (`v2.8 → v3.0`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **RTX PRO 6000** (`96 GB`) | `348 → 140 ms` (`2.48×`) | `1,766 → 605 ms` (`2.92×`) | `4,324 → 1,731 ms` (`2.50×`) | `8,411 → 3,571 ms` (`2.36×`) | `14,252 → 7,084 ms` (`2.01×`) | `OOM → 11,585 ms` (`61.4 G`) | `1,280 →` **`1,536 aa`** |
+| **H100 SXM** (`80 GB`) | `359 → 136 ms` (`2.64×`) | `1,403 → 524 ms` (`2.68×`) | `3,590 → 1,395 ms` (`2.57×`) | `7,282 → 3,080 ms` (`2.36×`) | `OOM → 5,850 ms` (`51.8 G`) | `OOM → 9,626 ms` (`57.0 G`) | `1,024 →` **`1,536 aa`** |
+| **A100 PCIe** (`80 GB`) | `694 → 331 ms` (`2.10×`) | `3,217 → 1,775 ms` (`1.81×`) | `8,770 → 5,696 ms` (`1.54×`) | `18,841 → 12,831 ms` (`1.47×`) | `36,763 → 24,313 ms` (`1.51×`) | `OOM → 40,920 ms` (`60.2 G`) | `1,280 →` **`1,536 aa`** |
+| **NVIDIA L40S** (`48 GB`) | `660 → 261 ms` (`2.53×`) | `3,953 → 1,417 ms` (`2.79×`) | `10,382 → 4,296 ms` (`2.42×`) | `OOM → 9,198 ms` (`29.6 G`) | `OOM` | — | `768 →` **`1,024 aa`** |
+| **RTX 5090** (`32 GB`) | `367 → 155 ms` (`2.36×`) | `1,852 → 848 ms` (`2.18×`) | `4,553 → 2,426 ms` (`1.88×`) | `OOM` | — | — | `768 → 768 aa` |
+| **RTX 4090** (`24 GB`) | `570 → 231 ms` (`2.46×`) | `3,223 → 1,374 ms` (`2.35×`) | `OOM → 4,205 ms` (`17.3 G`) | — *(L=640: `5,463 → 2,486 ms`, `2.20×`)* | — | — | `640 →` **`768 aa`** |
+| **RTX A4000** (`16 GB`) | `1,983 → 1,067 ms` (`1.86×`) | `10,585 → 6,232 ms` (`1.70×`) | — *(L=640: OOM)* | — | — | — | `512 → 512 aa` |
+
+### Table 3 (`v3.0.0`) — Google Cloud TPU equal-work fleet (`ariax-formers 0.1.0`, 10-op Mosaic + `tpu_align32` + selective remat)
+
+Integrating the full 10-op Pallas Mosaic stack, 32-aligned length bucketing
+(`FREEBINDCRAFT_TPU_ALIGN32=1`), and graded selective rematerialization tiers eliminated the
+earlier Gen-5 cold-compile blowup (`58.5–86.7 s` across all generations) and delivered
+end-to-end `C406` and `P218` speedups across **every Cloud TPU generation (`v5p`, `v6e`,
+`v5e`)**, promoting all three to automatic `ariax` dispatch (`AUTO_TPU_ARIAX_PREFIXES = ("v5", "v6", "v7")`):
+
+| Cloud TPU config | `v3.0.0` `auto` engine | `U146` `v2.8 → v3.0` (warm AF2) | `P218` `v2.8 → v3.0` (warm AF2) | `C406` `v2.8 → v3.0` (warm AF2) | Parity step speedup (`P218` / `C406`) & cold compile |
+| --- | --- | ---: | ---: | ---: | --- |
+| **TPU `v5p-8`** (`4×96 GiB`) | **`ariax` 10-op Mosaic** | `72.4 →` **`76.2 /hr`** (`+5.2%`; `31 → 24 s`, **`1.29×`**) | `44.5 →` **`48.4 /hr`** (`+8.8%`; `52 → 38 s`, **`1.37×`**) | `27.3 →` **`31.0 /hr`** (**`+13.6%`**; `149 → 98 s`, **`1.52×`**) | Design **`1.40×` / `1.52×`** · Val `1.24×` / `1.42×` · cold `58.5–61.8 s` |
+| **TPU `v6e-4`** (`4×32 GiB`) | **`ariax` 10-op Mosaic** | `74.2 →` **`75.7 /hr`** (`+2.0%`; `25 → 17 s`, **`1.47×`**) | *(parity step `1.23×`; Spot preempted before P218 arm)* | `24.9 →` **`28.3 /hr`** (**`+13.9%`**; `190 → 118.5 s`, **`1.60×`**) | Design **`1.23×` / `1.61×`** · Val `1.10×` / `1.53×` · cold `60.4–81.3 s` |
+| **TPU `v6e-1`** (`32 GiB`) | **`ariax` 10-op Mosaic** | `23.9 → 23.4 /hr` *(warm `33.3 → 33.8`; AF2 `103 → 104 s`)* | `15.7 →` **`16.4 /hr`** (`+4.7%`; `178 → 165 s`) | `8.04 →` **`8.81 /hr`** (**`+9.6%`**; AF2 `250 → 252 s`, wall `895 → 817 s`) | Same `v6e` chip architecture as `v6e-4`; **`2.7×` `v1.0.7` H100** on `C406` |
+| **TPU `v5e-1`** (`16 GiB`) | **`ariax` 10-op Mosaic** | `19.5 → 18.9 /hr` *(AF2 `126 → 125 s`)* | `13.5 →` **`13.8 /hr`** (`+2.8%`; `196 → 193 s`) | `5.43 →` **`6.21 /hr`** (**`+14.4%`**; `354 → 302 s`) | Design **`1.35×` / `1.62×`** · Val `1.36×` / `1.40×` · cold `75.4–86.7 s` |
+| **TPU `v5e-4`** (`4×16 GiB`)† | **`ariax` 10-op Mosaic** | `52.8 /hr` *(v2.8 legacy†)* | `35.2 /hr` *(v2.8 legacy†)* | `16.9 /hr` *(v2.8.0 CSV†)* | †`v5litepod-4` Spot sold out globally during `v3.0.0` re-run (`U146`/`P218` from `5f436a8` legacy arm; `C406` from `v2.8.0` `1a873c8d`; `v5e-1` verified `+14.4%` C406) |
+
+### Table 4 (`v3.0.0`) — Apple Silicon M5 Max (`128 GiB`, `MetalJAX 0.11.9+fbc8` + `ariax`)
+
+Paired equal-work campaigns and unchunked complex-size scaling (`512–1,280 aa`) comparing
+`v2.8.0` (`MetalJAX 0.11.9+fbc7`, `caps=0x3ff`) against `v3.0.0` (`MetalJAX 0.11.9+fbc8`,
+`caps=0xdffffbff`, with high-memory flush scaling
+`METALJAX_FLUSH_FOOTPRINT_MB` = 84 GiB / `METALJAX_FLUSH_CLEAR_MB` = 70 GiB, `0` swap pageouts):
+
+| Workload (`Apple M5 Max 128 GiB`, `tmol`) | `v2.8.0` (`fbc7`) | `v3.0.0` (`fbc8` + `ariax`) | Same-host `v3.0 / v2.8` | vs. `v1.0.7` H100 | Notes (`0` swap pageouts across all runs) |
+| --- | ---: | ---: | :---: | :---: | --- |
+| **Ubiquitin (`146 aa`, `8×4` `T=4`, `seed=1`)** | `30.56 /hr` (`942.4 s`) | **`36.28 /hr`** (`793.9 s`, warm `42.26 /hr`) | **`1.19×`** (`+18.7%`) | **`2.31×`** | Faster than 16 GB RTX A4000 `v3.0.0` `tmol` (`33.0 /hr`); peak `29.3 GiB`* |
+| **PD-L1 (`218 aa`, `8×4` `T=4`, `seed=0`)** | `13.53 /hr` (`2,128.5 s`) | **`20.16 /hr`** (`1,428.5 s`, warm `19.21 /hr`) | **`1.49×`** (`+49.0%`) | — | Peak `47.0 GiB`, `0` swap; `design_p218` warm step **`1.82×`**, `val_p218` **`1.61×`** |
+| **CA2 (`406 aa`, `2×4` scalar, `seed=0`)** | `4.66 /hr` (`1,546.6 s`) | **`7.14 /hr`** (`1,008.0 s`, warm `7.03 /hr`) | **`1.53×`** (`+53.2%`) | **`2.19×`** | Peak `42.7 GiB` (flush scaling eliminated 21% Traj-2 stall); warm AF2 `409 s` |
+| **Unchunked `512 aa` grad step** | `6,075.8 ms` (`cold 10.3 s`) | **`3,357.3 ms`** (`cold 6.7 s`) | **`1.81×`** | — | `55.0 GiB` phys footprint, `0` pageouts, all 7 native-trunk ops dispatched |
+| **Unchunked `768 aa` grad step** | `16,838.9 ms` (`cold 20.5 s`) | **`10,788.0 ms`** (`cold 12.1 s`) | **`1.56×`** | — | `65.7 GiB` phys footprint, `0` pageouts |
+| **Unchunked `1,024 aa` grad step** | `37,140.3 ms` (`cold 39.4 s`) | **`25,554.8 ms`** (`cold 27.3 s`) | **`1.45×`** | — | `66.5 GiB` phys footprint, `0` pageouts |
+| **Unchunked `1,280 aa` grad step** | `88,731.2 ms` (`cold 92.1 s`) | **`50,224.7 ms`** (`cold 50.1 s`) | **`1.77×`** | — | **Verified `1,280 aa` unchunked on a laptop** (`15.9 GiB` post-flush, `0` pageouts) |
+
+* *Seed-0 note:* On Ubiquitin `seed=0`, Wave 1 AF2 sped up `1.45×` (`296.0 → 204.6 s`), while Wave 2 slot 4 happened to fold a 20% β-sheet triggering an extra `optimise_beta` 3-recycle rerun (`+175 s`) absent in `v2.8.0` (`29.33 /hr` vs. `30.22 /hr`); the paired `seed=1` run above (`30.56 → 36.28 /hr`, `1.19×`) provides an equal-recycle comparison. Older `MetalJAX 0.11.9+fbc7` (`caps=0x3ff`) installs remain capability-gated off native-trunk hooks with verified `0.0%` regression (`P218` A/B: `grad −1.21%`, `val +0.28%`).
+
+### Deterministic parity, filtered PD-L1 smoke, and cross-platform equivalence checks
+
+- **3-way CUDA parity (`RTX PRO 6000`, `stock --no-fast-kernels` vs. `legacy` vs. `ariax` vs. `ariax` with `FREEBINDCRAFT_AF2_GRAPH_PATCHES=0`):**
+  - 3-helix PD-L1 complex validation (`val_scan`): `ariax` vs. `stock` **`0.00001`** pLDDT / **`0.00003`** i_pTM at `r=0` (vs. `legacy` `0.00016` / `0.00039`), and **`0.00051`** pLDDT / **`0.00029`** i_pTM at `r=3` (`3.4×` closer `i_pTM` to stock JAX than `legacy` `0.00099`; `legacy` `ΔpLDDT = 0.00030`).
+  - Monomer Ubiquitin (`model_1_ptm`) `r=0`: `ariax` vs. `stock` **`0.00043`** pLDDT / **`0.00021`** pTM (at `r=3`, single-sequence Ubiquitin sits on a known BF16 folding bifurcation: `0.769` CUDA `ariax` vs. `0.784` stock pure-JAX Metal BF16 vs. `0.491` FP32).
+  - `ariax` vs. `ariax` without graph patches matched to **`0.00000`** across all validation metrics; `design_helix_r1` (`dropout=False`, `mlm_dropout=0.0`) matched `legacy` at **`cos_sim = 0.9365`** (`r=0` forward pLDDT diff **`0.00005`**).
+- **Cloud TPU parity (`v6e-4`, `v5p-8`, `v5e-1`):** `val_c406` pLDDT abs diff **`0.00009`** (`v5p-8`), **`0.00013`** (`v6e-4`), **`0.00018`** (`v5e-1`); `val_p218` `i_pTM` abs diff **`0.00025–0.00173`** (`pLDDT` `0.00123–0.00372`); `design_grad_seq_cos_sim = 0.934–0.950`; **`ariax_padded_tail_grad_max_abs = 0.00000`** across all three generations.
+- **Apple Silicon Metal native-trunk parity (`M5 Max 128 GiB`, `MetalJAX 0.11.9+fbc8`):** `design_p218` **`1.82×`** (`Δloss = 0.00098`, `grad_cos_sim = 0.9242`), `val_p218` **`1.61×`** (`ΔpLDDT = 0.00296`, `model_2` weight-switch **`ΔpLDDT = 0.00011` / `Δi_pTM = 0.00018`**), `val_mono_103` **`1.38×`** (`ΔpLDDT = 0.00213`), `t4_batched_u146` **`1.87×`** (`Δloss = 0.00219`), and `19/19` live Metal unit tests passing.
+- **Live filtered PD-L1 acceptance smoke (`RTX PRO 6000`, default production filters + `--early-exit safe`):** Confirmed end-to-end production acceptance under `ariax` (accepted designs passing full AF2 + MPNN + relaxation + interface filters with `pLDDT` up to `0.95` and clean trajectory termination).
+
+## Improvements in `v2.8.0`
+
+`v2.8.0` expands FreeBindCraft across three accelerator families—**multi-arch NVIDIA CUDA**
+(BF16 Evoformer weights, Pallas fused LayerNorm & Mode-A `PairTransition`, Hopper SM90 WGMMA
+`TriangleAttention` unlocking `1,280 aa` on 80 GB H100, `jax.vmap` batched validation, and
+`cuda_async` pooling), **Google Cloud TPU (`v5e` / `v6e` / `v5p`)** with Pallas TPU
+`TriangleAttention`, async CPU `tmol`, and vendored JAX/Pallas `mol1_tpu`, and **Apple Silicon
+`MetalJAX 0.11.9+fbc7`** with native `T=4` batched design & `B=2/10` validation—while
+upgrading `--mol1` to an epitope-aligned interface pose gate (`iB-RMSD`, `Fnat`,
+`Epitope_RMSD`) and 18-column 4-tier ranking.
+
+**Fleet benchmark protocol (`91` recorded arms across `14` physical SKUs / `15` display
+configs, `RC 1a873c8d`):** Every arm ran filterless fixed-work campaigns
+(`no_filters.json`, `--early-exit off`, `seed=0`, `num_seqs=4`) from a clean private XLA
+disk cache: Ubiquitin `U146` (`76 + 70 = 146 aa`, `6×4` solo/auto, `9×4` MPS `w=3`, `8×4`
+Metal `T=4`, `12×4` 4-chip TPU), PD-L1 `P218` (`115 + 103 = 218 aa`, `6×4` or `8×4`), and
+CA2 `C406` (`256 + 150 = 406 aa`, `2×4` single-device or `8×4` 4-chip TPU). Every NVIDIA
+GPU ran stock `v1.0.7` (`8a10b93a`, legacy OpenMM, `w=1`, uncached) on the **exact same
+physical GPU** (`0` cross-SKU extrapolation). External rates report `3600 × N / wall_s`
+including cold compilation; warm steady-state rates exclude the cold first trajectory (or
+cold first `T=4` batch on Metal).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_fleet_throughput_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_fleet_throughput_light.svg" />
+  <img src="figures/freebindcraft_fleet_throughput_light.svg" width="100%" alt="FreeBindCraft v2.8.0 fleet throughput in external trajectories per hour across 8 NVIDIA GPUs, 6 Cloud TPU 1-chip and 4-chip configurations, and Apple M5 Max for Ubiquitin 146 aa and CA2 406 aa." />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/freebindcraft_v107_speedup_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="figures/freebindcraft_v107_speedup_light.svg" />
+  <img src="figures/freebindcraft_v107_speedup_light.svg" width="100%" alt="Same-SKU NVIDIA speedups versus v1.0.7 on Ubiquitin 146 aa (2.83x to 9.48x) and CA2 406 aa (3.29x to 5.79x), plus Cloud TPU and Apple M5 Max cross-hardware index versus RTX PRO 6000 v1.0.7 and intra-device fast-kernel speedups." />
+</picture>
+
+[Download raw v2.8.0 fleet CSV (`91` arms)](figures/fleet_throughput_v28.csv)
+
+### Table 1 — NVIDIA CUDA 8-GPU fleet throughput & same-SKU `v1.0.7` speedup (`external traj/hr`)
+
+| NVIDIA GPU (VRAM · Arch) | `U146` `v1.0.7` (`w=1`) | `U146` `v2.8.0` `tmol` (vs. `v1.0.7`) | `U146` `v2.8.0` `openmm*` (vs. `v1.0.7`) | `U146` MPS `w=3` `tmol` / `openmm*` | `P218` `tmol` / `openmm*` | `C406` `v1.0.7` (`w=1`) | `C406` `v2.8.0` `tmol` / `openmm*` (vs. `v1.0.7`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RTX PRO 6000** (`96 GB · SM120`) | `15.08` | `72.80` (**`4.83×`**) | `102.53` (**`6.80×`**) | `112.48` (`7.46×`) / **`142.99`** (**`9.48×`**)† | `48.94` / `60.34` | `3.59` | `15.70` (`4.37×`) / **`17.91`** (**`4.99×`**) *(warm `18.2 / 21.3`)* |
+| **H100 SXM** (`80 GB · SM90`) | `15.71` | `71.13` (**`4.53×`**) | `91.94` (**`5.85×`**) | `110.83` (`7.05×`) / **`137.12`** (**`8.73×`**)† | `47.66` / `57.46` | `3.26` | **`16.54`** (**`5.07×`**) / **`18.88`** (**`5.79×`**) *(warm `18.1 / 22.1`)* |
+| **RTX 5090** (`32 GB · SM120`) | `20.80` | **`81.77`** (`3.93×`) *(warm `106.0`)* | **`114.02`** (**`5.48×`**) *(warm `150.7`)* | — | — | `3.93` | `15.97` (`4.06×`) / `17.89` (**`4.55×`**) *(warm `18.1 / 20.1`)* |
+| **NVIDIA L40S** (`48 GB · SM89`)‡ | `16.98` | `60.71` (`3.58×`) *(warm `88.2`)* | `89.75` (**`5.29×`**) *(warm `115.4`)* | — | — | `2.68` | `9.10` (`3.40×`) / `9.66` (**`3.60×`**) *(warm `9.4 / 10.3`)* |
+| **NVIDIA L40** (`48 GB · SM89`) | `11.78` | `59.34` (**`5.04×`**) | `71.83` (**`6.10×`**) | — | — | `2.38` | `8.57` (`3.60×`) / `9.07` (**`3.81×`**) *(warm `9.2 / 10.0`)* |
+| **RTX 4090** (`24 GB · SM89`) | `12.69` | `54.82` (`4.32×`) *(warm `82.0`)* | `69.68` (**`5.49×`**) *(warm `108.4`)* | — | — | `2.76` | `9.09` (`3.29×`) / `9.77` (**`3.54×`**) *(warm `11.3 / 12.1`)* |
+| **A100 PCIe** (`80 GB · SM80`) | `11.79` | `47.87` (`4.06×`) | `61.01` (**`5.17×`**) | — | — | `2.28` | `8.88` (`3.89×`) / `11.54` (**`5.06×`**) *(warm `9.3 / 12.8`)* |
+| **RTX A4000** (`16 GB · SM86`)§ | `9.20` | `26.00` (`2.83×`) | `30.21` (**`3.28×`**) | — | — | *T1 `3,114 s`*§ | `3.68` / `3.87` *(warm `3.9 / 4.1`; `>3.2×` vs. T1)* |
+
+*\*OpenMM note:* NVIDIA `openmm` runs mandatory `FASPR` + `omm-cuda` (noting five placeholder filter constants); `tmol` evaluates full Rosetta `beta_nov16` energies.
+*†Same-host `v2.7.0 → v2.8.0` delta:* On **RTX PRO 6000**, `v2.8.0` gained **`+5.5%`** on non-MPS `tmol` (`69.02 → 72.80 /hr`) and **`+13.7%`** on MPS `w=3` `openmm*` (`125.78 → 142.99 /hr`). On **H100 SXM**, `v2.8.0` gained **`+2.6%`** on non-MPS `tmol` (`69.30 → 71.13 /hr`) and **`+5.4%`** on MPS `w=3` `openmm*` (`130.06 → 137.12 /hr`), while Hopper SM90 WGMMA `chunk_b=256` lifted H100's maximum complex size to `1,280 aa`. Combining RTX PRO 6000's `9.48×` engine speedup (`7.46×` `tmol`) with empirical early exit (`+5.2–24.7%` `safe` / `+12.5–43.4%` `balanced`) projects **`10.0–11.8×`** (`safe`) and **`10.7–13.6×`** (`balanced`) productive-hit throughput over `v1.0.7` (`7.8–9.3×` / `8.4–10.7×` with `tmol`).
+*‡L40S host note:* Measured on a dedicated AMD EPYC host (`results_l40s_clean.json`); an earlier 12-vCPU Xeon Silver host severely CPU-starved `tmol` (`31.96 /hr`) and was discarded in favor of the unthrottled host.
+*§RTX A4000 `v1.0.7` CA2 note:* Stock `v1.0.7` completed `1/2` CA2 trajectories in `3,114 s` (`51m 54s`, `1.16 /hr` T1 rate) before hitting the `4,500 s` arm timeout mid-trajectory 2; the exact paired speedup is therefore left blank in the CSV (`>3.2×` lower bound vs. T1).
+
+### Table 2 — Google Cloud TPU fleet (`v5e` / `v6e` / `v5p`, async CPU `tmol`)
+
+Stock `v1.0.7` could not run on Cloud TPU; every Cloud TPU arm runs `v2.8.0` with
+overlapped async CPU `tmol` relaxation (never `openmm`) and reports both intra-TPU Pallas
+fast-kernel speedups (`vs. --no-fast-kernels`) and a Cross-Hardware Index relative to the
+RTX PRO 6000 `v1.0.7` anchor (`15.08 /hr` U146, `3.59 /hr` C406).
+
+| Cloud TPU config (HBM) | `U146` ext (`warm`) | `P218` ext (`warm`) | `C406` ext (`warm`) | Intra-TPU Fast Kernels (`U146` / `C406`) | Cross-HW Index vs. RTX 6000 `v1.0.7` (`U146` / `C406`) |
+| --- | ---: | ---: | ---: | :---: | :---: |
+| **TPU `v6e-4`** (`4×32 GiB`, 4 chips) | **`74.25`** (`87.71`) | `44.88` (`52.27`) | `24.87` (`26.49`) | *(4-chip scale: `2.93×` / `3.10×` vs. `v6e-1`)* | **`4.92×`** / **`6.93×`** |
+| **TPU `v5p-8`** (`4×96 GiB`, 4 chips) | `72.12` | **`47.15`** | **`27.35`** (`28.62`) | *(4-chip scale: `2.90×` / `3.09×` vs. 1-chip)* | **`4.78×`** / **`7.62×`** |
+| **TPU `v5e-4`** (`4×16 GiB`, 4 chips) | `54.17` (`62.93`) | `35.13` (`40.21`) | `16.94` (`17.89`) | *(4-chip scale: `2.78×` / `3.10×` vs. `v5e-1`)* | **`3.59×`** / **`4.72×`** |
+| **TPU `v6e-1`** (`32 GiB`, 1 chip) | `25.34` (`25.65`) | `16.37` (`15.97`) | `8.02` (`6.45`*) | **`1.23×`** (`20.65`) / **`1.52×`** (`5.26`) | `1.68×` / `2.23×` |
+| **TPU `v5p`** (`96 GiB`, 1 chip) | `24.83` (`29.22`) | `16.36` (`18.34`) | `8.84` (`6.73`*) | **`1.22×`** (`20.32`) / **`1.67×`** (`5.30`) | `1.65×` / `2.46×` |
+| **TPU `v5e-1`** (`16 GiB`, 1 chip) | `19.52` (`20.33`) | `13.24` (`13.20`) | `5.46` (`4.80`*) | **`1.19×`** (`16.47`) / **`1.45×`** (`3.77`) | `1.29×` / `1.52×` |
+
+*\*1-chip TPU `C406` (`2×4`) drain note:* Trajectory 1's async CPU `tmol` relaxation overlaps completely with Trajectory 2's AF2 design, so Trajectory 2 drains both trajectories' CPU `tmol` work at campaign end; external `traj/hr` (`3600 × 2 / wall_s`) is therefore higher than the single-trajectory T2 duration.
+*Live Cloud TPU `mol1_tpu` & epitope pose-gate check (`v6e-1`):* Installing via `extras/install_colabfold_af3.sh --tpu` and running a live PD-L1 campaign (`2` kept designs) scored Mol-1 in **`30.1 s/design`** on `v6e-1`, passed `PDL1_TPU_l65_s985772_mpnn1` (`status=ok`, `Mol1_Interface_ipTM=0.9411`, `Mol1_iB_RMSD=1.59 Å`, `Mol1_Fnat=0.93`), caught a genuine shifted pose on `mpnn2` (`status=pose_mismatch`, `ipTM=0.8303`, `iB-RMSD=16.83 Å`, `Fnat=0.14`), and verified zero-refold offline re-gating via `--finalize-only --rank-by mol1 --no-mol1-pose-gate` (`re_gated=2 ok=2`).
+
+### Table 3 — Apple Silicon M5 Max (`128 GiB`, `MetalJAX 0.11.9+fbc7`, `caps=0x3ff`)
+
+Measured on a 128 GiB Apple M5 Max (`macOS 27.0.1`, `MetalJAX 0.11.9+fbc7`, `0` swap
+pageouts across all arms; `T=4` batched warm throughput computed honestly over warm batch 2
+trajectories `durs[4:]`):
+
+| Workload (`Apple M5 Max`, `tmol`) | Mode | External (`traj/hr`) | Warm (`traj/hr`) | Peak `ri_phys` (`GiB`) | Speedup vs. `--no-fast-kernels` / `v2.1.0 fbc5` |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Ubiquitin (`146 aa`, `8×4`)** | Default `T=4` batched | **`31.24`** | `30.26` *(batch 2)* | `12.45` | **`2.04×`** ext vs. `--no-fast-kernels` (`15.32 /hr`) |
+| **Ubiquitin (`146 aa`, `6×4`)** | Default `T=4` batched | `30.10` | `29.12` *(batch 2)* | `9.71` | Consistent across partial-tail `T=4` batches |
+| **Ubiquitin (`146 aa`, `4×4`)** | Scalar `T=1` (`DESIGN_BATCH=0`) | `29.88` | **`31.91`** | `9.10` | **`2.07×`** warm vs. `--no-fast-kernels` (`15.42 /hr`) · **`1.97×`** vs. `v2.1.0 fbc5` (`16.21 /hr`) |
+| **Ubiquitin (`146 aa`, `3×4`)** | `--no-fast-kernels` control | `15.32` | `15.42` | `8.77` | `1.00×` same-build baseline |
+| **PD-L1 (`218 aa`, `8×4`)** | Default `T=4` batched | **`13.53`** | `12.90` | `17.78` | Zero pageouts (`+1.6%` ext vs. `v2.1.0` `13.32 /hr` warm) |
+| **CA2 (`406 aa`, `2×4`)** | Scalar `T=1` (`N > 256`) | **`4.66`** | `4.55` | `16.26` | **`>3×`** vs. `--no-fast-kernels` (timed out at `3,600 s` after `1/2` trajs; `21.00 GiB`) · **`+14.6%`** warm vs. `v2.1.0` (`3.97 /hr`) |
 
 ## Improvements in `v2.7.0`
 
@@ -168,7 +392,7 @@ early-exit replay).
 | **AF2 top-6 → `19/5` Mol-1** | `15 / 20` (`75%`) | `14 / 20` | `8 / 8` | `17.3 s` | Matches full pool on this 3-target set (`--mol1-pool 6`) |
 | **All filter-passers → `19/5` Mol-1** *(default `--mol1`)* | **`15 / 20`** (`75%`) | **`14 / 20`** | **`8 / 8`** | `25.6 s` | Exact McNemar `p = 0.0156` vs. AF2 `i_pTM`; `~3.09 s/design` batched on RTX PRO 6000 (`2.33 s` IL-13, `3.28 s` PD-L1, `5.90 s` IL-7Rα) |
 
-*Scope note:* Table B evaluates orthogonal cross-model pose agreement (`cf-af3 --model=mol1` `19` recycles / `5` samples with cached target MSA + template) against Mol-1's own pose/ipTM criterion rather than experimental wet-lab binding.
+*Scope note:* Table B is a historical `v2.7.0` replay evaluated under `v2.7.0`'s global target-aligned binder Cα RMSD gate (`≤ 2.5 Å`, prior to `v2.8.0`'s stricter epitope-aligned `iB-RMSD` + `Fnat` interface pose gate) and measures orthogonal cross-model pose agreement (`cf-af3 --model=mol1` `19` recycles / `5` samples with cached target MSA + template) rather than experimental wet-lab binding.
 
 ### Empirical trajectory early exit (`--early-exit safe` default / `balanced` opt-in)
 
@@ -211,7 +435,7 @@ ratios anchored via the earlier `v2.3.0` Workstation Edition `driver 580.126.09`
 verification on a second RTX PRO 6000 Server host (`driver 620.70.10`) also confirmed
 `1.23×` wall / `1.28×` steady `T2` speedup on `3×10` Ubiquitin and `−46.8 s` cold
 (`−6.0%`) on equal-length 8-attempt PD-L1 (details below and in the
-[benchmark record](internal/benchmark-record.md)). `v1.0.7` ran its shipping PyRosetta-free
+[benchmark record](provenance/benchmark-record.md)). `v1.0.7` ran its shipping PyRosetta-free
 OpenMM CUDA configuration (`w=1`, uncached); `v2.0.0`–`v2.6.0` ran `--backend tmol` with
 default fast kernels and persistent disk caching (`--workers-per-gpu auto` on Ubiquitin
 auto-pack; `w=1` elsewhere).
@@ -609,4 +833,4 @@ Surface hydrophobicity uses exposed area in `tmol` and OpenMM, and surface resid
 The archived record includes the same-host hardware provenance and fixed-chunking design/VRAM breakdowns,
 historical cold-only (`JAX_ENABLE_COMPILATION_CACHE=false`) baselines, same-wheel controls,
 Track A synchronized design scaling and Stage B2 validation batching results.
-[Read the benchmark record](internal/benchmark-record.md).
+[Read the benchmark record](provenance/benchmark-record.md).

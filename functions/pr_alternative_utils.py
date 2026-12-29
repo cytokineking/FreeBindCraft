@@ -76,10 +76,18 @@ from .biopython_utils import hotspot_residues, biopython_align_all_ca, resolve_t
 from .biopython_utils import compute_target_segment_lengths, prepare_deconcatenated_pdb
 from .biopython_utils import compute_target_chain_lengths, split_chain_into_subchains, merge_chains_into_single
 
-# OpenMM imports
-import openmm
-from openmm import app, unit, Platform, OpenMMException
-from pdbfixer import PDBFixer
+# Optional OpenMM / PDBFixer imports (omitted on Cloud TPU profiles where OpenMM relax is dropped)
+try:
+    import openmm
+    from openmm import app, unit, Platform, OpenMMException
+    from pdbfixer import PDBFixer
+    _HAS_OPENMM = True
+except ImportError:
+    openmm = None  # type: ignore
+    app = unit = Platform = None  # type: ignore
+    OpenMMException = RuntimeError  # type: ignore
+    PDBFixer = None  # type: ignore
+    _HAS_OPENMM = False
 
 # Bio.PDB imports
 from Bio.PDB import PDBParser, PDBIO, Polypeptide, Structure, Model
@@ -1005,6 +1013,11 @@ def openmm_relax(pdb_file_path, output_pdb_path, use_gpu_relax=True,
     platform_name_used : str or None
         Name of the OpenMM platform actually used (e.g., 'CUDA', 'OpenCL', or 'CPU').
     """
+    if not _HAS_OPENMM:
+        raise RuntimeError(
+            "OpenMM / PDBFixer is not installed in this environment "
+            "(OpenMM relaxation is not supported on Cloud TPU VMs; use --backend tmol or --backend pyrosetta)."
+        )
     start_time = time.time()
     basename = os.path.basename(pdb_file_path)
     vprint(f"[OpenMM-Relax] Initiating relax for {basename}")
@@ -1701,6 +1714,11 @@ def openmm_relax_subprocess(pdb_file_path, output_pdb_path, use_gpu_relax=True, 
     Retries if the child fell back to copying input (soft failure) or if the child crashes (hard failure).
     Streams child logs to parent stdout/stderr so DEBUG lines are visible.
     """
+    if not _HAS_OPENMM:
+        raise RuntimeError(
+            "OpenMM / PDBFixer is not installed in this environment "
+            "(OpenMM relaxation is not supported on Cloud TPU VMs; use --backend tmol or --backend pyrosetta)."
+        )
     import logging as _logging
     want_verbose = _logging.getLogger("functions").isEnabledFor(_logging.DEBUG)
 

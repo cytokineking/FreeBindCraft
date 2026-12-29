@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Multi-GPU / Apple Silicon campaign planning, supervision, and single-owner finalization.
 
@@ -19,6 +19,7 @@ before pinning devices and exporting memory budgets.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import importlib.util
 import json
 import math
@@ -166,6 +167,7 @@ def _load_contract_constants():
 ) = _load_contract_constants()
 
 _METAL_POLICY_MOD = None
+_METAL_MEM_POLICY_MOD = None
 
 
 def _load_metal_execution_policy():
@@ -189,8 +191,28 @@ def _load_metal_execution_policy():
             return _METAL_POLICY_MOD
     return None
 
+
+def _load_metal_memory_policy():
+    """Load sibling pure-stdlib metal_memory_policy.py without importing functions/__init__.py."""
+    global _METAL_MEM_POLICY_MOD
+    if _METAL_MEM_POLICY_MOD is not None:
+        return _METAL_MEM_POLICY_MOD
+    mem_path = Path(__file__).resolve().with_name("metal_memory_policy.py")
+    if mem_path.is_file():
+        spec = importlib.util.spec_from_file_location("_bindcraft_metal_memory_policy_dw", mem_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            _METAL_MEM_POLICY_MOD = mod
+            return _METAL_MEM_POLICY_MOD
+    return None
+
 DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR = 38000
 DESIGN_MODEL_RESIDENT_GB = 5.5
+# Verified BF16 Evoformer/extra-MSA/template-pair weight savings across 7 cached AF2 models
+# (5 multimer + 2 monomer): 7 * 180,774,912 B = 1.1785 GiB (~1.1-1.3 GiB).
+BF16_EVOFORMER_WEIGHT_SAVINGS_GB = 1.18
 DESIGN_MEMORY_SAFETY_FACTOR = 2.0
 GPU_MEMORY_HEADROOM_GB = 4.0
 CUDA_DRIVER_FLOOR_GB = 1.0
@@ -258,6 +280,7 @@ try:
         importlib.util.find_spec("cuequivariance_jax") is not None
         and importlib.util.find_spec("cuequivariance_ops_jax") is not None
     )
+    has_ariax_formers = bool(importlib.util.find_spec("ariax_formers") is not None)
     total_mem_fn = getattr(driver, "cuDeviceTotalMem_v2", None) or getattr(driver, "cuDeviceTotalMem", None)
     if total_mem_fn is not None:
         total_mem_fn.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_int]
@@ -286,6 +309,7 @@ try:
             "compute_mode": _attr(20, None),
             "total_gb": total_gb,
             "has_cueq_pkg": has_cueq,
+            "has_ariax_formers_pkg": has_ariax_formers,
         })
     print(json.dumps(devices))
 except Exception:
@@ -306,6 +330,10 @@ info = {
     "has_metal_simdgroup_flash": False,
     "metal_simdgroup_opt_in": sg_opt_in,
     "has_metal_flash": False,
+    "has_metal_o2_dbias": False,
+    "has_metal_native_batched_ffi": False,
+    "has_metal_super_kernels": False,
+    "has_metal_wave5_kernels": False,
 }
 try:
     objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
@@ -355,6 +383,10 @@ for p in cand_paths:
                 info["has_metal_r2_nax"] = has_r2_nax
                 info["has_metal_simdgroup_flash"] = has_sg
                 info["has_metal_flash"] = has_nax or (has_sg and sg_opt_in)
+                info["has_metal_o2_dbias"] = (caps & 0x40) != 0
+                info["has_metal_native_batched_ffi"] = (caps & 0x80) != 0
+                info["has_metal_super_kernels"] = (caps & 0x100) != 0
+                info["has_metal_wave5_kernels"] = (caps & 0x200) != 0
                 break
         except Exception:
             continue
@@ -628,6 +660,43 @@ def _is_metal_gpu_id(gpu_id: object) -> bool:
     return str(gpu_id).strip().lower().startswith("metal:")
 
 
+def _load_tpu_env():
+    """Load sibling ``tpu_env.py`` without importing ``functions/__init__.py``."""
+    mod = sys.modules.get("_bindcraft_tpu_env")
+    if mod is not None:
+        return mod
+    tpu_path = Path(__file__).resolve().with_name("tpu_env.py")
+    if not tpu_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_bindcraft_tpu_env", tpu_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_bindcraft_tpu_env"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _is_tpu_gpu_id(gpu_id: object) -> bool:
+    return str(gpu_id).strip().lower().startswith("tpu:")
+
+
+def _tpu_active(environ: dict | None = None) -> bool:
+    try:
+        tpu_env = _load_tpu_env()
+        return bool(tpu_env is not None and tpu_env.tpu_requested(environ))
+    except Exception:
+        return False
+
+
+def _visible_tpu_device_ids(environ: dict | None = None) -> list[str]:
+    tpu_env = _load_tpu_env()
+    if tpu_env is None:
+        return []
+    chips = tpu_env.visible_tpu_chips(environ)
+    return [f"tpu:{c}" for c in chips]
+
+
 def _discover_cuda_devices_via_subprocess() -> list[dict] | None:
     """Discover visible CUDA UUIDs and attributes in a helper process (no parent cuInit)."""
     try:
@@ -650,6 +719,7 @@ def _discover_cuda_devices_via_subprocess() -> list[dict] | None:
                             "compute_mode": raw_mode if type(raw_mode) is int else None,
                             "total_gb": float(item.get("total_gb", 0.0) or 0.0),
                             "has_cueq_pkg": bool(item.get("has_cueq_pkg", False)),
+                            "has_ariax_formers_pkg": bool(item.get("has_ariax_formers_pkg", False)),
                         })
                     elif isinstance(item, str):
                         out.append({
@@ -660,6 +730,7 @@ def _discover_cuda_devices_via_subprocess() -> list[dict] | None:
                             "compute_mode": None,
                             "total_gb": 0.0,
                             "has_cueq_pkg": False,
+                            "has_ariax_formers_pkg": False,
                         })
                 return out
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -768,6 +839,10 @@ def _probe_metal_runtime_via_subprocess() -> dict:
         "has_metal_simdgroup_flash": False,
         "metal_simdgroup_opt_in": False,
         "has_metal_flash": False,
+        "has_metal_o2_dbias": False,
+        "has_metal_native_batched_ffi": False,
+        "has_metal_super_kernels": False,
+        "has_metal_wave5_kernels": False,
     }
 
 
@@ -790,6 +865,10 @@ def discover_metal_device(*, probe_runtime: bool = False, environ: dict | None =
     has_r2_nax = False
     has_sg = False
     sg_opt_in = False
+    has_o2_dbias = False
+    has_native_batched_ffi = False
+    has_super_kernels = False
+    has_wave5_kernels = False
     if probe_runtime:
         probed = _probe_metal_runtime_via_subprocess()
         rws_gb = probed.get("recommended_working_set_gb")
@@ -805,6 +884,30 @@ def discover_metal_device(*, probe_runtime: bool = False, environ: dict | None =
         has_sg = bool(probed.get("has_metal_simdgroup_flash", False))
         sg_opt_in = bool(probed.get("metal_simdgroup_opt_in", False))
         has_flash = bool(probed.get("has_metal_flash", has_nax or (has_sg and sg_opt_in)))
+        has_o2_dbias = bool(
+            probed.get(
+                "has_metal_o2_dbias",
+                (metal_fbc_caps & 0x40) != 0 if metal_fbc_caps is not None else False,
+            )
+        )
+        has_native_batched_ffi = bool(
+            probed.get(
+                "has_metal_native_batched_ffi",
+                (metal_fbc_caps & 0x80) != 0 if metal_fbc_caps is not None else False,
+            )
+        )
+        has_super_kernels = bool(
+            probed.get(
+                "has_metal_super_kernels",
+                (metal_fbc_caps & 0x100) != 0 if metal_fbc_caps is not None else False,
+            )
+        )
+        has_wave5_kernels = bool(
+            probed.get(
+                "has_metal_wave5_kernels",
+                (metal_fbc_caps & 0x200) != 0 if metal_fbc_caps is not None else False,
+            )
+        )
     return {
         "device_id": "metal:0",
         "total_gb": float(total_gb),
@@ -817,11 +920,17 @@ def discover_metal_device(*, probe_runtime: bool = False, environ: dict | None =
         "has_metal_simdgroup_flash": has_sg,
         "metal_simdgroup_opt_in": sg_opt_in,
         "has_metal_flash": has_flash,
+        "has_metal_o2_dbias": has_o2_dbias,
+        "has_metal_native_batched_ffi": has_native_batched_ffi,
+        "has_metal_super_kernels": has_super_kernels,
+        "has_metal_wave5_kernels": has_wave5_kernels,
     }
 
 
 def visible_design_gpus() -> list[str]:
-    """Return visible GPU identifiers without initializing CUDA or Metal in this process."""
+    """Return visible GPU or Cloud TPU identifiers without initializing CUDA, Metal, or PJRT."""
+    if _tpu_active():
+        return _visible_tpu_device_ids()
     if _metal_active():
         info = discover_metal_device(probe_runtime=False)
         return [info["device_id"]] if info is not None else []
@@ -861,6 +970,20 @@ def selected_design_gpus(gpu_ids: str | int | list | tuple | None = None) -> lis
         raise ValueError(f"gpu_ids must be a GPU index, UUID, list, or 'all', got {gpu_ids!r}")
     else:
         named = [gpu_ids]
+
+    # TPU chip selector disambiguation ('tpu:<N>' is strictly physical; bare '<N>' prefers ordinal)
+    if gpus and all(_is_tpu_gpu_id(g) for g in gpus):
+        tpu_env = _load_tpu_env()
+        assert tpu_env is not None
+
+        raw_chips = [tpu_env.parse_tpu_chip_id(g) for g in gpus]
+        cleaned = [str(device).strip() for device in named if str(device).strip()]
+        if not cleaned:
+            raise ValueError("gpu_ids must specify at least one TPU chip index or 'all'")
+        sel_chips, missing = tpu_env.resolve_tpu_chip_selection(raw_chips, cleaned)
+        if missing:
+            raise ValueError(f"requested TPU chips {missing} are not visible to this process")
+        return [f"tpu:{c}" for c in sel_chips]
 
     # Map literal device IDs first, then visible ordinals 0..N-1 so fallback masks
     # like CUDA_VISIBLE_DEVICES=1,0 resolve ordinal "0" to physical card "1".
@@ -1135,11 +1258,36 @@ def estimate_non_jax_gpu_reserve_gb(
     return CUDA_CONTEXT_NON_BFC_GB + extra
 
 
+def effective_design_model_resident_gb(
+    *,
+    bf16_weights: bool | None = None,
+    environ: dict | None = None,
+) -> float:
+    """Return effective resident AF2 model weight footprint in GiB.
+
+    Preserves ``DESIGN_MODEL_RESIDENT_GB`` (5.5 GiB) for FP32 weight residency and
+    reflects the ~1.18 GiB savings (7 * 172.4 MiB across 5 multimer + 2 monomer
+    models) when CUDA BF16 Evoformer weight residency is enabled.
+    When ``bf16_weights`` is ``None``, checks ``FREEBINDCRAFT_CUDA_BF16_WEIGHTS``
+    (default ``auto`` -> enabled for CUDA planning, ``0``/false -> FP32 baseline).
+    """
+    if bf16_weights is None:
+        env = os.environ if environ is None else environ
+        raw = str(env.get("FREEBINDCRAFT_CUDA_BF16_WEIGHTS", "auto")).strip().lower()
+        use_bf16 = raw not in _FALSE_ENV_VALUES
+    else:
+        use_bf16 = bool(bf16_weights)
+    if use_bf16:
+        return round(max(0.0, DESIGN_MODEL_RESIDENT_GB - BF16_EVOFORMER_WEIGHT_SAVINGS_GB), 4)
+    return float(DESIGN_MODEL_RESIDENT_GB)
+
+
 def estimate_design_bfc_memory_gb(
     residue_count: int,
     *,
     kernel_mode: str | None = None,
     cache_slots: int = 1,
+    bf16_weights: bool = False,
 ) -> float:
     """Estimate per-worker JAX BFC VRAM working-set requirement in GiB.
 
@@ -1147,13 +1295,21 @@ def estimate_design_bfc_memory_gb(
       full-workflow envelope (`4.61 GiB` at N=146, `13.45 GiB` at N=406).
     - ``"stock_or_cudnn_o3"`` (or ``None``) preserves the conservative dense O(N^3)-safe
       envelope (`12.62 GiB` at N=146, `23.53 GiB` at N=406).
+    - Passing ``bf16_weights=True`` accounts for the ~1.18 GiB BF16 Evoformer weight
+      residency reduction without altering existing default-contract callers.
     """
     n = max(0, int(residue_count))
-    if kernel_mode == "cueq_o2":
-        bfc = 1.10 * (3.0 + 56.0 * ((n / 1000.0) ** 2))
+    if kernel_mode in _O2_CUDA_KERNEL_MODES:
+        base_gb = (
+            max(1.5, 3.0 - BF16_EVOFORMER_WEIGHT_SAVINGS_GB)
+            if bf16_weights
+            else 3.0
+        )
+        bfc = 1.10 * (base_gb + 56.0 * ((n / 1000.0) ** 2))
     else:
+        resident_gb = effective_design_model_resident_gb(bf16_weights=bf16_weights)
         bfc = DESIGN_MEMORY_SAFETY_FACTOR * (
-            DESIGN_MODEL_RESIDENT_GB
+            resident_gb
             + DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR * (n ** 2) / 1e9
         )
     if int(cache_slots) > 1:
@@ -1170,12 +1326,14 @@ def estimate_design_memory_gb(
     cache_slots: int = 1,
     relax_backend: str | None = None,
     trajectory_relax_backend: str | None = None,
+    bf16_weights: bool = False,
 ) -> float:
     """Estimate total per-worker CUDA VRAM requirement (JAX BFC + non-BFC reserve)."""
     bfc = estimate_design_bfc_memory_gb(
         residue_count,
         kernel_mode=kernel_mode,
         cache_slots=cache_slots,
+        bf16_weights=bf16_weights,
     )
     return bfc + estimate_non_jax_gpu_reserve_gb(
         backend,
@@ -1193,6 +1351,7 @@ def estimate_metal_working_set_gb(
     num_heads: int = 4,
     total_gb: float | None = None,
     co_tenants: int = 1,
+    o2_dbias: bool = False,
 ) -> float:
     """Delegate Apple Silicon working-set estimation to the single canonical owner in metal_execution_policy.py."""
     n = max(1, int(residue_count))
@@ -1207,6 +1366,7 @@ def estimate_metal_working_set_gb(
             nax_qualified=bool(nax_qualified),
             total_bytes=total_bytes,
             co_tenants=max(1, int(co_tenants)),
+            o2_dbias=bool(o2_dbias),
         )
         return float(est_bytes) / float(1024 ** 3)
     # Conservative fallback if policy file is absent outside repo checkout.
@@ -1520,7 +1680,7 @@ def _is_mps_flagship_eligible(
         and sms >= 120
         and relax_mode == "gpu_tmol"
         and (not omm_relax_active)
-        and kernel_mode == "cueq_o2"
+        and kernel_mode in _O2_CUDA_KERNEL_MODES
     )
 
 
@@ -1636,22 +1796,199 @@ def estimate_relative_throughput(
     return min(k / (1.0 - d + kappa * d), alpha / (kappa * d))
 
 
+_O2_CUDA_KERNEL_MODES: frozenset[str] = frozenset({"cueq_o2", "ariax_o2"})
+_ARIAX_SUPPORTED_CUDA_ARCHES: frozenset[tuple[int, int]] = frozenset({
+    (8, 0),
+    (8, 6),
+    (8, 9),
+    (9, 0),
+    (12, 0),
+})
+
+
+def _should_disable_prealloc_for_ariax(
+    env: Mapping[str, str],
+    *,
+    kernel_mode: str | None = None,
+) -> bool:
+    """Return True when CUDA worker should set XLA_PYTHON_CLIENT_PREALLOCATE=false for AFM_EXTERNAL_TAPE."""
+    for key in ("XLA_PYTHON_CLIENT_PREALLOCATE", "XLA_CLIENT_PREALLOCATE"):
+        if str(env.get(key) or "").strip():
+            return False
+    raw_tape = str(env.get("AFM_EXTERNAL_TAPE") or "").strip().lower()
+    if raw_tape in _FALSE_ENV_VALUES:
+        return False
+    if kernel_mode is not None:
+        return str(kernel_mode) == "ariax_o2"
+    req_kb = str(env.get("FREEBINDCRAFT_KERNEL_BACKEND") or "auto").strip().lower()
+    if req_kb in ("legacy", "off", "none", "disabled", "0", "false"):
+        return False
+    if _env_is_disabled("FREEBINDCRAFT_CUDA_FAST_KERNELS", env):
+        return False
+    if str(env.get("AFM_DISABLE") or "").strip().lower() in _TRUE_ENV_VALUES:
+        return False
+    raw_nt = str(env.get("AFM_NATIVE_TRUNK") or "").strip().lower()
+    if raw_nt in _FALSE_ENV_VALUES:
+        return False
+    try:
+        return importlib.util.find_spec("ariax_formers") is not None
+    except Exception:
+        return False
+
+
+def _should_use_cuda_async_for_ariax(
+    env: Mapping[str, str],
+    *,
+    kernel_mode: str | None = None,
+) -> bool:
+    """Return True when CUDA worker should pair ``cuda_async`` with ``PREALLOCATE=false`` for ariax-formers.
+
+    Under default BFC + ``PREALLOCATE=false``, JAX disables ``XLA_PYTHON_CLIENT_MEM_FRACTION``
+    and retains multi-GiB arenas across the process lifetime, starving external GPU helpers
+    (``tmol`` / ``omm-cuda``) on 16-32 GiB GPUs. Pairing ``XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async``
+    activates FreeBindCraft's existing high-water release threshold (zero per-step thrash) and
+    pre-subprocess ``cuMemPoolTrimTo(..., 0)`` trims while leaving explicit user allocator overrides untouched.
+    """
+    if not _should_disable_prealloc_for_ariax(env, kernel_mode=kernel_mode):
+        return False
+    for key in XLA_ALLOCATOR_ENV_VARS:
+        if str(env.get(key) or "").strip():
+            return False
+    if _env_is_truthy("TF_FORCE_UNIFIED_MEMORY", env):
+        return False
+    return True
+
+
+def _compute_ariax_external_tape_reserve_gib(
+    *,
+    total_gb: float,
+    residue_count: int | None,
+    backend: str | None = None,
+    co_tenants: int = 1,
+    rung: int = 0,
+    planned_fraction: float = 0.0,
+) -> float | None:
+    """Compute non-tape VRAM reserve (GiB) exported as ``AFM_EXTERNAL_TAPE_RESERVE_GIB``.
+
+    Accounts for CUDA context/driver headroom, AF2 heads/templates/StructureModule activations,
+    resident weights/validation models + XLA workspace, external GPU helper headroom
+    (``tmol`` / ``openmm``), and not-yet-launched co-tenant workers on staggered multi-worker runs.
+    ``ariax-formers`` adds its own peak scratch bytes on top of this reserve.
+    """
+    total = float(total_gb or 0.0)
+    if not math.isfinite(total) or total <= 0.0:
+        return None
+    eff_len = max(1, int(residue_count)) if (residue_count is not None and int(residue_count) > 0) else 256
+    pair_bytes = float(eff_len) * float(eff_len) * 128.0 * 2.0
+    ctx_and_safety_gb = max(2.5, total * 0.04)
+    heads_tmpl_sm_gb = max(1.0, (36.0 * pair_bytes) / float(1024 ** 3))
+    weights_and_rec0_gb = 1.2
+    norm_backend = str(backend or "").strip().lower()
+    if norm_backend == "tmol":
+        helper_gb = 2.5
+    elif norm_backend == "openmm":
+        helper_gb = 1.5
+    else:
+        helper_gb = 0.75
+    fbc_runtime_cushion_gb = 2.0
+    single_reserve_gb = (
+        ctx_and_safety_gb
+        + heads_tmpl_sm_gb
+        + weights_and_rec0_gb
+        + helper_gb
+        + fbc_runtime_cushion_gb
+    )
+    peers = max(1, int(co_tenants))
+    if peers >= 2 and math.isfinite(float(planned_fraction)) and float(planned_fraction) > 0.0:
+        # Already-launched lower rungs have already reduced live cuMemGetInfo() free VRAM;
+        # reserve space only for not-yet-launched higher rungs so rung 0 never starves peers
+        # and the final rung does not double-count earlier peers.
+        remaining_peers = max(0, peers - 1 - max(0, int(rung)))
+        single_reserve_gb += float(remaining_peers) * total * float(planned_fraction)
+    return round(single_reserve_gb, 2)
+
+
+def _apply_ariax_cuda_worker_env(
+    env: dict,
+    *,
+    user_env: Mapping[str, str],
+    kernel_mode: str | None,
+    total_gb: float = 0.0,
+    residue_count: int | None = None,
+    backend: str | None = None,
+    co_tenants: int = 1,
+    rung: int = 0,
+    planned_fraction: float = 0.0,
+    cuda_cc: tuple[int, int] | None = None,
+) -> None:
+    """Apply ``ariax-formers`` CUDA runtime env guards without clobbering explicit user overrides."""
+    disable_prealloc = _should_disable_prealloc_for_ariax(env, kernel_mode=kernel_mode)
+    use_cuda_async = _should_use_cuda_async_for_ariax(env, kernel_mode=kernel_mode)
+    if disable_prealloc:
+        env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+    if use_cuda_async:
+        env["XLA_PYTHON_CLIENT_ALLOCATOR"] = "cuda_async"
+    if kernel_mode == "ariax_o2":
+        if not _env_has_nonempty(user_env, "AFM_CMDBUF"):
+            env["AFM_CMDBUF"] = "0"
+        if cuda_cc == (9, 0) and not _env_has_nonempty(user_env, "AFM_SM90_EXTRA_FAST"):
+            env["AFM_SM90_EXTRA_FAST"] = "0"
+        raw_tape = str(user_env.get("AFM_EXTERNAL_TAPE") or "").strip().lower()
+        if (
+            raw_tape not in _FALSE_ENV_VALUES
+            and not _env_has_nonempty(user_env, "AFM_EXTERNAL_TAPE_RESERVE_GIB")
+        ):
+            reserve_gib = _compute_ariax_external_tape_reserve_gib(
+                total_gb=total_gb,
+                residue_count=residue_count,
+                backend=backend,
+                co_tenants=co_tenants,
+                rung=rung,
+                planned_fraction=planned_fraction,
+            )
+            if reserve_gib is not None:
+                env["AFM_EXTERNAL_TAPE_RESERVE_GIB"] = f"{reserve_gib:.2f}"
+
+
 def _resolve_cuda_kernel_mode(
     card_meta: dict | None,
     *,
     fast_kernels_enabled: bool = True,
     environ: dict | None = None,
 ) -> str:
-    """Mirror cuda_utils.py's cuEquivariance dispatch gates (env overrides + cc >= 8)."""
+    """Mirror cuda_utils.py's ariax-formers & cuEquivariance dispatch gates (pure stdlib)."""
     env = os.environ if environ is None else environ
-    if not fast_kernels_enabled or _env_is_disabled("FREEBINDCRAFT_CUDA_FAST_KERNELS", env):
+    req_kb = str(env.get("FREEBINDCRAFT_KERNEL_BACKEND") or "auto").strip().lower()
+    if (
+        not fast_kernels_enabled
+        or req_kb in ("off", "none", "disabled", "0", "false")
+        or _env_is_disabled("FREEBINDCRAFT_CUDA_FAST_KERNELS", env)
+    ):
         return "stock_or_cudnn_o3"
     flash_override = (env.get("FREEBINDCRAFT_CUDA_FLASH_ATTN") or "").strip().lower()
-    if flash_override and flash_override not in ("1", "true", "auto", "cueq", "cuequivariance"):
-        return "stock_or_cudnn_o3"
     if not card_meta:
         return "stock_or_cudnn_o3"
-    if bool(card_meta.get("has_cueq_pkg")) and int(card_meta.get("cc_major", 0) or 0) >= 8:
+
+    cc_pair = (int(card_meta.get("cc_major", 0) or 0), int(card_meta.get("cc_minor", 0) or 0))
+    afm_disabled = (
+        str(env.get("AFM_DISABLE") or "").strip().lower() in _TRUE_ENV_VALUES
+        or str(env.get("AFM_NATIVE_TRUNK") or "").strip().lower() in _FALSE_ENV_VALUES
+    )
+    afm_be = str(env.get("AFM_BACKEND") or "").strip().lower()
+    has_ariax = bool(card_meta.get("has_ariax_formers_pkg"))
+    if (
+        req_kb in ("auto", "ariax", "ariax-formers", "ariax_formers", "afm", "native")
+        and has_ariax
+        and not afm_disabled
+        and (not afm_be or afm_be in ("auto", "cuda"))
+        and cc_pair in _ARIAX_SUPPORTED_CUDA_ARCHES
+        and (req_kb != "auto" or not flash_override or flash_override in ("1", "true", "auto", "ariax"))
+    ):
+        return "ariax_o2"
+
+    if flash_override and flash_override not in ("1", "true", "auto", "cueq", "cuequivariance"):
+        return "stock_or_cudnn_o3"
+    if bool(card_meta.get("has_cueq_pkg")) and cc_pair[0] >= 8:
         return "cueq_o2"
     return "stock_or_cudnn_o3"
 
@@ -1687,7 +2024,7 @@ def _effective_unchunked_cap_for_slice(
     environ: dict | None = None,
 ) -> int:
     env = os.environ if environ is None else environ
-    if kernel_mode != "cueq_o2":
+    if kernel_mode not in _O2_CUDA_KERNEL_MODES:
         return 384
     if _env_is_disabled("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP", env):
         return 384
@@ -1717,7 +2054,7 @@ def _effective_val_unchunked_cap_for_slice(
     environ: dict | None = None,
 ) -> int:
     env = os.environ if environ is None else environ
-    if kernel_mode != "cueq_o2":
+    if kernel_mode not in _O2_CUDA_KERNEL_MODES:
         return 384
     if _env_is_disabled("FREEBINDCRAFT_CUDA_UNCHUNKED_PREP", env):
         return 384
@@ -1846,7 +2183,7 @@ def choose_cuda_workers_for_card(
             "kernel_mode": kernel_mode,
             "memory_fraction": frac,
             "bfc_slice_gb": round(actual_bfc, 2),
-            "unchunked_max_len": tier_cap if (k > 0 and kernel_mode == "cueq_o2" and raw_bfc > 0.0) else None,
+            "unchunked_max_len": tier_cap if (k > 0 and kernel_mode in _O2_CUDA_KERNEL_MODES and raw_bfc > 0.0) else None,
             "chunked": chunked,
             **extra,
         }
@@ -2060,7 +2397,7 @@ def choose_cuda_workers_for_card(
         if chosen["k"] >= 2 and _straddling_range_hits_cliff(min_residue_count, residue_count, solo_tier_cap, chosen["tier_cap"]):
             flash_chunks_on = (
                 fast_kernels_enabled
-                and kernel_mode == "cueq_o2"
+                and kernel_mode in _O2_CUDA_KERNEL_MODES
                 and not _env_is_disabled("FREEBINDCRAFT_CUDA_FLASH_CHUNKS", env)
             )
             if flash_chunks_on:
@@ -2166,24 +2503,37 @@ def design_workers_per_gpu(
     return workers
 
 
-def _metal_flash_plan_flags(
+def _metal_flash_plan_details(
     info: dict,
     *,
     fast_kernels_enabled: bool,
     environ: dict | None = None,
-) -> tuple[bool, bool]:
-    """Return ``(has_flash_memory_credit, nax_qualified)`` via shared resolve_metal_flash_selection."""
+) -> tuple[bool, bool, bool]:
+    """Return ``(has_flash_memory_credit, nax_qualified, o2_dbias)`` via resolve_metal_flash_selection."""
     env = os.environ if environ is None else environ
     effective_env = env
     if info.get("metal_fbc_caps") is not None:
         caps = int(info["metal_fbc_caps"])
-    elif "has_metal_nax" in info or "has_metal_simdgroup_flash" in info or "has_metal_r2_nax" in info:
+    elif (
+        "has_metal_nax" in info
+        or "has_metal_simdgroup_flash" in info
+        or "has_metal_r2_nax" in info
+        or "has_metal_o2_dbias" in info
+    ):
         caps = 0
         if info.get("has_metal_nax", False):
             # Preserve explicit has_metal_r2_nax=False (0x12) vs full R2 NAX (0x1a).
             caps |= 0x1A if info.get("has_metal_r2_nax", True) else 0x12
         if info.get("has_metal_simdgroup_flash", False):
             caps |= 0x30
+        if info.get("has_metal_o2_dbias", False):
+            caps |= 0x40
+        if info.get("has_metal_native_batched_ffi", False):
+            caps |= 0x80
+        if info.get("has_metal_super_kernels", False):
+            caps |= 0x100
+        if info.get("has_metal_wave5_kernels", False):
+            caps |= 0x200
         if (
             environ is None
             and "FREEBINDCRAFT_METAL_SIMDGROUP_FLASH" not in env
@@ -2196,6 +2546,15 @@ def _metal_flash_plan_flags(
         # Backward-compatible test fixtures providing only `has_metal_flash`.
         caps = 0x1F if info.get("has_metal_flash", False) else 0x00
 
+    strict_false = frozenset({"0", "false", "f", "no", "n", "off"})
+    strict_true = frozenset({"1", "true", "t", "yes", "y", "on"})
+    if (
+        not fast_kernels_enabled
+        or (effective_env.get("FREEBINDCRAFT_METAL_FAST_KERNELS") or "").strip().lower() in strict_false
+        or (effective_env.get("FREEBINDCRAFT_NO_FAST_KERNELS") or "").strip().lower() in strict_true
+    ):
+        return False, False, False
+
     policy_mod = _load_metal_execution_policy()
     if policy_mod is not None and hasattr(policy_mod, "resolve_metal_flash_selection"):
         sel = policy_mod.resolve_metal_flash_selection(
@@ -2203,34 +2562,56 @@ def _metal_flash_plan_flags(
             effective_env,
             flash_disabled_override=(not fast_kernels_enabled),
         )
-        return bool(sel["flash_memory_credit"]), bool(sel["nax_qualified"])
+        flash_credit = bool(sel["flash_memory_credit"])
+        nax_q = bool(sel["nax_qualified"])
+        o2_dbias = bool(flash_credit and sel.get("o2_dbias", False))
+        return flash_credit, nax_q, o2_dbias
 
     # Conservative fallback if policy file is absent outside repo checkout.
     if not fast_kernels_enabled:
-        return False, False
+        return False, False, False
     has_nax = (caps & 0x12) == 0x12
     has_r2_nax = (caps & 0x1A) == 0x1A
     has_sg = (caps & 0x30) == 0x30
+    has_o2 = (caps & 0x40) != 0
     force_sg = effective_env.get("METALJAX_FORCE_SIMDGROUP_FLASH") == "1"
     sg_opt_in = (
         (effective_env.get("FREEBINDCRAFT_METAL_SIMDGROUP_FLASH") or "").strip().lower()
         in ("1", "true", "yes", "on")
         or force_sg
     )
-    strict_false = frozenset({"0", "false", "no", "off"})
+    strict_false = frozenset({"0", "false", "f", "no", "n", "off"})
+    strict_true = frozenset({"1", "true", "t", "yes", "y", "on"})
     if (effective_env.get("FREEBINDCRAFT_METAL_FAST_KERNELS") or "").strip().lower() in strict_false:
-        return False, False
+        return False, False, False
+    if (effective_env.get("FREEBINDCRAFT_NO_FAST_KERNELS") or "").strip().lower() in strict_true:
+        return False, False, False
     if (effective_env.get("FREEBINDCRAFT_METAL_FLASH_ATTN") or "").strip().lower() in strict_false:
-        return False, False
+        return False, False, False
     qkvg_ok = (effective_env.get("FREEBINDCRAFT_METAL_FLASH_QKVG") or "").strip().lower() not in strict_false
     if force_sg and has_sg:
-        return True, False
+        return True, False, has_o2
     if has_nax:
         nax_q = bool(has_r2_nax and qkvg_ok)
-        return nax_q, nax_q
+        return nax_q, nax_q, bool(nax_q and has_o2)
     if has_sg and sg_opt_in:
-        return True, False
-    return False, False
+        return True, False, has_o2
+    return False, False, False
+
+
+def _metal_flash_plan_flags(
+    info: dict,
+    *,
+    fast_kernels_enabled: bool,
+    environ: dict | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(has_flash_memory_credit, nax_qualified)`` via shared resolve_metal_flash_selection."""
+    flash_credit, nax_q, _o2_dbias = _metal_flash_plan_details(
+        info,
+        fast_kernels_enabled=fast_kernels_enabled,
+        environ=environ,
+    )
+    return flash_credit, nax_q
 
 
 def _plan_metal_workers(
@@ -2266,7 +2647,9 @@ def _plan_metal_workers(
     claimed_gb = info["claimed_gb"]
     avail_gb = float(info.get("available_gb", max(0.0, total_gb - claimed_gb)) or 0.0)
     rws_gb = info.get("recommended_working_set_gb")
-    has_flash, nax_qualified = _metal_flash_plan_flags(info, fast_kernels_enabled=fast_kernels_enabled)
+    has_flash, nax_qualified, o2_dbias = _metal_flash_plan_details(
+        info, fast_kernels_enabled=fast_kernels_enabled,
+    )
     helper_gb = (
         METAL_TMOL_HELPER_GB if backend == "tmol"
         else (METAL_OPENMM_HELPER_GB if backend == "openmm" else 0.0)
@@ -2296,6 +2679,7 @@ def _plan_metal_workers(
             nax_qualified=nax_qualified,
             total_gb=total_gb,
             co_tenants=max(1, int(cand_k)),
+            o2_dbias=o2_dbias,
         )
 
     def _need_mb_for_workers(cand_k: int) -> int:
@@ -2414,14 +2798,58 @@ def _plan_metal_workers(
             "unchunked_max_len": None,
             "metal_sys_mb": sys_mb,
             "metal_budget_mb": budget_mb,
+            "metal_fbc_caps": info.get("metal_fbc_caps"),
+            "metal_o2_dbias": o2_dbias,
+            "residue_count": residue_count,
             "decision": (
                 f"metal:0 requested={requested} granted={k} ({reason}, cap={cap:.2f}, "
-                f"sys={sys_mb}MiB, budget={budget_mb}MiB/worker, flash={has_flash}, nax={nax_qualified})"
+                f"sys={sys_mb}MiB, budget={budget_mb}MiB/worker, flash={has_flash}, "
+                f"nax={nax_qualified}, o2_dbias={o2_dbias})"
             ),
         }
         for rung in range(k)
     ]
     return (plan, unbounded_count) if return_unbounded_count else plan
+
+
+def _plan_tpu_workers(
+    config: dict,
+    tpu_devices: list[str],
+    *,
+    trajectory_budget: int | None = None,
+    return_unbounded_count: bool = False,
+):
+    """Build strict 1-worker-per-chip Cloud TPU plan (VFIO enforces exclusive chip ownership)."""
+    tpu_env = _load_tpu_env()
+    assert tpu_env is not None
+
+    accel = tpu_env.tpu_accelerator_name() or "tpu"
+    requested_total = config.get("design_workers")
+    max_workers = len(tpu_devices)
+    if requested_total is not None:
+        max_workers = min(max_workers, max(1, int(requested_total)))
+    unbounded_total = max_workers
+    if trajectory_budget is not None and int(trajectory_budget) > 0:
+        max_workers = min(max_workers, int(trajectory_budget))
+
+    plan: list[dict] = []
+    for idx, dev_id in enumerate(tpu_devices[:max_workers]):
+        chip = tpu_env.parse_tpu_chip_id(dev_id)
+        plan.append({
+            "worker_id": idx,
+            "gpu": dev_id,
+            "card": chip,
+            "slot": 0,
+            "rung": 0,
+            "platform": "tpu",
+            "memory_fraction": None,
+            "memory_cap": None,
+            "decision": (
+                f"TPU chip {chip} ({accel}): 1 worker/chip "
+                f"(total={max_workers}/{len(tpu_devices)} chips, exclusive VFIO)"
+            ),
+        })
+    return (plan, unbounded_total) if return_unbounded_count else plan
 
 
 def plan_design_workers(
@@ -2444,6 +2872,14 @@ def plan_design_workers(
     gpus = selected_design_gpus(config.get("gpu_ids"))
     if not gpus:
         return ([], 0) if return_unbounded_count else []
+
+    if gpus and all(_is_tpu_gpu_id(g) for g in gpus):
+        return _plan_tpu_workers(
+            config,
+            gpus,
+            trajectory_budget=trajectory_budget,
+            return_unbounded_count=return_unbounded_count,
+        )
 
     if len(gpus) == 1 and _is_metal_gpu_id(gpus[0]):
         return _plan_metal_workers(
@@ -2635,7 +3071,7 @@ def plan_design_workers(
         actual_bfc = _bounded_slice_bfc_gib(
             eff_frac, total_gb, free_gb, len(packed), has_telemetry=has_tel,
         )
-        has_budget = raw_bfc > 0.0 and kernel_mode == "cueq_o2"
+        has_budget = raw_bfc > 0.0 and kernel_mode in _O2_CUDA_KERNEL_MODES
         tier_cap = (
             _effective_unchunked_cap_for_slice(actual_bfc, kernel_mode=kernel_mode, worker_count=len(packed))
             if has_budget
@@ -2656,11 +3092,20 @@ def plan_design_workers(
             or mps_daemon_already_up
             or not (type(raw_mode_hint) is int and raw_mode_hint == 0)
         )
+        cc_pair_for_worker = (
+            int(meta_for_hint.get("cc_major", 0) or 0),
+            int(meta_for_hint.get("cc_minor", 0) or 0),
+        )
         for worker in packed:
+            worker["kernel_mode"] = kernel_mode
             worker["memory_cap"] = cap
             worker["memory_fraction"] = eff_frac
             worker["unchunked_max_len"] = tier_cap
             worker["val_unchunked_max_len"] = val_tier_cap
+            worker["total_gb"] = total_gb
+            worker["residue_count"] = residue_count
+            worker["backend"] = backend
+            worker["cuda_cc"] = cc_pair_for_worker if cc_pair_for_worker != (0, 0) else None
             worker["decision"] = (
                 f"gpu {worker['card']} requested={req_val} granted={len(packed)} "
                 f"({reason}, cap={cap:.2f}, xla_frac={eff_frac:.3f}, "
@@ -2735,6 +3180,7 @@ def apply_single_worker_memory_env(
     environ: dict | None = None,
     relax_backend: str | None = None,
     trajectory_relax_backend: str | None = None,
+    residue_count: int | None = None,
 ) -> dict:
     """Apply unified ``--gpu-memory-cap`` to the current single-worker process before JAX import.
 
@@ -2742,6 +3188,13 @@ def apply_single_worker_memory_env(
     resolved fraction/tier/Metal budgets so standalone execution matches ``worker plan:``.
     """
     env = os.environ if environ is None else environ
+    is_tpu = (
+        (planned_worker.get("platform") == "tpu") if planned_worker
+        else (_is_tpu_gpu_id(gpu_id) if gpu_id else _tpu_active(env))
+    )
+    if is_tpu:
+        return {"applied": False, "platform": "tpu", "reason": "tpu_uses_libtpu_hbm"}
+
     is_metal = (
         (planned_worker.get("platform") == "metal") if planned_worker
         else (_is_metal_gpu_id(gpu_id) if gpu_id else _metal_active(env))
@@ -2801,6 +3254,18 @@ def apply_single_worker_memory_env(
                 "METALJAX_MEM_BUDGET_MB is explicitly set and takes precedence over --gpu-memory-cap.",
                 RuntimeWarning,
             )
+        try:
+            from . import metal_memory_policy as _mmp
+
+            m6_updates = _mmp.resolve_m6_flush_env(int(env["METALJAX_MEM_BUDGET_MB"]), env=env)
+            if m6_updates:
+                env.update(m6_updates)
+                applied_any = True
+        except Exception as exc:
+            warnings.warn(
+                f"Failed to compute Metal flush thresholds ({exc!r}); continuing with defaults.",
+                RuntimeWarning,
+            )
         return {
             "applied": applied_any,
             "platform": "metal",
@@ -2850,15 +3315,21 @@ def apply_single_worker_memory_env(
 
     raw_cap = config.get("gpu_memory_cap", "auto")
     cap = resolve_effective_gpu_memory_cap(raw_cap, platform_name="cuda")
+    resolved_total_gb = (
+        float(planned_worker.get("total_gb") or 0.0)
+        if isinstance(planned_worker, Mapping)
+        else 0.0
+    )
+    resolved_lookup_id = gpu_id
+    if not resolved_lookup_id:
+        cvd = (env.get("CUDA_VISIBLE_DEVICES") or "").strip()
+        resolved_lookup_id = cvd.split(",", 1)[0].strip() if cvd else None
     if planned_worker and float(planned_worker.get("memory_fraction") or 0.0) > 0.0:
         frac = float(planned_worker["memory_fraction"])
     else:
         gpu_memory = design_gpu_memory_gb()
         free_gb, total_gb = (0.0, 0.0)
-        lookup_id = gpu_id
-        if not lookup_id:
-            cvd = (env.get("CUDA_VISIBLE_DEVICES") or "").strip()
-            lookup_id = cvd.split(",", 1)[0].strip() if cvd else None
+        lookup_id = resolved_lookup_id
         if lookup_id and lookup_id in gpu_memory:
             free_gb, total_gb = gpu_memory[lookup_id]
         elif not lookup_id and gpu_memory:
@@ -2867,6 +3338,8 @@ def apply_single_worker_memory_env(
                 free_gb, total_gb = gpu_memory[vis[0]]
             elif len(gpu_memory) == 1 or len({v for v in gpu_memory.values()}) == 1:
                 free_gb, total_gb = next(iter(gpu_memory.values()))
+        if total_gb > 0.0:
+            resolved_total_gb = total_gb
 
         if total_gb > 0.0:
             frac = design_worker_memory_fractions(
@@ -2888,6 +3361,46 @@ def apply_single_worker_memory_env(
 
     set_xla_mem_fraction_env(env, frac)
     _apply_planned_cuda_caps(env, planned_worker)
+    planned_km = planned_worker.get("kernel_mode") if isinstance(planned_worker, Mapping) else None
+    resolved_cc = planned_worker.get("cuda_cc") if isinstance(planned_worker, Mapping) else None
+    resolved_res = (
+        residue_count
+        if residue_count is not None
+        else (planned_worker.get("residue_count") if isinstance(planned_worker, Mapping) else None)
+    )
+    resolved_backend = (
+        backend
+        if backend is not None
+        else (planned_worker.get("backend") if isinstance(planned_worker, Mapping) else None)
+    )
+    if planned_km is None or resolved_cc is None or resolved_total_gb <= 0.0:
+        gpu_caps = design_gpu_capabilities()
+        card_meta = None
+        if resolved_lookup_id and resolved_lookup_id in gpu_caps:
+            card_meta = gpu_caps[resolved_lookup_id]
+        elif gpu_caps:
+            card_meta = next(iter(gpu_caps.values()))
+        if isinstance(card_meta, dict):
+            if resolved_cc is None:
+                cc_pair = (int(card_meta.get("cc_major", 0) or 0), int(card_meta.get("cc_minor", 0) or 0))
+                if cc_pair != (0, 0):
+                    resolved_cc = cc_pair
+            if resolved_total_gb <= 0.0 and float(card_meta.get("total_gb") or 0.0) > 0.0:
+                resolved_total_gb = float(card_meta["total_gb"])
+            if planned_km is None:
+                planned_km = _resolve_cuda_kernel_mode(card_meta, environ=env)
+    _apply_ariax_cuda_worker_env(
+        env,
+        user_env=env,
+        kernel_mode=planned_km,
+        total_gb=resolved_total_gb,
+        residue_count=resolved_res,
+        backend=resolved_backend,
+        co_tenants=1,
+        rung=0,
+        planned_fraction=frac,
+        cuda_cc=resolved_cc,
+    )
     return {"applied": True, "platform": "cuda", "cap": cap, "memory_fraction": frac}
 
 
@@ -3025,19 +3538,24 @@ def launch_design_workers(
                 invocation_id=invocation_id,
                 role="coordinator",
             )
-            _all_metal = bool(plan) and all(
+            _all_tpu = bool(plan) and all(
+                (w.get("platform") == "tpu" or _is_tpu_gpu_id(str(w.get("gpu", ""))))
+                for w in plan
+            )
+            _all_metal = (not _all_tpu) and bool(plan) and all(
                 (w.get("platform") == "metal" or _is_metal_gpu_id(str(w.get("gpu", ""))))
                 for w in plan
             )
-            _gpu_uuids = [str(w.get("gpu")) for w in plan if not _is_metal_gpu_id(str(w.get("gpu", "")))]
-            _device_sampler = _tel_mod.DeviceTelemetrySampler(
-                _tel_root,
-                invocation_id=invocation_id,
-                platform_mode="metal" if _all_metal else "cuda",
-                gpu_uuids=_gpu_uuids or None,
-                interval_seconds=2.0 if _all_metal else 1.0,
-            )
-            _device_sampler.start()
+            if not _all_tpu:
+                _gpu_uuids = [str(w.get("gpu")) for w in plan if not _is_metal_gpu_id(str(w.get("gpu", "")))]
+                _device_sampler = _tel_mod.DeviceTelemetrySampler(
+                    _tel_root,
+                    invocation_id=invocation_id,
+                    platform_mode="metal" if _all_metal else "cuda",
+                    gpu_uuids=_gpu_uuids or None,
+                    interval_seconds=2.0 if _all_metal else 1.0,
+                )
+                _device_sampler.start()
             _coord_tel.emit(
                 "coordinator_start",
                 flush=True,
@@ -3060,10 +3578,14 @@ def launch_design_workers(
 
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
+    sighup = getattr(signal, "SIGHUP", None)
+    prev_sighup = signal.getsignal(sighup) if sighup is not None else None
     is_main = threading.current_thread() is threading.main_thread()
     if is_main:
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
+        if sighup is not None:
+            signal.signal(sighup, _handle_signal)
 
     explicit_xla_frac = explicit_xla_fraction_value()
     explicit_metal_sys = _parse_optional_positive_int_env(os.environ, "METALJAX_MEM_SYS_MB")
@@ -3109,7 +3631,8 @@ def launch_design_workers(
             launched_rung = rung
 
             gpu_id = str(worker["gpu"])
-            is_metal = worker.get("platform") == "metal" or _is_metal_gpu_id(gpu_id)
+            is_tpu = worker.get("platform") == "tpu" or _is_tpu_gpu_id(gpu_id)
+            is_metal = (not is_tpu) and (worker.get("platform") == "metal" or _is_metal_gpu_id(gpu_id))
             co_tenants = card_counts.get(gpu_id, 1)
 
             env = {
@@ -3130,8 +3653,33 @@ def launch_design_workers(
                 for t_var in _THREAD_CAP_ENV_VARS:
                     env.setdefault(t_var, per_worker_threads)
 
-            if is_metal:
+            if is_tpu:
+                tpu_env = _load_tpu_env()
+                assert tpu_env is not None
+
+                tpu_env.apply_single_chip_tpu_env(env, gpu_id)
+            elif is_metal:
                 env["JAX_PLATFORMS"] = "metal"
+                mem_policy = _load_metal_memory_policy()
+                if mem_policy is not None:
+                    mem_policy.strip_auto_mlx_cbuf_env(env)
+                    worker_res = worker.get("residue_count") or None
+                    worker_caps = worker.get("metal_fbc_caps")
+                    try:
+                        cbuf_updates = mem_policy.resolve_cbuf_env(
+                            env=env,
+                            residue_count=(int(worker_res) if worker_res else None),
+                            caps=worker_caps,
+                        )
+                    except ValueError:
+                        cbuf_updates = mem_policy.resolve_cbuf_env(
+                            env=env,
+                            profile=mem_policy.DEFAULT_CBUF_PROFILE,
+                        )
+                    if cbuf_updates:
+                        env.update(cbuf_updates)
+                        env[mem_policy.AUTO_MLX_CBUF_ENV] = "1"
+                        env[mem_policy.AUTO_MLX_CBUF_KEYS_ENV] = ",".join(sorted(cbuf_updates))
                 if worker.get("metal_sys_mb"):
                     planned_sys = int(worker["metal_sys_mb"])
                     eff_sys = min(explicit_metal_sys, planned_sys) if explicit_metal_sys is not None else planned_sys
@@ -3152,6 +3700,18 @@ def launch_design_workers(
                             env["METALJAX_MEM_BUDGET_MB"] = str(min(explicit_metal_budget, planned_budget))
                     else:
                         env["METALJAX_MEM_BUDGET_MB"] = str(planned_budget)
+                if mem_policy is not None and env.get("METALJAX_MEM_BUDGET_MB", "").isdigit():
+                    try:
+                        m6_updates = mem_policy.resolve_m6_flush_env(
+                            int(env["METALJAX_MEM_BUDGET_MB"]), env=env
+                        )
+                        if m6_updates:
+                            env.update(m6_updates)
+                    except Exception as exc:
+                        warnings.warn(
+                            f"Failed to compute Metal worker flush thresholds ({exc!r}); continuing with defaults.",
+                            RuntimeWarning,
+                        )
             else:
                 env["CUDA_VISIBLE_DEVICES"] = gpu_id
                 env.setdefault("OPENMM_PLATFORM_ORDER", "CUDA")
@@ -3180,6 +3740,18 @@ def launch_design_workers(
                     env["FREEBINDCRAFT_CUDA_MAX_UNCHUNKED_LEN"] = str(int(worker["unchunked_max_len"]))
                 if worker.get("val_unchunked_max_len") and not had_user_grad_cap and not has_user_val_cap:
                     env["BINDCRAFT_CUDA_VAL_UNCHUNKED_MAX_LEN"] = str(int(worker["val_unchunked_max_len"]))
+                _apply_ariax_cuda_worker_env(
+                    env,
+                    user_env=os.environ,
+                    kernel_mode=worker.get("kernel_mode"),
+                    total_gb=float(worker.get("total_gb") or 0.0),
+                    residue_count=worker.get("residue_count"),
+                    backend=worker.get("backend"),
+                    co_tenants=co_tenants,
+                    rung=rung,
+                    planned_fraction=planned_frac,
+                    cuda_cc=worker.get("cuda_cc"),
+                )
 
             log_path = os.path.join(log_directory, f"{os.getpid()}_worker_{worker_index:02d}_gpu_{worker['card']}.log")
             log_file = open(log_path, "a", encoding="utf-8", buffering=1)
@@ -3336,6 +3908,8 @@ def launch_design_workers(
         if is_main:
             signal.signal(signal.SIGINT, prev_sigint)
             signal.signal(signal.SIGTERM, prev_sigterm)
+            if sighup is not None and prev_sighup is not None:
+                signal.signal(sighup, prev_sighup)
         for log_file in log_files:
             try:
                 log_file.close()

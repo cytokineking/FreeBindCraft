@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Production single-JIT adaptive length-bucket padding for AF2 validation & design.
 
@@ -57,12 +57,39 @@ DEFAULT_FALLBACK_BUCKET_STEP = 32
 
 _SUPPORTED_PAD_DESIGN_ALGORITHMS = frozenset({"4stage", "3stage", "2stage", "greedy"})
 _AUTO_PAD_DESIGN_ALGORITHMS = _SUPPORTED_PAD_DESIGN_ALGORITHMS
-_AUTO_PAD_DESIGN_BACKENDS = frozenset({"gpu", "cuda", "metal"})
+_AUTO_PAD_DESIGN_BACKENDS = frozenset({"gpu", "cuda", "metal", "tpu"})
 
 METAL_CHUNKED_THRESHOLD = 384
 METAL_UNCHUNKED_STANDARD_LIMIT = 406
 METAL_UNCHUNKED_NAX_LIMIT = 1024
+METAL_UNCHUNKED_FBC6_MAX_LIMIT = 1280
 _METAL_NAX_LARGE_N_MIN_BYTES = 128 * (1024 ** 3)
+METAL_ALIGN4_ENV = "FREEBINDCRAFT_METAL_ALIGN4"
+METAL_ALIGN4_MIN_LENGTH = 128
+TPU_ALIGN32_ENV = "FREEBINDCRAFT_TPU_ALIGN32"
+TPU_ALIGN32_MIN_LENGTH = 128
+TPU_ALIGN8_MIN_LENGTH = 32
+
+# fbc6+ (caps & 0x40, O(N^2) dBias) live-budget tiers calibrated from M5 Max ri_phys peaks
+# (640: 23.8 GiB, 768: 27.5 GiB, 896: 36.5 GiB, 1024: 38.5 GiB, 1280: 61.0 GiB).
+METAL_GRAD_UNCHUNKED_TIERS_FBC6_GIB: tuple[tuple[float, int], ...] = (
+    (0.0, 384),
+    (18.0, 448),
+    (24.0, 512),
+    (32.0, 640),
+    (40.0, 768),
+    (48.0, 896),
+    (52.0, 1024),
+    (72.0, 1280),
+)
+# fbc6+ forward-only val peaks: 640: 8.8 GiB, 1024: 10.9 GiB, 1280: 12.8 GiB.
+METAL_VAL_UNCHUNKED_TIERS_FBC6_GIB: tuple[tuple[float, int], ...] = (
+    (0.0, 512),
+    (12.0, 640),
+    (16.0, 896),
+    (20.0, 1024),
+    (24.0, 1280),
+)
 
 _TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -187,19 +214,311 @@ def _is_tight_vram_card(effective_vram_gib: float | None) -> bool:
     return math.isfinite(vram) and 0.0 < vram < 40.0
 
 
+def _parse_env_mib_to_gib(name: str, env: Mapping[str, str]) -> float | None:
+    raw = env.get(name)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        mb = int(str(raw).strip())
+        return float(mb) / 1024.0 if mb > 0 else None
+    except ValueError:
+        return None
+
+
+def _resolve_metal_budget_gib(
+    *,
+    env: Mapping[str, str],
+    total_bytes: int | None,
+    co_tenants: int,
+    budget_gib: float | None,
+) -> float | None:
+    """Resolve effective per-worker Metal unified-memory budget in GiB."""
+    if budget_gib is not None:
+        try:
+            val = float(budget_gib)
+            return val if math.isfinite(val) and val > 0.0 else None
+        except (TypeError, ValueError):
+            return None
+    sys_gib = _parse_env_mib_to_gib("METALJAX_MEM_SYS_MB", env)
+    if sys_gib is None and total_bytes is not None and int(total_bytes) > 0:
+        sys_gib = (float(total_bytes) * 0.75) / float(1024 ** 3)
+    candidates: list[float] = []
+    if sys_gib is not None and sys_gib > 0.0:
+        candidates.append(sys_gib / float(max(1, co_tenants)))
+    proc_gib = _parse_env_mib_to_gib("METALJAX_MEM_BUDGET_MB", env)
+    if proc_gib is not None and proc_gib > 0.0:
+        candidates.append(proc_gib)
+    return min(candidates) if candidates else None
+
+
+def _resolve_metal_o2_tier_limit(budget_gib: float | None, *, validation_only: bool) -> int:
+    tiers = (
+        METAL_VAL_UNCHUNKED_TIERS_FBC6_GIB
+        if validation_only
+        else METAL_GRAD_UNCHUNKED_TIERS_FBC6_GIB
+    )
+    cap = tiers[0][1]
+    if budget_gib is None:
+        return cap
+    try:
+        b = float(budget_gib)
+    except (TypeError, ValueError):
+        return cap
+    if not math.isfinite(b) or b <= 0.0:
+        return cap
+    for min_gib, max_len in tiers:
+        if b >= min_gib:
+            cap = max_len
+    return cap
+
+
+def _extract_o2_dbias_from_flash_info(info: Any, metal_utils_mod: Any = None) -> bool:
+    """Decode active ``fbc6+`` ``O(N^2)`` dBias support from ``metal_effective_flash_info``."""
+    if not isinstance(info, Mapping):
+        return False
+    if info.get("verified") is False or not info.get("active", False):
+        return False
+    if "o2_dbias" in info and info["o2_dbias"] is not None:
+        return bool(info["o2_dbias"])
+    raw_caps = info.get("caps")
+    if raw_caps is not None:
+        try:
+            caps_int = int(raw_caps, 0) if isinstance(raw_caps, str) else int(raw_caps)
+            return bool(caps_int & 0x40)
+        except (TypeError, ValueError):
+            pass
+    if metal_utils_mod is not None:
+        o2_fn = getattr(metal_utils_mod, "metal_plugin_has_o2_dbias", None)
+        if callable(o2_fn):
+            try:
+                return bool(o2_fn())
+            except Exception:
+                return False
+    return False
+
+
+def _detect_metal_o2_dbias(
+    *,
+    environ: Mapping[str, str] | None = None,
+    nax_qualified: bool | None = None,
+) -> bool:
+    """Lazily query ``metal_utils`` for active ``fbc6+`` (``caps & 0x40``) support."""
+    if nax_qualified is False:
+        return False
+    env = os.environ if environ is None else environ
+    try:
+        from . import metal_utils
+
+        info_fn = getattr(metal_utils, "metal_effective_flash_info", None)
+        if callable(info_fn):
+            info = info_fn(environ=env)
+            return _extract_o2_dbias_from_flash_info(info, metal_utils)
+        o2_fn = getattr(metal_utils, "metal_plugin_has_o2_dbias", None)
+        if callable(o2_fn):
+            return bool(o2_fn())
+    except Exception:
+        return False
+    return False
+
+
+def _metal_align4_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Strict opt-in parser for ``FREEBINDCRAFT_METAL_ALIGN4`` (default off)."""
+    env = os.environ if environ is None else environ
+    raw = env.get(METAL_ALIGN4_ENV)
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in _TRUE_VALUES
+
+
+def resolve_metal_align4_capacity(
+    real_total: int,
+    *,
+    backend: str,
+    o2_dbias: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    """Return ``ceil4(real_total)`` for opt-in Metal ``fbc6+/fbc7+`` alignment when ``N > 128``.
+
+    Strictly opt-in via ``FREEBINDCRAFT_METAL_ALIGN4=1`` (default ``0``) so odd
+    fixed-length targets such as PD-L1 (``N=179 -> 180``) can be A/B benchmarked
+    against exact length execution on ``fbc7``'s ``N % 4 == 0`` V3 Flash tile
+    without changing default fixed-length behavior.
+    """
+    real_i = int(real_total)
+    if real_i < 1:
+        raise ValueError(f"real_total must be positive, got {real_total!r}")
+    if str(backend or "").strip().lower() != "metal":
+        return real_i
+    if not bool(o2_dbias) or not _metal_align4_enabled(environ):
+        return real_i
+    if real_i <= METAL_ALIGN4_MIN_LENGTH or (real_i % 4) == 0:
+        return real_i
+    return ((real_i + 3) // 4) * 4
+
+
+def _maybe_apply_metal_align4(
+    real_i: int,
+    *,
+    backend_norm: str | None,
+    o2_dbias: bool | None,
+    limits: tuple[int | None, ...],
+    up_lim: int | None,
+    no_pad_above: bool,
+    environ: Mapping[str, str] | None,
+) -> tuple[int, bool]:
+    """Apply opt-in ``FREEBINDCRAFT_METAL_ALIGN4`` on otherwise exact Metal paths."""
+    if backend_norm != "metal" or not _metal_align4_enabled(environ):
+        return real_i, False
+    if up_lim is not None and real_i > up_lim:
+        return real_i, False
+    active_lims = [int(x) for x in limits if x is not None and int(x) > 0]
+    min_lim = min(active_lims) if active_lims else None
+    if no_pad_above and min_lim is not None and real_i > min_lim:
+        return real_i, False
+    eff_o2 = _detect_metal_o2_dbias(environ=environ) if o2_dbias is None else bool(o2_dbias)
+    aligned = resolve_metal_align4_capacity(
+        real_i, backend=backend_norm, o2_dbias=eff_o2, environ=environ
+    )
+    for lim_v in active_lims:
+        aligned = _clamp_capacity_to_cuda_limit(real_i, aligned, lim_v)
+    aligned = _clamp_capacity_to_cuda_limit(real_i, aligned, up_lim)
+    if aligned > real_i:
+        return aligned, True
+    return real_i, False
+
+
+def tpu_align32_enabled(
+    *,
+    environ: Mapping[str, str] | None = None,
+    ariax_active: bool | None = None,
+) -> bool:
+    """Return True when Cloud TPU alignment padding (ceil32 for N>=128, ceil8 for N>=32) is enabled.
+
+    Default ON when ``ariax-formers`` Cloud TPU Mosaic is active (so non-multiple-of-32
+    fixed-length targets like U146->160, P218->224, C406->416 unlock VMEM-resident
+    TriMul/TriAttn and deferred PairBoundary kernels), and default OFF on legacy TPU.
+    Override explicitly via ``FREEBINDCRAFT_TPU_ALIGN32=1|0``.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(TPU_ALIGN32_ENV)
+    if raw is not None and str(raw).strip() != "":
+        norm = str(raw).strip().lower()
+        if norm in _TRUE_VALUES:
+            return True
+        if norm in _FALSE_VALUES:
+            return False
+    if ariax_active is not None:
+        return bool(ariax_active)
+    try:
+        from . import ariax_formers_bridge
+
+        return bool(ariax_formers_bridge.is_tpu_ariax_active())
+    except Exception:
+        return False
+
+
+def resolve_tpu_align32_capacity(
+    real_total: int,
+    *,
+    backend: str,
+    environ: Mapping[str, str] | None = None,
+    ariax_active: bool | None = None,
+) -> int:
+    """Return TPU Mosaic-aligned capacity (ceil32 for N>=128, ceil8 for 32<=N<128)."""
+    real_i = int(real_total)
+    if real_i < 1:
+        raise ValueError(f"real_total must be positive, got {real_total!r}")
+    if str(backend or "").strip().lower() != "tpu":
+        return real_i
+    if not tpu_align32_enabled(environ=environ, ariax_active=ariax_active):
+        return real_i
+    if real_i >= TPU_ALIGN32_MIN_LENGTH:
+        step = 32
+    elif real_i >= TPU_ALIGN8_MIN_LENGTH:
+        step = 8
+    else:
+        return real_i
+    if (real_i % step) == 0:
+        return real_i
+    return ((real_i + step - 1) // step) * step
+
+
+def _maybe_apply_tpu_align32(
+    real_i: int,
+    *,
+    backend_norm: str | None,
+    limits: tuple[int | None, ...],
+    up_lim: int | None,
+    no_pad_above: bool,
+    environ: Mapping[str, str] | None,
+) -> tuple[int, bool]:
+    """Apply TPU Mosaic ceil32/ceil8 alignment on otherwise exact TPU paths."""
+    if backend_norm != "tpu" or not tpu_align32_enabled(environ=environ):
+        return real_i, False
+    if up_lim is not None and real_i > up_lim:
+        return real_i, False
+    active_lims = [int(x) for x in limits if x is not None and int(x) > 0]
+    min_lim = min(active_lims) if active_lims else None
+    if no_pad_above and min_lim is not None and real_i > min_lim:
+        return real_i, False
+    aligned = resolve_tpu_align32_capacity(real_i, backend=backend_norm, environ=environ)
+    for lim_v in active_lims:
+        aligned = _clamp_capacity_to_cuda_limit(real_i, aligned, lim_v)
+    aligned = _clamp_capacity_to_cuda_limit(real_i, aligned, up_lim)
+    if aligned > real_i:
+        return aligned, True
+    return real_i, False
+
+
+def _maybe_apply_exact_backend_align(
+    real_i: int,
+    *,
+    backend_norm: str | None,
+    o2_dbias: bool | None,
+    limits: tuple[int | None, ...],
+    up_lim: int | None,
+    no_pad_above: bool,
+    environ: Mapping[str, str] | None,
+) -> tuple[int, bool]:
+    if backend_norm == "tpu":
+        return _maybe_apply_tpu_align32(
+            real_i,
+            backend_norm=backend_norm,
+            limits=limits,
+            up_lim=up_lim,
+            no_pad_above=no_pad_above,
+            environ=environ,
+        )
+    return _maybe_apply_metal_align4(
+        real_i,
+        backend_norm=backend_norm,
+        o2_dbias=o2_dbias,
+        limits=limits,
+        up_lim=up_lim,
+        no_pad_above=no_pad_above,
+        environ=environ,
+    )
+
+
 def resolve_metal_pad_limits(
     *,
     environ: Mapping[str, str] | None = None,
     total_bytes: int | None = None,
     nax_qualified: bool | None = None,
     co_tenants: int | None = None,
+    validation_only: bool = False,
+    o2_dbias: bool | None = None,
+    budget_gib: float | None = None,
 ) -> tuple[int, int | None, bool]:
     """Return ``(limit, upper_limit, disallow_above_limit)`` for Apple Silicon Metal padding.
 
     Matches ``metal_execution_policy.py`` and ColabDesign's Metal preparation preflight:
       - ``FREEBINDCRAFT_METAL_CHUNKING=1``: subbatching activates above ``384``, so
         ``(384, None, False)`` keeps ``<= 384`` unchunked and allows padding above ``384``.
-      - Unchunked Metal default (``FREEBINDCRAFT_METAL_CHUNKING != 1``):
+      - ``fbc6+`` (``o2_dbias=True``, i.e. plugin ``caps & 0x40`` with O(N^2) ``dBias``):
+        returns ``(tier_cap, None, True)`` calibrated by effective per-worker unified-memory
+        budget in GiB (grad ``384..1280``, validation ``512..1280``).
+      - Legacy ``fbc5`` (``o2_dbias=False``) unchunked Metal default:
         - Solo (``co_tenants == 1``), ``>= 128 GiB`` unified memory, M5 NAX-qualified:
           ``(406, 1024, False)`` keeps ``<= 406`` from unnecessarily crossing into the
           strict ``> 406`` admission gate and caps large-N buckets at ``1024``.
@@ -230,18 +549,59 @@ def resolve_metal_pad_limits(
         except (AttributeError, OSError, ValueError):
             eff_total_bytes = None
 
+    metal_utils_mod = None
+    flash_info = None
+    need_flash_info = (nax_qualified is None) or (o2_dbias is None and nax_qualified is not False)
+    if need_flash_info:
+        try:
+            from . import metal_utils as _mu
+
+            metal_utils_mod = _mu
+            info_fn = getattr(_mu, "metal_effective_flash_info", None)
+            if callable(info_fn):
+                flash_info = info_fn(environ=env)
+        except Exception:
+            metal_utils_mod = None
+            flash_info = None
+
+    if o2_dbias is None:
+        if nax_qualified is False:
+            eff_o2_dbias = False
+        elif flash_info is not None:
+            eff_o2_dbias = _extract_o2_dbias_from_flash_info(flash_info, metal_utils_mod)
+        elif metal_utils_mod is not None and callable(
+            getattr(metal_utils_mod, "metal_plugin_has_o2_dbias", None)
+        ) and not callable(getattr(metal_utils_mod, "metal_effective_flash_info", None)):
+            try:
+                eff_o2_dbias = bool(metal_utils_mod.metal_plugin_has_o2_dbias())
+            except Exception:
+                eff_o2_dbias = False
+        else:
+            eff_o2_dbias = False
+    else:
+        eff_o2_dbias = bool(o2_dbias)
+
+    if eff_o2_dbias:
+        eff_budget_gib = _resolve_metal_budget_gib(
+            env=env,
+            total_bytes=eff_total_bytes,
+            co_tenants=eff_co,
+            budget_gib=budget_gib,
+        )
+        tier_cap = _resolve_metal_o2_tier_limit(
+            eff_budget_gib, validation_only=bool(validation_only)
+        )
+        return tier_cap, None, True
+
     eff_nax = nax_qualified
     if eff_nax is None:
-        try:
-            from . import metal_utils
-
-            info = metal_utils.metal_effective_flash_info(environ=env)
+        if isinstance(flash_info, Mapping):
             eff_nax = bool(
-                info.get("nax_qualified", False)
-                and info.get("verified") is not False
-                and info.get("active", False)
+                flash_info.get("nax_qualified", False)
+                and flash_info.get("verified") is not False
+                and flash_info.get("active", False)
             )
-        except Exception:
+        else:
             eff_nax = False
 
     if (
@@ -358,13 +718,16 @@ def resolve_validation_capacity(
     effective_vram_gib: float | None = None,
     upper_limit: int | None = None,
     disallow_above_limit: bool | None = None,
+    o2_dbias: bool | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[int, bool]:
     """Resolve ``(capacity, padded_active)`` for AF2 validation.
 
     Returns ``(real_total, False)`` whenever:
       - ``mode == "off"``, OR
-      - ``mode == "auto"`` and either no range is known or ``distinct_lengths <= slots``.
+      - ``mode == "auto"`` and either no range is known or ``distinct_lengths <= slots``
+        (unless opt-in ``FREEBINDCRAFT_METAL_ALIGN4=1`` aligns odd ``N > 128`` on
+        ``fbc6+/fbc7+`` Metal).
 
     When adaptive padding activates, returns ``(capacity, True)`` even when
     ``real_total == capacity`` at a bucket's upper boundary so all lengths in the
@@ -383,11 +746,14 @@ def resolve_validation_capacity(
 
     slots_i = max(1, int(slots))
     step = max(1, int(alignment))
+    backend_norm = str(backend).strip().lower() if backend is not None else None
     lim = int(cuda_limit) if (cuda_limit is not None and int(cuda_limit) > 0) else None
     up_lim = int(upper_limit) if (upper_limit is not None and int(upper_limit) > 0) else None
     disallow_above = bool(disallow_above_limit) if disallow_above_limit is not None else False
-    if backend is not None and str(backend).strip().lower() == "metal" and lim is None:
-        lim, metal_up, metal_disallow = resolve_metal_pad_limits(environ=environ)
+    if backend_norm == "metal" and lim is None:
+        lim, metal_up, metal_disallow = resolve_metal_pad_limits(
+            environ=environ, validation_only=True, o2_dbias=o2_dbias
+        )
         if up_lim is None:
             up_lim = metal_up
         if disallow_above_limit is None:
@@ -405,13 +771,29 @@ def resolve_validation_capacity(
             lo, hi = hi, lo
         if real_i < lo or real_i > hi:
             if eff_mode == "auto":
-                return real_i, False
+                return _maybe_apply_exact_backend_align(
+                    real_i,
+                    backend_norm=backend_norm,
+                    o2_dbias=o2_dbias,
+                    limits=(lim,),
+                    up_lim=up_lim,
+                    no_pad_above=no_pad_above,
+                    environ=environ,
+                )
             lo = min(lo, real_i)
             hi = max(hi, real_i)
         width = hi - lo + 1
         if width <= slots_i:
             if eff_mode == "auto":
-                return real_i, False
+                return _maybe_apply_exact_backend_align(
+                    real_i,
+                    backend_norm=backend_norm,
+                    o2_dbias=o2_dbias,
+                    limits=(lim,),
+                    up_lim=up_lim,
+                    no_pad_above=no_pad_above,
+                    environ=environ,
+                )
             if no_pad_above and lim is not None and real_i > lim:
                 return real_i, False
             cap = -(-real_i // step) * step
@@ -429,11 +811,19 @@ def resolve_validation_capacity(
             tight_vram=tight_vram,
             upper_limit=up_lim,
             disallow_above_limit=disallow_above,
-            clamp_to_max=(eff_mode == "auto" and backend is not None and str(backend).strip().lower() == "metal"),
+            clamp_to_max=(eff_mode == "auto" and backend_norm == "metal"),
         )
 
     if eff_mode == "auto":
-        return real_i, False
+        return _maybe_apply_exact_backend_align(
+            real_i,
+            backend_norm=backend_norm,
+            o2_dbias=o2_dbias,
+            limits=(lim,),
+            up_lim=up_lim,
+            no_pad_above=no_pad_above,
+            environ=environ,
+        )
 
     if no_pad_above and lim is not None and real_i > lim:
         return real_i, False
@@ -473,6 +863,7 @@ def resolve_design_capacity(
     effective_vram_gib: float | None = None,
     upper_limit: int | None = None,
     disallow_above_limit: bool | None = None,
+    o2_dbias: bool | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[int, bool]:
     """Resolve ``(capacity, padded_active)`` for AF2 binder design.
@@ -480,8 +871,10 @@ def resolve_design_capacity(
     Defaults to ``alignment=16`` (Tensor-Core / cuBLASLt & W2-A2 aligned buckets),
     partitions around the active CUDA/Metal unchunked ceiling when a range straddles it,
     never pads lengths already above the unchunked limit on tight-VRAM (<40 GiB),
-    non-NAX / <=96 GiB Metal, or 1-slot straddling ranges, and restricts ``auto`` mode
-    to qualified GPU backends (CUDA and Apple Silicon Metal) when ``backend`` is specified.
+    non-NAX / <=96 GiB Metal, or 1-slot straddling ranges, restricts ``auto`` mode
+    to qualified GPU backends (CUDA and Apple Silicon Metal) when ``backend`` is specified,
+    and applies opt-in ``FREEBINDCRAFT_METAL_ALIGN4=1`` (default off) on odd ``N > 128``
+    ``fbc6+/fbc7+`` Metal complexes.
     """
     real_i = int(real_total)
     if real_i < 1:
@@ -502,7 +895,9 @@ def resolve_design_capacity(
     up_lim = int(upper_limit) if (upper_limit is not None and int(upper_limit) > 0) else None
     disallow_above = bool(disallow_above_limit) if disallow_above_limit is not None else False
     if backend_norm == "metal" and cuda_limit is None and cuda_val_limit is None:
-        m_lim, m_up, m_disallow = resolve_metal_pad_limits(environ=environ)
+        m_lim, m_up, m_disallow = resolve_metal_pad_limits(
+            environ=environ, validation_only=False, o2_dbias=o2_dbias
+        )
         cuda_limit = m_lim
         cuda_val_limit = m_lim
         if up_lim is None:
@@ -534,13 +929,29 @@ def resolve_design_capacity(
             lo, hi = hi, lo
         if real_i < lo or real_i > hi:
             if eff_mode == "auto":
-                return real_i, False
+                return _maybe_apply_exact_backend_align(
+                    real_i,
+                    backend_norm=backend_norm,
+                    o2_dbias=o2_dbias,
+                    limits=(cuda_limit, cuda_val_limit),
+                    up_lim=up_lim,
+                    no_pad_above=no_pad_above,
+                    environ=environ,
+                )
             lo = min(lo, real_i)
             hi = max(hi, real_i)
         width = hi - lo + 1
         if width <= slots_i:
             if eff_mode == "auto":
-                return real_i, False
+                return _maybe_apply_exact_backend_align(
+                    real_i,
+                    backend_norm=backend_norm,
+                    o2_dbias=o2_dbias,
+                    limits=(cuda_limit, cuda_val_limit),
+                    up_lim=up_lim,
+                    no_pad_above=no_pad_above,
+                    environ=environ,
+                )
             cap = -(-real_i // step) * step
             return _clamp_all(cap), True
 
@@ -561,7 +972,15 @@ def resolve_design_capacity(
         return _clamp_all(cap), True
 
     if eff_mode == "auto":
-        return real_i, False
+        return _maybe_apply_exact_backend_align(
+            real_i,
+            backend_norm=backend_norm,
+            o2_dbias=o2_dbias,
+            limits=(cuda_limit, cuda_val_limit),
+            up_lim=up_lim,
+            no_pad_above=no_pad_above,
+            environ=environ,
+        )
 
     fallback_step = max(step, DEFAULT_FALLBACK_BUCKET_STEP)
     cap = -(-real_i // fallback_step) * fallback_step
@@ -1795,8 +2214,20 @@ def _build_padded_design_callables(model) -> dict[str, Any]:
         outputs = fwd_runner.apply(model_params, key_fn(), inp)
         return _clean_prev_f32(outputs["prev"], inp["seq_mask"])
 
-    def _wrap_validated_jit(py_fn):
-        jitted = jax.jit(py_fn)
+    from . import ariax_formers_bridge
+
+    grad_cfg = getattr(grad_runner, "config", getattr(model, "_cfg", None))
+    fwd_cfg = getattr(fwd_runner, "config", grad_cfg)
+
+    def _wrap_validated_jit(py_fn, *, cfg=None, stopped_recycle: bool = False):
+        jitted = ariax_formers_bridge.wrap_af2_jitted_callable(
+            py_fn,
+            cfg=cfg,
+            stopped_recycle=stopped_recycle,
+            model_params_idx=1,
+            inputs_idx=2,
+            jax_mod=jax,
+        )
         traced_sig: list[tuple | None] = [None]
 
         def _ensure_valid_and_fresh():
@@ -1828,9 +2259,9 @@ def _build_padded_design_callables(model) -> dict[str, Any]:
         return _dispatch
 
     rebuilt = dict(model_dict)
-    rebuilt["grad_fn"] = _wrap_validated_jit(_padded_value_and_grad)
-    rebuilt["fn"] = _wrap_validated_jit(padded_model_fwd)
-    rebuilt["prev_fn"] = _wrap_validated_jit(_padded_prev_only)
+    rebuilt["grad_fn"] = _wrap_validated_jit(_padded_value_and_grad, cfg=grad_cfg, stopped_recycle=False)
+    rebuilt["fn"] = _wrap_validated_jit(padded_model_fwd, cfg=fwd_cfg, stopped_recycle=False)
+    rebuilt["prev_fn"] = _wrap_validated_jit(_padded_prev_only, cfg=fwd_cfg, stopped_recycle=True)
     rebuilt["_fbc_prev_fn_compiled"] = False
     rebuilt["_fbc_padded_design_callables"] = True
     return rebuilt

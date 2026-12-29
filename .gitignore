@@ -1,4 +1,10 @@
-**/.claude/
+**/.claude/*
+!/.claude/settings.json
+**/.codex/
+**/.agents/
+/.worktrees/
+.env
+.env.*
 /mosaic/
 /remote_artifacts/
 .DS_Store
@@ -18,5 +24,4 @@ bindcraft_*.log
 .pytest_cache/
 /third_party/omm_relax/bin/
 /.ariax/
-/AGENTS.md
 

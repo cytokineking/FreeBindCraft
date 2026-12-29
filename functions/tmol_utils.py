@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """PyRosetta-free relaxation and interface scoring backed by tmol and fallbacks.
 
@@ -41,6 +41,7 @@ import time
 
 from Bio.PDB import PDBIO, PDBParser, Polypeptide
 
+from . import cuda_mempool
 from . import pr_alternative_utils as alt
 from .biopython_utils import (
     biopython_align_all_ca,
@@ -250,7 +251,7 @@ def _resolve_tmol_coalesce_max_poses(payload, *, cuda_vram_gib=None):
         else:
             dev = str(payload.get("device") or "").strip().lower()
             if dev == "cpu":
-                relax_lim = 4 if _is_apple_silicon() else 2
+                relax_lim = 4 if (_is_apple_silicon() or _is_tpu_backend()) else 2
             elif _is_apple_silicon():
                 relax_lim = 4
             else:
@@ -492,6 +493,23 @@ class _PersistentTmolWorker:
         with self._proc_lock:
             if self._shutdown_requested:
                 raise _TmolWorkerAbortedError("tmol persistent worker is shutting down")
+            cuda_mempool.trim_cuda_async_mempool()
+            worker_env = dict(os.environ)
+            if _is_tpu_backend():
+                # Scope CPU OpenMP/MKL threads per TPU worker so multi-chip VMs
+                # (v5p-8 / v5e-8) do not oversubscribe host vCPUs across helpers.
+                explicit_t = str(worker_env.get("BINDCRAFT_TMOL_CPU_THREADS", "") or "").strip()
+                if explicit_t.isdigit() and int(explicit_t) >= 1:
+                    per_worker_threads = str(int(explicit_t))
+                else:
+                    try:
+                        n_tpu_workers = max(1, int(worker_env.get("BINDCRAFT_WORKER_COUNT", "1") or 1))
+                    except ValueError:
+                        n_tpu_workers = 1
+                    cpus = int(os.cpu_count() or 1)
+                    per_worker_threads = str(max(1, (cpus - 2) // n_tpu_workers))
+                for _tvar in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+                    worker_env[_tvar] = per_worker_threads
             proc = subprocess.Popen(
                 [self.python_exe, _tmol_worker_path(), "serve"],
                 cwd=_repo_root(),
@@ -499,6 +517,7 @@ class _PersistentTmolWorker:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
+                env=worker_env,
             )
             self._proc = proc
         self._stderr_thread = threading.Thread(
@@ -593,6 +612,8 @@ class _PersistentTmolWorker:
                     return bytes(buf)
 
     def _send_once(self, payload, timeout):
+        if str(payload.get("device") or "").strip().lower() != "cpu":
+            cuda_mempool.trim_cuda_async_mempool()
         self._ensure_started()
         proc = self._proc
         req_bytes = (json.dumps(payload) + "\n").encode("utf-8")
@@ -1075,6 +1096,35 @@ class _PersistentTmolWorker:
         except Exception:
             pass
 
+    def shutdown_if_idle(self):
+        """Gracefully stop this worker's subprocess only if completely idle.
+
+        Leaves ``_shutdown_requested`` untouched so future ``tmol`` calls cleanly
+        respawn a fresh subprocess on demand, and never disturbs an active RPC,
+        queued request, or prewarm. Returns ``True`` iff an alive idle subprocess
+        was stopped.
+        """
+        with self._queue_cond:
+            if self._busy or self._pending_requests:
+                return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            with self._proc_lock:
+                if (
+                    self._shutdown_requested
+                    or self._prewarming
+                    or self._active_job_token is not None
+                    or self._active_job_tokens
+                    or self._proc is None
+                    or self._proc.poll() is not None
+                ):
+                    return False
+            self._cleanup_process(graceful=True)
+            return True
+        finally:
+            self._lock.release()
+
     def shutdown(self):
         with self._proc_lock:
             self._shutdown_requested = True
@@ -1160,6 +1210,25 @@ def _abort_persistent_workers(workers=None, *, worker_keys=None, expected_token=
             worker.terminate_now()
 
 
+def shutdown_idle_tmol_workers():
+    """Gracefully stop idle persistent ``tmol`` subprocesses to reclaim GPU VRAM.
+
+    Unlike :func:`shutdown_tmol_worker`, active or queued workers are left untouched
+    and stopped workers stay registered so subsequent ``tmol`` requests respawn
+    transparently. Returns the number of idle subprocesses stopped.
+    """
+    with _PERSISTENT_WORKERS_LOCK:
+        workers = list(_PERSISTENT_WORKERS.values())
+    stopped = 0
+    for worker in workers:
+        try:
+            if worker.shutdown_if_idle():
+                stopped += 1
+        except Exception:
+            continue
+    return stopped
+
+
 def shutdown_tmol_worker():
     """Gracefully stop any active persistent tmol worker subprocesses."""
     with _PERSISTENT_WORKERS_LOCK:
@@ -1192,11 +1261,18 @@ _tmol_fused_relax_score_enabled = tmol_fused_relax_score_enabled
 def _resolve_tmol_device(device=None):
     spec = device if device is not None else os.environ.get("BINDCRAFT_TMOL_DEVICE", "").strip() or None
     if spec is None:
-        return None
+        return "cpu" if _is_tpu_backend() else None
     normalized = str(spec).strip().lower()
     if normalized not in ("auto", "cuda", "cpu"):
         raise ValueError(f"Unsupported tmol device specification: {spec!r}")
     return normalized
+
+
+def _openmm_fallback_allowed(fallback_to_openmm=None) -> bool:
+    """Return True only when OpenMM fallback is both allowed by policy and actually installed."""
+    if _is_tpu_backend() or not getattr(alt, "_HAS_OPENMM", True):
+        return False
+    return (not _tmol_no_fallback_enabled()) if fallback_to_openmm is None else bool(fallback_to_openmm)
 
 
 def _resolve_tmol_timeout(timeout=None):
@@ -1508,6 +1584,7 @@ def _run_tmol_worker_subprocess(worker_args, tmol_python=None, timeout=None):
 
     try:
         cmd = [python_exe, worker, *worker_args, "--result-json", result_json_path]
+        cuda_mempool.trim_cuda_async_mempool()
         proc = subprocess.run(
             cmd,
             cwd=_repo_root(),
@@ -1750,7 +1827,7 @@ def tmol_relax(
         )
 
     t0 = time.time()
-    allow_fallback = (not _tmol_no_fallback_enabled()) if fallback_to_openmm is None else bool(fallback_to_openmm)
+    allow_fallback = _openmm_fallback_allowed(fallback_to_openmm)
     resolved_device = _resolve_tmol_device(device)
     resolved_timeout = _resolve_tmol_timeout(timeout)
     basename = os.path.basename(pdb_file_path)
@@ -1867,7 +1944,8 @@ def tmol_relax_batch(
             max_batch_size=max_batch_size,
         )
 
-    allow_fallback = (not _tmol_no_fallback_enabled()) if fallback_to_openmm is None else bool(fallback_to_openmm)
+    allow_openmm_fallback = _openmm_fallback_allowed(fallback_to_openmm)
+    allow_batch_retry = (not _tmol_no_fallback_enabled()) if fallback_to_openmm is None else bool(fallback_to_openmm)
     resolved_device = _resolve_tmol_device(device)
     resolved_timeout = _resolve_tmol_timeout(timeout)
     if len(pairs) == 1:
@@ -1875,7 +1953,7 @@ def tmol_relax_batch(
             pairs[0][0],
             pairs[0][1],
             use_subprocess=use_subprocess,
-            fallback_to_openmm=allow_fallback,
+            fallback_to_openmm=allow_openmm_fallback,
             num_repeats=num_repeats,
             constrain_coords=constrain_coords,
             constraint_weight=constraint_weight,
@@ -1953,7 +2031,7 @@ def tmol_relax_batch(
         for item in items:
             _cleanup_relax_item(item)
         items = []
-        if not allow_fallback:
+        if not allow_batch_retry:
             raise
         print(
             f"[tmol-RelaxBatch] WARN: batched tmol FastRelax failed ({exc}); "
@@ -1969,7 +2047,7 @@ def tmol_relax_batch(
                     src,
                     dst,
                     use_subprocess=use_subprocess,
-                    fallback_to_openmm=allow_fallback,
+                    fallback_to_openmm=allow_openmm_fallback,
                     num_repeats=num_repeats,
                     constrain_coords=constrain_coords,
                     constraint_weight=constraint_weight,
@@ -2494,11 +2572,7 @@ def tmol_relax_and_score(
     preserving exact 0.00 REU score parity with the written PDB.
     """
     t0 = time.time()
-    allow_relax_fallback = (
-        (not _tmol_no_fallback_enabled())
-        if fallback_to_openmm is None
-        else bool(fallback_to_openmm)
-    )
+    allow_relax_fallback = _openmm_fallback_allowed(fallback_to_openmm)
     allow_score_fallback = (
         (not _tmol_no_fallback_enabled())
         if fallback_to_alt is None
@@ -2738,11 +2812,7 @@ def tmol_relax_and_score_batch(
         return r_meta, [s_tup]
 
     t0 = time.time()
-    allow_relax_fallback = (
-        (not _tmol_no_fallback_enabled())
-        if fallback_to_openmm is None
-        else bool(fallback_to_openmm)
-    )
+    allow_relax_fallback = _openmm_fallback_allowed(fallback_to_openmm)
     allow_score_fallback = (
         (not _tmol_no_fallback_enabled())
         if fallback_to_alt is None
@@ -3096,9 +3166,27 @@ def _omm_cuda_context_active(relax_backend=None):
     return False
 
 
+def _is_tpu_backend():
+    """Return True on Cloud TPU hosts where ``tmol`` runs on CPU with zero TPU contention."""
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        try:
+            # When JAX is already initialized, its active backend is authoritative
+            # (never let stale TPU env vars misclassify live CUDA/Metal runs).
+            return str(jax_mod.default_backend()).lower() == "tpu"
+        except Exception:
+            pass
+    try:
+        from . import tpu_env
+
+        return bool(tpu_env.tpu_requested())
+    except Exception:
+        return False
+
+
 def _is_nvidia_mps_active():
-    """Return True when NVIDIA CUDA MPS packing is active (never True on Apple Silicon)."""
-    if _is_apple_silicon():
+    """Return True when NVIDIA CUDA MPS packing is active (never True on Apple Silicon/TPU)."""
+    if _is_apple_silicon() or _is_tpu_backend():
         return False
     try:
         from . import contracts
@@ -3146,7 +3234,7 @@ def async_tmol_enabled(
     if k_workers != 1:
         return False
 
-    if _is_apple_silicon():
+    if _is_apple_silicon() or _is_tpu_backend():
         return True
 
     unsafe_override = (
@@ -3223,7 +3311,7 @@ def async_tmol_cross_traj_enabled(
     ):
         return False
 
-    if _is_apple_silicon():
+    if _is_apple_silicon() or _is_tpu_backend():
         return True
 
     vram_gib = _query_cuda_vram_gib() if cuda_vram_gib is None else cuda_vram_gib

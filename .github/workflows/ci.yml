@@ -16,14 +16,11 @@ jobs:
         run: python3 scripts/lint_repo.py
       - name: Run pure-stdlib unit tests
         run: |
-          python3 -m unittest \
-            tests/test_apple_dependency_install.py \
-            tests/test_apple_launcher.py \
-            tests/test_colabdesign_metal_installer.py \
+          python3 -m unittest -v \
+            tests/test_metal_memory_policy.py \
+            tests/test_mol1_utils.py \
             tests/test_multi_gpu_campaign.py \
-            tests/test_repo_contracts.py \
-            tests/test_trajectory_cli.py \
-            tests/test_trajectory_driver_state.py
+            tests/test_repo_contracts.py
 
   extras-and-bio-unit-tests:
     runs-on: ubuntu-latest
@@ -33,9 +30,47 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install lightweight scientific dependencies
-        run: python3 -m pip install --no-cache-dir numpy pandas scipy biopython
+        run: python3 -m pip install --no-cache-dir numpy pandas scipy biopython matplotlib
       - name: Run extras and Biopython contract unit tests
         run: |
           python3 -m unittest -v \
-            tests/test_extras_scripts.py \
-            tests/test_repo_contracts.py
+            tests/test_partial_ranking.py
+
+  cpu-jax-seam-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned CPU JAX and ColabDesign dependencies
+        run: |
+          python3 -m pip install --no-cache-dir \
+            jax==0.11.2 jaxlib==0.11.2 \
+            dm-haiku==0.0.17 optax==0.2.8 flax==0.12.10 chex==0.1.92 \
+            ml-collections==1.1.0 ml-dtypes==0.6.0 einops==0.8.2 \
+            filelock==4.2.12 psutil==7.2.2 pyyaml==6.0.3 requests==2.34.2 \
+            zstandard==0.25.0 jmp==0.0.4 \
+            numpy==2.5.4 pandas==3.0.6 scipy==1.18.1 biopython==1.88 matplotlib==3.11.2 \
+            "colabdesign @ git+https://github.com/sokrypton/ColabDesign.git@8fd167defd1b0f98e29f00584ff4f3987e6935dc"
+      - name: Run CPU-JAX, CUDA, TPU, Metal, and pipeline seam tests
+        env:
+          JAX_PLATFORMS: cpu
+        run: |
+          python3 -m unittest -v \
+            tests/test_af2_graph_patches.py \
+            tests/test_ariax_formers_bridge.py \
+            tests/test_cuda_kernels.py \
+            tests/test_early_exit.py \
+            tests/test_lane_a1_runtime_residency.py \
+            tests/test_lane_a3_mpnn_and_graph.py \
+            tests/test_lane_a4_cuda_policy.py \
+            tests/test_lane_b1_val_scan_and_pallas.py \
+            tests/test_metal_batched_design.py \
+            tests/test_metal_execution_policy.py \
+            tests/test_metal_fbc7_kernels.py \
+            tests/test_mpnn_order_and_wide_pyrosetta.py \
+            tests/test_padding.py \
+            tests/test_scoring_and_pipeline_fixes.py \
+            tests/test_tpu_support.py \
+            tests/test_w4_tmol_queue.py

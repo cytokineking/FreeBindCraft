@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Lane A2 design-loop hooks and host-sync / GPU-pipeline optimizations.
 
@@ -14,6 +14,7 @@ from collections.abc import KeysView
 import copy
 import os
 import sys
+import warnings
 import weakref
 
 HEAVY_UNREAD_AUX_KEYS = frozenset({"prev", "cmap", "i_cmap"})
@@ -79,6 +80,43 @@ def _resolve_cdu(cdu_mod):
 def _async_step_pipeline_enabled() -> bool:
     raw = os.environ.get("FREEBINDCRAFT_ASYNC_STEP_PIPELINE", "1")
     return raw.strip().lower() not in _FALSE_ENV_VALUES
+
+
+def finite_grad_guard_enabled() -> bool:
+    """Return True when device-side finite-gradient guarding is enabled (default ON)."""
+    raw = os.environ.get("FREEBINDCRAFT_FINITE_GRAD_GUARD", "1")
+    return raw.strip().lower() not in _FALSE_ENV_VALUES
+
+
+def _tree_all_isfinite(tree, jax_mod, jnp_mod):
+    """Return scalar ``jnp.bool_`` True iff every inexact leaf in ``tree`` is finite."""
+    checks = [
+        jnp_mod.all(jnp_mod.isfinite(leaf))
+        for leaf in jax_mod.tree_util.tree_leaves(tree)
+        if hasattr(leaf, "dtype") and jnp_mod.issubdtype(leaf.dtype, jnp_mod.inexact)
+    ]
+    if not checks:
+        return jnp_mod.asarray(True, dtype=jnp_mod.bool_)
+    return jnp_mod.all(jnp_mod.stack(checks))
+
+
+def _select_tree_if_valid(step_valid, new_tree, old_tree, jax_mod, jnp_mod):
+    """Freeze ``(new_tree, old_tree)`` on device via ``jnp.where(step_valid, new, old)``."""
+    return jax_mod.tree_util.tree_map(
+        lambda n, o: jnp_mod.where(step_valid, n, o) if hasattr(n, "dtype") else n,
+        new_tree,
+        old_tree,
+    )
+
+
+def _zero_tree_if_invalid(step_valid, tree, jax_mod, jnp_mod):
+    """Zero inexact leaves on device when ``step_valid`` is False."""
+    return jax_mod.tree_util.tree_map(
+        lambda x: jnp_mod.where(step_valid, x, jnp_mod.zeros_like(x))
+        if (hasattr(x, "dtype") and jnp_mod.issubdtype(x.dtype, jnp_mod.inexact))
+        else x,
+        tree,
+    )
 
 
 def flush_trajectory_media(design_name: str | None = None, *, timeout: float | None = None) -> None:
@@ -268,8 +306,8 @@ def _clone_deferred_for_best(val, np_mod):
     return val
 
 
-def _batch_fetch_log_scalars(raw_aux: dict, jax_mod, np_mod) -> dict:
-    """Fetch scalar log leaves (``losses``, ``loss``, ``i_ptm``, ``ptm``) in ONE ``jax.device_get``."""
+def _batch_fetch_log_scalars(raw_aux: dict, jax_mod, np_mod, *, step_valid=None) -> dict:
+    """Fetch scalar log leaves (``losses``, ``loss``, ``i_ptm``, ``ptm``) and optional ``step_valid`` in ONE ``jax.device_get``."""
     jax_arr_type = jax_mod.Array
     bundle: dict = {}
     raw_losses = raw_aux.get("losses")
@@ -281,7 +319,12 @@ def _batch_fetch_log_scalars(raw_aux: dict, jax_mod, np_mod) -> dict:
         v = raw_aux.get(k)
         if isinstance(v, jax_arr_type):
             bundle[k] = v
+    step_valid_on_device = step_valid is not None and isinstance(step_valid, jax_arr_type)
+    if step_valid_on_device:
+        bundle["_fbc_step_valid"] = step_valid
     if not bundle:
+        if step_valid is not None:
+            return {"_fbc_step_valid": bool(step_valid)}
         return {}
     fetched = jax_mod.device_get(bundle)
     out: dict = {}
@@ -302,6 +345,10 @@ def _batch_fetch_log_scalars(raw_aux: dict, jax_mod, np_mod) -> dict:
                 if getattr(v, "dtype", None) == np_mod.bool_
                 else np_mod.array(v, copy=True)
             )
+    if step_valid_on_device:
+        out["_fbc_step_valid"] = bool(fetched["_fbc_step_valid"])
+    elif step_valid is not None:
+        out["_fbc_step_valid"] = bool(step_valid)
     return out
 
 
@@ -891,41 +938,19 @@ def _get_or_create_optax_pair(optimizer: str, cdu):
     return opt_cache[key]
 
 
-def get_jitted_opt_step(optimizer: str, *, norm_seq_grad: bool = True, cdu_mod=None):
-    """Return cached device-JITted fused ``(_norm_seq_grad + optax.update + param_update)``."""
-    cdu = _resolve_cdu(cdu_mod)
-    jax_mod = cdu.jax
-    jnp_mod = cdu.jnp
-    opt_cache = cdu._SHARED_OPT_CACHE
-    opt_name = str(optimizer)
-    norm_flag = bool(norm_seq_grad)
-    o, _ = _get_or_create_optax_pair(opt_name, cdu)
-    step_key = ("_fbc_opt_step", opt_name, norm_flag, jax_mod.default_backend())
-    step_fn = opt_cache.get(step_key)
-    if step_fn is None:
-        def _fused_opt_step(state, grad, params, lr):
-            if norm_flag and isinstance(grad, dict) and "seq" in grad:
-                grad = dict(grad)
-                grad["seq"] = _norm_seq_grad_array(grad["seq"], jnp_mod)
-            updates, new_state = o.update(grad, state, params)
-            out_grad = jax_mod.tree_util.tree_map(lambda x: -x, updates)
-            lr_f32 = jnp_mod.asarray(lr, dtype=jnp_mod.float32)
-            new_params = jax_mod.tree_util.tree_map(
-                lambda x, g: x - lr_f32 * g, params, out_grad
-            )
-            return new_state, out_grad, new_params
+def get_jitted_opt_step(
+    optimizer: str,
+    *,
+    norm_seq_grad: bool = True,
+    return_valid: bool = False,
+    cdu_mod=None,
+):
+    """Return cached device-JITted fused ``(_norm_seq_grad + optax.update + param_update)``.
 
-        step_fn = jax_mod.jit(_fused_opt_step)
-        opt_cache[step_key] = step_fn
-    return step_fn
-
-
-def get_jitted_padded_opt_step(optimizer: str, *, norm_seq_grad: bool = True, cdu_mod=None):
-    """Return cached device-JITted masked optimizer step isolating padded binder slots.
-
-    Masks ``grad['seq']``, ``params['seq']``, and matching-shape optimizer state leaves
-    both BEFORE and AFTER ``optax.update`` so dead binder slots stay identically zero
-    with zero norm or moment contamination across all lengths in a bucket.
+    When ``return_valid=True``, performs device-side finite-gradient and post-update
+    finiteness checks, freezes ``(state, params)`` via ``jnp.where(step_valid, new, old)``,
+    zeroes ``out_grad`` on invalid steps, and returns ``(new_state, out_grad, new_params, step_valid)``.
+    Default ``return_valid=False`` preserves the legacy 3-tuple return signature.
     """
     cdu = _resolve_cdu(cdu_mod)
     jax_mod = cdu.jax
@@ -933,8 +958,84 @@ def get_jitted_padded_opt_step(optimizer: str, *, norm_seq_grad: bool = True, cd
     opt_cache = cdu._SHARED_OPT_CACHE
     opt_name = str(optimizer)
     norm_flag = bool(norm_seq_grad)
+    guard_flag = bool(return_valid)
     o, _ = _get_or_create_optax_pair(opt_name, cdu)
-    step_key = ("_fbc_padded_opt_step", opt_name, norm_flag, jax_mod.default_backend())
+    step_key = (
+        ("_fbc_opt_step_guarded" if guard_flag else "_fbc_opt_step"),
+        opt_name,
+        norm_flag,
+        jax_mod.default_backend(),
+    )
+    step_fn = opt_cache.get(step_key)
+    if step_fn is None:
+        if guard_flag:
+            def _fused_opt_step(state, grad, params, lr):
+                grad_finite = _tree_all_isfinite(grad, jax_mod, jnp_mod)
+                safe_grad = _zero_tree_if_invalid(grad_finite, grad, jax_mod, jnp_mod)
+                if norm_flag and isinstance(safe_grad, dict) and "seq" in safe_grad:
+                    safe_grad = dict(safe_grad)
+                    safe_grad["seq"] = _norm_seq_grad_array(safe_grad["seq"], jnp_mod)
+                updates, cand_state = o.update(safe_grad, state, params)
+                out_grad = jax_mod.tree_util.tree_map(lambda x: -x, updates)
+                lr_f32 = jnp_mod.asarray(lr, dtype=jnp_mod.float32)
+                cand_params = jax_mod.tree_util.tree_map(
+                    lambda x, g: x - lr_f32 * g, params, out_grad
+                )
+                post_finite = _tree_all_isfinite((cand_params, cand_state, out_grad), jax_mod, jnp_mod)
+                step_valid = grad_finite & post_finite
+                new_state = _select_tree_if_valid(step_valid, cand_state, state, jax_mod, jnp_mod)
+                new_params = _select_tree_if_valid(step_valid, cand_params, params, jax_mod, jnp_mod)
+                safe_out_grad = _zero_tree_if_invalid(step_valid, out_grad, jax_mod, jnp_mod)
+                return new_state, safe_out_grad, new_params, step_valid
+        else:
+            def _fused_opt_step(state, grad, params, lr):
+                if norm_flag and isinstance(grad, dict) and "seq" in grad:
+                    grad = dict(grad)
+                    grad["seq"] = _norm_seq_grad_array(grad["seq"], jnp_mod)
+                updates, new_state = o.update(grad, state, params)
+                out_grad = jax_mod.tree_util.tree_map(lambda x: -x, updates)
+                lr_f32 = jnp_mod.asarray(lr, dtype=jnp_mod.float32)
+                new_params = jax_mod.tree_util.tree_map(
+                    lambda x, g: x - lr_f32 * g, params, out_grad
+                )
+                return new_state, out_grad, new_params
+
+        step_fn = jax_mod.jit(_fused_opt_step)
+        opt_cache[step_key] = step_fn
+    return step_fn
+
+
+def get_jitted_padded_opt_step(
+    optimizer: str,
+    *,
+    norm_seq_grad: bool = True,
+    return_valid: bool = False,
+    cdu_mod=None,
+):
+    """Return cached device-JITted masked optimizer step isolating padded binder slots.
+
+    Masks ``grad['seq']``, ``params['seq']``, and matching-shape optimizer state leaves
+    both BEFORE and AFTER ``optax.update`` so dead binder slots stay identically zero
+    with zero norm or moment contamination across all lengths in a bucket.
+
+    When ``return_valid=True``, checks finiteness on masked gradients and post-update
+    ``(params, state)`` on device, freezes ``(state, params)`` via ``jnp.where``,
+    and returns ``(new_state, out_grad, new_params, step_valid)``.
+    """
+    cdu = _resolve_cdu(cdu_mod)
+    jax_mod = cdu.jax
+    jnp_mod = cdu.jnp
+    opt_cache = cdu._SHARED_OPT_CACHE
+    opt_name = str(optimizer)
+    norm_flag = bool(norm_seq_grad)
+    guard_flag = bool(return_valid)
+    o, _ = _get_or_create_optax_pair(opt_name, cdu)
+    step_key = (
+        ("_fbc_padded_opt_step_guarded" if guard_flag else "_fbc_padded_opt_step"),
+        opt_name,
+        norm_flag,
+        jax_mod.default_backend(),
+    )
     step_fn = opt_cache.get(step_key)
     if step_fn is None:
         def _padded_fused_opt_step(state, grad, params, lr, binder_seq_mask):
@@ -946,8 +1047,6 @@ def get_jitted_padded_opt_step(optimizer: str, *, norm_seq_grad: bool = True, cd
                 g_seq = jnp_mod.asarray(grad_d["seq"], dtype=jnp_mod.float32)
                 seq_shape = g_seq.shape
                 g_seq = jnp_mod.where(valid, g_seq, jnp_mod.zeros_like(g_seq))
-                if norm_flag:
-                    g_seq = _masked_norm_seq_grad_array(g_seq, binder_seq_mask, jnp_mod)
                 grad_d["seq"] = g_seq
             if isinstance(params_d, dict) and "seq" in params_d:
                 p_seq = jnp_mod.asarray(params_d["seq"], dtype=jnp_mod.float32)
@@ -955,35 +1054,210 @@ def get_jitted_padded_opt_step(optimizer: str, *, norm_seq_grad: bool = True, cd
                     seq_shape = p_seq.shape
                 params_d["seq"] = jnp_mod.where(valid, p_seq, jnp_mod.zeros_like(p_seq))
 
+            if guard_flag:
+                grad_finite = _tree_all_isfinite(grad_d, jax_mod, jnp_mod)
+                grad_d = _zero_tree_if_invalid(grad_finite, grad_d, jax_mod, jnp_mod)
+            if norm_flag and isinstance(grad_d, dict) and "seq" in grad_d:
+                grad_d = dict(grad_d)
+                grad_d["seq"] = _masked_norm_seq_grad_array(grad_d["seq"], binder_seq_mask, jnp_mod)
+
             def _mask_state_leaf(leaf):
                 if seq_shape is not None and getattr(leaf, "shape", None) == seq_shape:
                     return jnp_mod.where(valid, leaf, jnp_mod.zeros_like(leaf))
                 return leaf
 
             clean_state = jax_mod.tree_util.tree_map(_mask_state_leaf, state)
-            updates, new_state = o.update(grad_d, clean_state, params_d)
+            updates, cand_state = o.update(grad_d, clean_state, params_d)
             out_grad = jax_mod.tree_util.tree_map(lambda x: -x, updates)
             if seq_shape is not None:
-                new_state = jax_mod.tree_util.tree_map(_mask_state_leaf, new_state)
+                cand_state = jax_mod.tree_util.tree_map(_mask_state_leaf, cand_state)
                 if isinstance(out_grad, dict) and "seq" in out_grad:
                     out_grad = dict(out_grad)
                     out_grad["seq"] = jnp_mod.where(
                         valid, out_grad["seq"], jnp_mod.zeros_like(out_grad["seq"])
                     )
             lr_f32 = jnp_mod.asarray(lr, dtype=jnp_mod.float32)
-            new_params = jax_mod.tree_util.tree_map(
+            cand_params = jax_mod.tree_util.tree_map(
                 lambda x, g: x - lr_f32 * g, params_d, out_grad
             )
-            if seq_shape is not None and isinstance(new_params, dict) and "seq" in new_params:
-                new_params = dict(new_params)
-                new_params["seq"] = jnp_mod.where(
-                    valid, new_params["seq"], jnp_mod.zeros_like(new_params["seq"])
+            if seq_shape is not None and isinstance(cand_params, dict) and "seq" in cand_params:
+                cand_params = dict(cand_params)
+                cand_params["seq"] = jnp_mod.where(
+                    valid, cand_params["seq"], jnp_mod.zeros_like(cand_params["seq"])
                 )
-            return new_state, out_grad, new_params
+            if not guard_flag:
+                return cand_state, out_grad, cand_params
+            post_finite = _tree_all_isfinite((cand_params, cand_state, out_grad), jax_mod, jnp_mod)
+            step_valid = grad_finite & post_finite
+            new_state = _select_tree_if_valid(step_valid, cand_state, clean_state, jax_mod, jnp_mod)
+            new_params = _select_tree_if_valid(step_valid, cand_params, params_d, jax_mod, jnp_mod)
+            safe_out_grad = _zero_tree_if_invalid(step_valid, out_grad, jax_mod, jnp_mod)
+            return new_state, safe_out_grad, new_params, step_valid
 
         step_fn = jax_mod.jit(_padded_fused_opt_step)
         opt_cache[step_key] = step_fn
     return step_fn
+
+
+def strip_heavy_aux_keys(aux: dict, *, keep_heavy: bool = False) -> dict:
+    """Return a shallow dict copy with unread heavy aux tensors removed unless retained."""
+    if keep_heavy or not isinstance(aux, dict):
+        return aux
+    if not any(k in aux for k in HEAVY_UNREAD_AUX_KEYS):
+        return aux
+    return {k: v for k, v in aux.items() if k not in HEAVY_UNREAD_AUX_KEYS}
+
+
+def get_optax_transform(optimizer: str, *, optax_mod=None, **kwargs):
+    """Validate and construct a unit-LR optax transform matching ColabDesign ``set_optimizer``."""
+    opt_name = str(optimizer)
+    if opt_name not in _SUPPORTED_OPTAX_OPTIMIZERS:
+        raise KeyError(optimizer)
+    if optax_mod is None:
+        import optax as optax_mod
+    return getattr(optax_mod, opt_name)(1.0, **kwargs)
+
+
+def build_isolated_batched_opt_step(
+    optimizer: str,
+    *,
+    norm_seq_grad: bool = True,
+    padded: bool = False,
+    jax_mod=None,
+    jnp_mod=None,
+    optax_mod=None,
+    **opt_kwargs,
+):
+    """Return ``(optax_tx, jit_vmapped_step_fn)`` with per-slot active and finite isolation.
+
+    Each slot ``t`` owns independent ``state_b[t]``, ``params_b[t]``, and ``active_b[t]``.
+    A non-finite loss, gradient, candidate parameter, or inexact optimizer state leaf in
+    slot ``t`` freezes ONLY slot ``t`` (leaving prior ``params_b[t]`` and ``state_b[t]``
+    untouched and zeroing ``out_grad_b[t]``) without affecting healthy sibling slots.
+    """
+    if jax_mod is None:
+        import jax as jax_mod
+    if jnp_mod is None:
+        import jax.numpy as jnp_mod
+    tx = get_optax_transform(optimizer, optax_mod=optax_mod, **opt_kwargs)
+    norm_flag = bool(norm_seq_grad)
+    padded_flag = bool(padded)
+
+    def _single_slot_update(state_t, grad_t, params_t, lr, active_t, loss_t, binder_seq_mask_t=None):
+        loss_finite_t = jnp_mod.isfinite(jnp_mod.asarray(loss_t, dtype=jnp_mod.float32))
+        active_flag = jnp_mod.asarray(active_t, dtype=jnp_mod.bool_)
+        grad_d = dict(grad_t) if isinstance(grad_t, dict) else grad_t
+        params_d = dict(params_t) if isinstance(params_t, dict) else params_t
+        seq_shape = None
+        valid_3d = None
+
+        if isinstance(grad_d, dict) and "seq" in grad_d:
+            g_seq = jnp_mod.asarray(grad_d["seq"], dtype=jnp_mod.float32)
+            seq_shape = g_seq.shape
+            if padded_flag and binder_seq_mask_t is not None:
+                valid_3d = (jnp_mod.asarray(binder_seq_mask_t) > 0)[None, :, None]
+                g_seq = jnp_mod.where(valid_3d, g_seq, jnp_mod.zeros_like(g_seq))
+            grad_d["seq"] = g_seq
+        if isinstance(params_d, dict) and "seq" in params_d:
+            p_seq = jnp_mod.asarray(params_d["seq"], dtype=jnp_mod.float32)
+            if seq_shape is None:
+                seq_shape = p_seq.shape
+            if padded_flag and binder_seq_mask_t is not None:
+                if valid_3d is None:
+                    valid_3d = (jnp_mod.asarray(binder_seq_mask_t) > 0)[None, :, None]
+                p_seq = jnp_mod.where(valid_3d, p_seq, jnp_mod.zeros_like(p_seq))
+            params_d["seq"] = p_seq
+
+        grad_checks = [
+            jnp_mod.all(jnp_mod.isfinite(leaf))
+            for leaf in jax_mod.tree_util.tree_leaves(grad_d)
+            if hasattr(leaf, "dtype") and jnp_mod.issubdtype(leaf.dtype, jnp_mod.inexact)
+        ]
+        grad_finite_t = (
+            jnp_mod.all(jnp_mod.stack(grad_checks)) if grad_checks else jnp_mod.asarray(True)
+        )
+        safe_flag = active_flag & loss_finite_t & grad_finite_t
+        safe_grad = jax_mod.tree_util.tree_map(
+            lambda g: jnp_mod.where(safe_flag, g, jnp_mod.zeros_like(g)),
+            grad_d,
+        )
+        if norm_flag and isinstance(safe_grad, dict) and "seq" in safe_grad:
+            if padded_flag and binder_seq_mask_t is not None:
+                safe_grad["seq"] = _masked_norm_seq_grad_array(
+                    safe_grad["seq"], binder_seq_mask_t, jnp_mod
+                )
+            else:
+                safe_grad["seq"] = _norm_seq_grad_array(safe_grad["seq"], jnp_mod)
+
+        def _mask_state_leaf(leaf):
+            if valid_3d is not None and seq_shape is not None and getattr(leaf, "shape", None) == seq_shape:
+                return jnp_mod.where(valid_3d, leaf, jnp_mod.zeros_like(leaf))
+            return leaf
+
+        clean_state = jax_mod.tree_util.tree_map(_mask_state_leaf, state_t)
+        updates, cand_state = tx.update(safe_grad, clean_state, params_d)
+        cand_out_grad = jax_mod.tree_util.tree_map(lambda x: -x, updates)
+        if valid_3d is not None and seq_shape is not None:
+            cand_state = jax_mod.tree_util.tree_map(_mask_state_leaf, cand_state)
+            if isinstance(cand_out_grad, dict) and "seq" in cand_out_grad:
+                cand_out_grad = dict(cand_out_grad)
+                cand_out_grad["seq"] = jnp_mod.where(
+                    valid_3d, cand_out_grad["seq"], jnp_mod.zeros_like(cand_out_grad["seq"])
+                )
+        lr_f32 = jnp_mod.asarray(lr, dtype=jnp_mod.float32)
+        cand_params = jax_mod.tree_util.tree_map(
+            lambda x, g: x - lr_f32 * g, params_d, cand_out_grad
+        )
+        if valid_3d is not None and seq_shape is not None and isinstance(cand_params, dict) and "seq" in cand_params:
+            cand_params = dict(cand_params)
+            cand_params["seq"] = jnp_mod.where(
+                valid_3d, cand_params["seq"], jnp_mod.zeros_like(cand_params["seq"])
+            )
+
+        param_checks = [
+            jnp_mod.all(jnp_mod.isfinite(leaf))
+            for leaf in jax_mod.tree_util.tree_leaves(cand_params)
+            if hasattr(leaf, "dtype") and jnp_mod.issubdtype(leaf.dtype, jnp_mod.inexact)
+        ]
+        state_checks = [
+            jnp_mod.all(jnp_mod.isfinite(leaf))
+            for leaf in jax_mod.tree_util.tree_leaves(cand_state)
+            if hasattr(leaf, "dtype") and jnp_mod.issubdtype(leaf.dtype, jnp_mod.inexact)
+        ]
+        all_upd_checks = param_checks + state_checks
+        update_finite_t = (
+            jnp_mod.all(jnp_mod.stack(all_upd_checks)) if all_upd_checks else jnp_mod.asarray(True)
+        )
+        slot_valid_t = safe_flag & update_finite_t
+
+        new_params = jax_mod.tree_util.tree_map(
+            lambda n, o: jnp_mod.where(slot_valid_t, n, o),
+            cand_params,
+            params_t,
+        )
+        new_state = jax_mod.tree_util.tree_map(
+            lambda n, o: jnp_mod.where(slot_valid_t, n, o),
+            cand_state,
+            state_t,
+        )
+        out_grad = jax_mod.tree_util.tree_map(
+            lambda g: jnp_mod.where(slot_valid_t, g, jnp_mod.zeros_like(g)),
+            cand_out_grad,
+        )
+        return new_state, out_grad, new_params, slot_valid_t, grad_finite_t
+
+    if padded_flag:
+        vmapped = jax_mod.jit(
+            jax_mod.vmap(_single_slot_update, in_axes=(0, 0, 0, None, 0, 0, 0))
+        )
+    else:
+        vmapped = jax_mod.jit(
+            jax_mod.vmap(
+                lambda st, gr, pr, lr, act, ls: _single_slot_update(st, gr, pr, lr, act, ls, None),
+                in_axes=(0, 0, 0, None, 0, 0),
+            )
+        )
+    return tx, vmapped
 
 
 def _build_single_lazy_aux_and_log(
@@ -995,6 +1269,7 @@ def _build_single_lazy_aux_and_log(
     cdu,
     to_float_fn,
     override_grad=None,
+    step_valid=None,
 ) -> _LazyHostAuxDict:
     """Wrap single-model device ``raw_aux`` in ``_LazyHostAuxDict`` with ONE batched scalar D2H."""
     from . import af2_padding
@@ -1011,7 +1286,9 @@ def _build_single_lazy_aux_and_log(
             override_grad = af2_padding.crop_seq_tree(override_grad, real_b)
     new_aux = _LazyHostAuxDict.from_device_tree(raw_aux, expand_dims=False, np_mod=np_mod)
 
-    fetched = _batch_fetch_log_scalars(raw_aux, jax_mod, np_mod)
+    fetched = _batch_fetch_log_scalars(raw_aux, jax_mod, np_mod, step_valid=step_valid)
+    if "_fbc_step_valid" in fetched:
+        new_aux._fbc_step_valid = bool(fetched["_fbc_step_valid"])
     if "losses" in raw_aux:
         if "losses" in fetched and isinstance(raw_aux["losses"], dict) and len(fetched["losses"]) == len(raw_aux["losses"]):
             new_aux["losses"] = fetched["losses"]
@@ -1060,7 +1337,15 @@ def _build_single_lazy_aux_and_log(
     return new_aux
 
 
-def _finalize_pipelined_step(model, pending: dict, cdu, to_float_fn, *, set_as_current: bool = False) -> _LazyHostAuxDict:
+def _finalize_pipelined_step(
+    model,
+    pending: dict,
+    cdu,
+    to_float_fn,
+    *,
+    set_as_current: bool = False,
+    return_status: bool = False,
+):
     """Drain one previously dispatched GPU step on host while the next step executes on GPU."""
     step_aux = _build_single_lazy_aux_and_log(
         model,
@@ -1070,10 +1355,17 @@ def _finalize_pipelined_step(model, pending: dict, cdu, to_float_fn, *, set_as_c
         cdu=cdu,
         to_float_fn=to_float_fn,
         override_grad=pending["new_grad"],
+        step_valid=pending.get("step_valid"),
     )
-    if set_as_current:
-        model.aux = step_aux
-        model._fbc_last_lazy_aux_ref = weakref.ref(step_aux)
+    step_ok = bool(getattr(step_aux, "_fbc_step_valid", True))
+    if not step_ok:
+        return (step_aux, False) if return_status else step_aux
+    # Always publish the latest valid step as current `model.aux` so any subsequent
+    # rejected step leaves `model.aux` at the most recent valid iteration rather than
+    # a stale earlier stage or rejected aux.
+    del set_as_current
+    model.aux = step_aux
+    model._fbc_last_lazy_aux_ref = weakref.ref(step_aux)
     recorded_log_len = len(model._tmp["log"])
     try:
         model._save_results(
@@ -1087,7 +1379,44 @@ def _finalize_pipelined_step(model, pending: dict, cdu, to_float_fn, *, set_as_c
         # `_tmp["best"]`, and `_params` stay strictly synchronized.
         if len(model._tmp["log"]) > recorded_log_len:
             model._k += 1
-    return step_aux
+    return (step_aux, True) if return_status else step_aux
+
+
+def _rollback_pipelined_step(model, pipe: dict | None, pending: dict) -> None:
+    """Warn once and restore ``(_params, _state, prev)`` to pre-step snapshot on non-finite update."""
+    if pipe is None or not pipe.get("warned_nonfinite", False):
+        if pipe is not None:
+            pipe["warned_nonfinite"] = True
+        warnings.warn(
+            "Design step produced non-finite gradient or optimizer state; "
+            "freezing parameters/optimizer state and rolling back speculative pipeline step.",
+            RuntimeWarning,
+        )
+    if pending.get("pre_params") is not None:
+        model._params = dict(pending["pre_params"])
+    if "pre_state" in pending:
+        model._state = pending["pre_state"]
+    if pending.get("pre_prev") is not None and isinstance(getattr(model, "_inputs", None), dict):
+        pre_prev = pending["pre_prev"]
+        model._inputs["prev"] = dict(pre_prev) if isinstance(pre_prev, dict) else pre_prev
+    model._fbc_last_step_valid = False
+
+
+def _drain_pending_step(model, pipe: dict | None, pending: dict, cdu, to_float_fn, *, set_as_current: bool):
+    """Finalize one pending async step and roll back cleanly if ``step_valid`` is False."""
+    step_aux, step_ok = _finalize_pipelined_step(
+        model,
+        pending,
+        cdu,
+        to_float_fn,
+        set_as_current=set_as_current,
+        return_status=True,
+    )
+    if not step_ok:
+        _rollback_pipelined_step(model, pipe, pending)
+    else:
+        model._fbc_last_step_valid = True
+    return step_aux, step_ok
 
 
 def install_design_loop_hooks(cdu_mod=None) -> bool:
@@ -1249,7 +1578,11 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                         and id(prev_aux) == getattr(self, "_fbc_internal_best_id", None)
                         and sys.getrefcount(prev_aux) <= 3
                     )
-                    if not (is_only_internal_best and not _should_keep_heavy_aux(self)):
+                    is_only_sync_rollback = (
+                        id(prev_aux) == getattr(self, "_fbc_sync_rollback_aux_id", None)
+                        and sys.getrefcount(prev_aux) <= 3
+                    )
+                    if not ((is_only_internal_best or is_only_sync_rollback) and not _should_keep_heavy_aux(self)):
                         prev_aux._materialize_heavy_keys()
 
             for fn in post_cbs:
@@ -1439,6 +1772,10 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                 if len(model_nums) == 1:
                     is_last = pipe["remaining"] <= 1
                     pipe["remaining"] -= 1
+                    guard_on = finite_grad_guard_enabled()
+                    pre_prev_raw = self._inputs.get("prev") if isinstance(getattr(self, "_inputs", None), dict) else None
+                    pre_prev = dict(pre_prev_raw) if isinstance(pre_prev_raw, dict) else pre_prev_raw
+                    pre_state = self._state
 
                     raw_aux = dict(
                         self._recycle(
@@ -1456,6 +1793,7 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                             jnp_mod.asarray(self._params["seq"], dtype=jnp_mod.float32),
                             dev,
                         )
+                    pre_params = dict(self._params)
                     lr = float(self.opt["learning_rate"]) * float(lr_scale)
                     from . import af2_padding
 
@@ -1463,9 +1801,10 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                         padded_step = get_jitted_padded_opt_step(
                             opt_name,
                             norm_seq_grad=bool(self.opt["norm_seq_grad"]),
+                            return_valid=guard_on,
                             cdu_mod=cdu,
                         )
-                        self._state, new_grad, self._params = padded_step(
+                        step_out = padded_step(
                             self._state,
                             raw_aux["grad"],
                             self._params,
@@ -1476,14 +1815,20 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                         fused_step = get_jitted_opt_step(
                             opt_name,
                             norm_seq_grad=bool(self.opt["norm_seq_grad"]),
+                            return_valid=guard_on,
                             cdu_mod=cdu,
                         )
-                        self._state, new_grad, self._params = fused_step(
+                        step_out = fused_step(
                             self._state,
                             raw_aux["grad"],
                             self._params,
                             cdu.np.float32(lr),
                         )
+                    if len(step_out) == 4:
+                        self._state, new_grad, self._params, step_valid = step_out
+                    else:
+                        self._state, new_grad, self._params = step_out
+                        step_valid = None
                     # Drop step i's unread heavy device tensors immediately on non-final steps
                     if (not is_last) and (not _should_keep_heavy_aux(self)):
                         for hk in HEAVY_UNREAD_AUX_KEYS:
@@ -1500,34 +1845,61 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                         },
                         "save_best": save_best,
                         "verbose": verbose,
+                        "step_valid": step_valid,
+                        "pre_params": pre_params,
+                        "pre_state": pre_state,
+                        "pre_prev": pre_prev,
                     }
                     prev_pending = pipe["pending"]
                     pipe["pending"] = cur_pending
                     if prev_pending is not None:
-                        _finalize_pipelined_step(self, prev_pending, cdu, to_float, set_as_current=False)
+                        prev_aux, prev_ok = _drain_pending_step(
+                            self, pipe, prev_pending, cdu, to_float, set_as_current=False
+                        )
+                        if not prev_ok:
+                            # Step k-1 had a non-finite update: speculative step k has been rolled back.
+                            pipe["pending"] = None
+                            return
                     if is_last:
                         pipe["pending"] = None
-                        _finalize_pipelined_step(self, cur_pending, cdu, to_float, set_as_current=True)
+                        _drain_pending_step(self, pipe, cur_pending, cdu, to_float, set_as_current=True)
                     return
 
                 # Multi-model fallback mid-pipeline: flush pending first, then run sync step
                 if pipe["pending"] is not None:
-                    _finalize_pipelined_step(self, pipe["pending"], cdu, to_float, set_as_current=True)
+                    _drain_pending_step(self, pipe, pipe["pending"], cdu, to_float, set_as_current=True)
                     pipe["pending"] = None
                 pipe["remaining"] = max(0, pipe["remaining"] - 1)
 
             # Standard synchronous step (also pipelines `fused_step` ahead of host scalar D2H
             # when no post-design callbacks inspect `self.aux` during `run()`).
-            self.run(
-                num_recycles=num_recycles,
-                num_models=num_models,
-                sample_models=sample_models,
-                models=models,
-                backprop=backprop,
-                callback=callback,
+            guard_on = finite_grad_guard_enabled()
+            pre_prev_sync = None
+            pre_aux_sync = None
+            pre_lazy_ref_sync = None
+            if guard_on:
+                cur_prev = self._inputs.get("prev") if isinstance(getattr(self, "_inputs", None), dict) else None
+                pre_prev_sync = dict(cur_prev) if isinstance(cur_prev, dict) else cur_prev
+                pre_aux_sync = getattr(self, "aux", None)
+                pre_lazy_ref_sync = getattr(self, "_fbc_last_lazy_aux_ref", None)
+            prev_rb_id = getattr(self, "_fbc_sync_rollback_aux_id", None)
+            self._fbc_sync_rollback_aux_id = (
+                id(pre_aux_sync) if isinstance(pre_aux_sync, _LazyHostAuxDict) else None
             )
+            try:
+                self.run(
+                    num_recycles=num_recycles,
+                    num_models=num_models,
+                    sample_models=sample_models,
+                    models=models,
+                    backprop=backprop,
+                    callback=callback,
+                )
+            finally:
+                self._fbc_sync_rollback_aux_id = prev_rb_id
 
             lr = float(self.opt["learning_rate"]) * float(lr_scale)
+            step_valid = None
             from . import af2_padding
 
             is_pad_design = af2_padding.is_padded_design_model(self)
@@ -1572,15 +1944,22 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                     padded_step = get_jitted_padded_opt_step(
                         opt_name,
                         norm_seq_grad=bool(self.opt["norm_seq_grad"]),
+                        return_valid=guard_on,
                         cdu_mod=cdu,
                     )
-                    self._state, new_grad, self._params = padded_step(
+                    step_out = padded_step(
                         self._state,
                         grad_in,
                         self._params,
                         cdu.np.float32(lr),
                         b_seq_mask,
                     )
+                    if len(step_out) == 4:
+                        self._state, new_grad, self._params, step_valid = step_out
+                    else:
+                        self._state, new_grad, self._params = step_out
+                        step_valid = None
+                    self._fbc_last_step_valid = step_valid
                     cropped_grad = af2_padding.crop_seq_tree(new_grad, real_b)
                     if isinstance(self.aux, _LazyHostAuxDict):
                         self.aux._set_deferred_value("grad", cropped_grad)
@@ -1597,9 +1976,13 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                             jnp_mod.zeros_like(grad_work["seq"], dtype=jnp_mod.float32),
                         )
                         seq_shape = g_seq.shape
-                        if self.opt["norm_seq_grad"]:
-                            g_seq = get_jitted_padded_norm_seq_grad(cdu)(g_seq, b_seq_mask)
                         grad_work["seq"] = g_seq
+                    if guard_on:
+                        grad_finite = _tree_all_isfinite(grad_work, jax_mod, jnp_mod)
+                        grad_work = _zero_tree_if_invalid(grad_finite, grad_work, jax_mod, jnp_mod)
+                    if isinstance(grad_work, dict) and "seq" in grad_work and self.opt["norm_seq_grad"]:
+                        grad_work = dict(grad_work)
+                        grad_work["seq"] = get_jitted_padded_norm_seq_grad(cdu)(grad_work["seq"], b_seq_mask)
                     if seq_shape is not None:
                         self._state = jax_mod.tree_util.tree_map(
                             lambda leaf: jnp_mod.where(valid_3d, leaf, jnp_mod.zeros_like(leaf))
@@ -1612,26 +1995,39 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                             jnp_mod.asarray(self._params["seq"], dtype=jnp_mod.float32),
                             jnp_mod.zeros_like(self._params["seq"], dtype=jnp_mod.float32),
                         )
-                    self._state, upd_grad = self._optimizer(self._state, grad_work, self._params)
+                    old_state = self._state
+                    old_params = dict(self._params) if isinstance(self._params, dict) else self._params
+                    cand_state, upd_grad = self._optimizer(old_state, grad_work, old_params)
                     if seq_shape is not None:
-                        self._state = jax_mod.tree_util.tree_map(
+                        cand_state = jax_mod.tree_util.tree_map(
                             lambda leaf: jnp_mod.where(valid_3d, leaf, jnp_mod.zeros_like(leaf))
                             if getattr(leaf, "shape", None) == seq_shape
                             else leaf,
-                            self._state,
+                            cand_state,
                         )
                         if isinstance(upd_grad, dict) and "seq" in upd_grad:
                             upd_grad = dict(upd_grad)
                             upd_grad["seq"] = jnp_mod.where(
                                 valid_3d, upd_grad["seq"], jnp_mod.zeros_like(upd_grad["seq"])
                             )
-                    self._params = jax_mod.tree_util.tree_map(
-                        lambda x, g: x - lr * g, self._params, upd_grad
+                    cand_params = jax_mod.tree_util.tree_map(
+                        lambda x, g: x - lr * g, old_params, upd_grad
                     )
-                    if seq_shape is not None and isinstance(self._params, dict) and "seq" in self._params:
-                        self._params["seq"] = jnp_mod.where(
-                            valid_3d, self._params["seq"], jnp_mod.zeros_like(self._params["seq"])
+                    if seq_shape is not None and isinstance(cand_params, dict) and "seq" in cand_params:
+                        cand_params = dict(cand_params)
+                        cand_params["seq"] = jnp_mod.where(
+                            valid_3d, cand_params["seq"], jnp_mod.zeros_like(cand_params["seq"])
                         )
+                    if guard_on:
+                        post_finite = _tree_all_isfinite((cand_params, cand_state, upd_grad), jax_mod, jnp_mod)
+                        step_valid = grad_finite & post_finite
+                        self._state = _select_tree_if_valid(step_valid, cand_state, old_state, jax_mod, jnp_mod)
+                        self._params = _select_tree_if_valid(step_valid, cand_params, old_params, jax_mod, jnp_mod)
+                        upd_grad = _zero_tree_if_invalid(step_valid, upd_grad, jax_mod, jnp_mod)
+                        self._fbc_last_step_valid = step_valid
+                    else:
+                        self._state, self._params = cand_state, cand_params
+                        self._fbc_last_step_valid = None
                     self.aux["grad"] = af2_padding.crop_seq_tree(upd_grad, real_b)
             elif can_fused:
                 dev = jax_mod.devices()[0]
@@ -1651,27 +2047,70 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                 fused_step = get_jitted_opt_step(
                     opt_name,
                     norm_seq_grad=bool(self.opt["norm_seq_grad"]),
+                    return_valid=guard_on,
                     cdu_mod=cdu,
                 )
-                self._state, new_grad, self._params = fused_step(
+                step_out = fused_step(
                     self._state,
                     grad_in,
                     self._params,
                     cdu.np.float32(lr),
                 )
+                if len(step_out) == 4:
+                    self._state, new_grad, self._params, step_valid = step_out
+                else:
+                    self._state, new_grad, self._params = step_out
+                    step_valid = None
+                self._fbc_last_step_valid = step_valid
                 if isinstance(self.aux, _LazyHostAuxDict):
                     self.aux._set_deferred_value("grad", new_grad)
                 else:
                     self.aux["grad"] = new_grad
             else:
-                if self.opt["norm_seq_grad"]:
-                    self._norm_seq_grad()
-                self._state, self.aux["grad"] = self._optimizer(
-                    self._state, self.aux["grad"], self._params
+                if guard_on:
+                    raw_grad = self.aux["grad"]
+                    grad_finite = _tree_all_isfinite(raw_grad, jax_mod, jnp_mod)
+                    safe_grad = _zero_tree_if_invalid(grad_finite, raw_grad, jax_mod, jnp_mod)
+                    self.aux["grad"] = safe_grad
+                    if self.opt["norm_seq_grad"]:
+                        self._norm_seq_grad()
+                    old_state = self._state
+                    old_params = dict(self._params) if isinstance(self._params, dict) else self._params
+                    cand_state, upd_grad = self._optimizer(old_state, self.aux["grad"], old_params)
+                    cand_params = jax_mod.tree_util.tree_map(
+                        lambda x, g: x - lr * g, old_params, upd_grad
+                    )
+                    post_finite = _tree_all_isfinite((cand_params, cand_state, upd_grad), jax_mod, jnp_mod)
+                    step_valid = grad_finite & post_finite
+                    self._state = _select_tree_if_valid(step_valid, cand_state, old_state, jax_mod, jnp_mod)
+                    self._params = _select_tree_if_valid(step_valid, cand_params, old_params, jax_mod, jnp_mod)
+                    self.aux["grad"] = _zero_tree_if_invalid(step_valid, upd_grad, jax_mod, jnp_mod)
+                    self._fbc_last_step_valid = step_valid
+                else:
+                    if self.opt["norm_seq_grad"]:
+                        self._norm_seq_grad()
+                    self._state, self.aux["grad"] = self._optimizer(
+                        self._state, self.aux["grad"], self._params
+                    )
+                    self._params = jax_mod.tree_util.tree_map(
+                        lambda x, g: x - lr * g, self._params, self.aux["grad"]
+                    )
+                    self._fbc_last_step_valid = None
+
+            if guard_on and step_valid is not None and not bool(step_valid):
+                if pre_prev_sync is not None and isinstance(getattr(self, "_inputs", None), dict):
+                    self._inputs["prev"] = dict(pre_prev_sync) if isinstance(pre_prev_sync, dict) else pre_prev_sync
+                self.aux = pre_aux_sync
+                self._fbc_last_lazy_aux_ref = pre_lazy_ref_sync
+                self._fbc_last_step_valid = False
+                warnings.warn(
+                    "Design step produced non-finite gradient or optimizer state; "
+                    "freezing parameters/optimizer state and skipping invalid step publication.",
+                    RuntimeWarning,
                 )
-                self._params = jax_mod.tree_util.tree_map(
-                    lambda x, g: x - lr * g, self._params, self.aux["grad"]
-                )
+                return
+            pre_aux_sync = None
+            pre_prev_sync = None
 
             recorded_log_len = len(self._tmp["log"])
             try:
@@ -1743,7 +2182,11 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
             )
 
             prev_pipe = getattr(self, "_fbc_pipeline", None)
-            pipe = {"active": can_pipeline, "pending": None, "remaining": int(iters)} if can_pipeline else None
+            pipe = (
+                {"active": can_pipeline, "pending": None, "remaining": int(iters), "warned_nonfinite": False}
+                if can_pipeline
+                else None
+            )
             if can_pipeline and isinstance(getattr(self, "aux", None), _LazyHostAuxDict):
                 if (
                     _should_keep_heavy_aux(self)
@@ -1788,8 +2231,8 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                         )
                         if ee_hook.wants_checkpoint(next_step):
                             if pipe is not None and pipe["pending"] is not None:
-                                _finalize_pipelined_step(
-                                    self, pipe["pending"], cdu, to_float, set_as_current=True
+                                _drain_pending_step(
+                                    self, pipe, pipe["pending"], cdu, to_float, set_as_current=True
                                 )
                                 pipe["pending"] = None
                             ee_hook.check_step(self, len(self._tmp.get("log", ())))
@@ -1802,15 +2245,15 @@ def install_design_loop_hooks(cdu_mod=None) -> bool:
                         pending_step = pipe["pending"]
                         pipe["pending"] = None
                         if not failed:
-                            _finalize_pipelined_step(
-                                self, pending_step, cdu, to_float, set_as_current=True
+                            _drain_pending_step(
+                                self, pipe, pending_step, cdu, to_float, set_as_current=True
                             )
                         else:
                             # Reconcile any already-dispatched prior step whose optimizer update
                             # already advanced self._params, without masking the active exception.
                             try:
-                                _finalize_pipelined_step(
-                                    self, pending_step, cdu, to_float, set_as_current=True
+                                _drain_pending_step(
+                                    self, pipe, pending_step, cdu, to_float, set_as_current=True
                                 )
                             except Exception:
                                 pass

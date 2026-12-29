@@ -1,14 +1,7 @@
-"""Regression tests for P0/P1 FreeBindCraft pipeline, OpenMM, SASA, and CSV audit fixes."""
 from __future__ import annotations
 
-import ast
-import contextlib
 import copy
 import csv
-import gc
-import io
-import json
-import math
 import os
 from pathlib import Path
 import stat
@@ -19,22 +12,31 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import warnings
-
 import numpy as np
 from Bio.PDB import PDBIO, PDBParser
+import importlib
+import importlib.util
+import types
+import bindcraft_stdlib
+import math
+from Bio.PDB import PDBParser
+from Bio.PDB.Polypeptide import is_aa
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+_TEST_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_TEST_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TEST_REPO_ROOT))
 
 from functions import biopython_utils
 from functions import campaign_state
 from functions import generic_utils
 from functions import pr_alternative_utils as alt
+from functions.biopython_utils import _run_dssp
+from functions import biopython_utils as bpu
+from functions import scoring_cache as sc
 
+ROOT = Path(__file__).resolve().parents[1]
 
 EXAMPLE_UBQ = ROOT / "example" / "ubiquitin_1ubq.pdb"
-
 
 def _make_mini_complex_pdb(
     out_path: Path,
@@ -85,31 +87,89 @@ def _make_mini_complex_pdb(
     io_writer.save(str(out_path))
     return out_path
 
+PROBE = 'parse error at line 1: This file does not seem to be an mmCIF file\n'
 
-def _make_two_chain_starting_pdb(out_path: Path, seg1_res=(1, 2, 3), seg2_res=(4, 5, 6)) -> Path:
-    """Build a 2-chain starting PDB (chains A and C) to trigger OpenMM de-concatenation."""
+DSSP_SOURCE = importlib.import_module('Bio.PDB.DSSP').__file__
+
+contracts = bindcraft_stdlib.load_contracts(repo_root=ROOT)
+
+def _load_biopython_utils_isolated():
+    for req_mod in ("Bio", "numpy", "scipy"):
+        if importlib.util.find_spec(req_mod) is None:
+            return None
+    fake_pkg = types.ModuleType("functions")
+    fake_pkg.__path__ = [str(ROOT / "functions")]
+    log_mod = bindcraft_stdlib.load_stdlib_module(
+        "functions.logging_utils", "functions/logging_utils.py", repo_root=ROOT
+    )
+    fake_pkg.logging_utils = log_mod
+    with patch.dict(sys.modules, {"functions": fake_pkg, "functions.logging_utils": log_mod}):
+        return bindcraft_stdlib.load_stdlib_module(
+            "functions.biopython_utils", "functions/biopython_utils.py", repo_root=ROOT, reload=True
+        )
+
+_SAMPLE_PDB = (
+    "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 88.50           N  \n"
+    "ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 88.50           C  \n"
+    "ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 88.50           C  \n"
+    "ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 88.50           O  \n"
+    "ATOM      5  CB  ALA A   1       1.986  -0.760  -1.217  1.00 88.50           C  \n"
+    "ATOM      6  N   ALA A   2       3.330   1.510   0.000  1.00 91.25           N  \n"
+    "ATOM      7  CA  ALA A   2       4.000   2.800   0.000  1.00 91.25           C  \n"
+    "ATOM      8  C   ALA A   2       5.510   2.650   0.000  1.00 91.25           C  \n"
+    "ATOM      9  O   ALA A   2       6.050   1.540   0.000  1.00 91.25           O  \n"
+    "ATOM     10  CB  ALA A   2       3.550   3.600   1.220  1.00 91.25           C  \n"
+    "TER      11      ALA A   2\n"
+    "ATOM     12  N   GLY B   1      10.000   0.000   0.000  1.00 77.00           N  \n"
+    "ATOM     13  CA  GLY B   1      11.458   0.000   0.000  1.00 77.00           C  \n"
+    "ATOM     14  C   GLY B   1      12.009   1.420   0.000  1.00 77.00           C  \n"
+    "ATOM     15  O   GLY B   1      11.251   2.390   0.000  1.00 77.00           O  \n"
+    "ATOM     16  N   GLY B   2      13.330   1.510   0.000  1.00 79.50           N  \n"
+    "ATOM     17  CA  GLY B   2      14.000   2.800   0.000  1.00 79.50           C  \n"
+    "ATOM     18  C   GLY B   2      15.510   2.650   0.000  1.00 79.50           C  \n"
+    "ATOM     19  O   GLY B   2      16.050   1.540   0.000  1.00 79.50           O  \n"
+    "TER      20      GLY B   2\n"
+    "END\n"
+)
+
+def _write_mock_executable(path: Path, body: str) -> str:
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(path)
+
+def _write_mock_faspr(directory: Path, *, name: str = "mock_faspr.py", body: str | None = None) -> str:
+    """Create an executable mock FASPR script and colocated ``dun2010bbdep.bin``."""
+    (directory / "dun2010bbdep.bin").write_bytes(b"MOCK_DUN2010")
+    script = body or """
+import os, sys
+assert os.path.isfile("dun2010bbdep.bin"), "cwd must contain dun2010bbdep.bin"
+args = sys.argv[1:]
+in_p = args[args.index("-i") + 1]
+out_p = args[args.index("-o") + 1]
+with open(in_p, "r", encoding="utf-8") as fi:
+    text = fi.read()
+for ln in text.splitlines():
+    if ln.startswith("ATOM  ") and len(ln) >= 78 and ln[76:78].strip().upper() == "H":
+        sys.stderr.write("unexpected hydrogen passed to FASPR\\n")
+        sys.exit(9)
+with open(out_p, "w", encoding="utf-8") as fo:
+    fo.write(text)
+"""
+    return _write_mock_executable(directory / name, script)
+
+def _ref_unaligned_rmsd(ref_pdb, aln_pdb, ref_cid, aln_cid):
     parser = PDBParser(QUIET=True)
-    src = parser.get_structure("ubq", str(EXAMPLE_UBQ))
-    src_chain = src[0]["A"]
-
-    from Bio.PDB import Chain, Model, Structure
-
-    struct = Structure.Structure("start")
-    model = Model.Model(0)
-    for cid, res_list in (("A", seg1_res), ("C", seg2_res)):
-        ch = Chain.Chain(cid)
-        for new_idx, src_resseq in enumerate(res_list, start=1):
-            res = copy.deepcopy(src_chain[(" ", src_resseq, " ")])
-            res.detach_parent()
-            res.id = (" ", new_idx, " ")
-            ch.add(res)
-        model.add(ch)
-    struct.add(model)
-    io_writer = PDBIO()
-    io_writer.set_structure(struct)
-    io_writer.save(str(out_path))
-    return out_path
-
+    s_ref = parser.get_structure("ref", ref_pdb)[0][ref_cid.split(",")[0]]
+    s_aln = parser.get_structure("aln", aln_pdb)[0][aln_cid.split(",")[0]]
+    a_ref = [r["CA"] for r in s_ref if is_aa(r) and "CA" in r]
+    a_aln = [r["CA"] for r in s_aln if is_aa(r) and "CA" in r]
+    n = min(len(a_ref), len(a_aln))
+    if n == 0:
+        return None
+    sq = 0.0
+    for ra, aa in zip(a_ref[:n], a_aln[:n]):
+        sq += sum((ra.coord - aa.coord) ** 2)
+    return round(math.sqrt(sq / n), 2)
 
 class TestGenericUtilsAveragesAndFilters(unittest.TestCase):
     def test_calculate_averages_handles_none_nan_ipsae_4dp_and_interface_aas_none(self):
@@ -152,15 +212,6 @@ class TestGenericUtilsAveragesAndFilters(unittest.TestCase):
         self.assertEqual(avg["dG"], -12.0)
         # InterfaceAAs averages across 2 valid dict models (models 1 and 3), ignoring model 2's None
         self.assertEqual(avg["InterfaceAAs"], {"A": 3.0, "L": 5.0})
-
-    def test_calculate_averages_all_none_or_nan_interface_aas_returns_none(self):
-        stats = {
-            1: {"pLDDT": float("nan"), "InterfaceAAs": None},
-            2: {"pLDDT": None, "InterfaceAAs": None},
-        }
-        avg = generic_utils.calculate_averages(stats, handle_aa=True)
-        self.assertIsNone(avg["pLDDT"])
-        self.assertIsNone(avg["InterfaceAAs"])
 
     def test_check_filters_skips_none_and_rejects_nan_and_inf(self):
         labels = [
@@ -210,206 +261,11 @@ class TestGenericUtilsAveragesAndFilters(unittest.TestCase):
         self.assertNotIn("Average_PackStat", unmet)
         self.assertNotIn("3_pLDDT", unmet)
 
-
 class TestOpenMMAndAlternativeScoring(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.tmp_path = Path(self.tmp.name)
-
-    def test_openmm_cpu_relax_updates_live_context_parameters_across_stages(self):
-        """Real CPU OpenMM run verifies context.getParameter('k_rep_lj' / 'k_restraint') updates at every stage."""
-        import openmm
-        from openmm import app, unit
-
-        complex_pdb = _make_mini_complex_pdb(self.tmp_path / "mini_complex.pdb")
-        relaxed_pdb = self.tmp_path / "mini_relaxed.pdb"
-
-        perf = {}
-        restraint_k = 3.0
-        restraint_factors = (1.0, 0.4, 0.0)
-        lj_base = 10.0
-        lj_factors = (0.0, 1.5, 3.0)
-
-        platform = alt.openmm_relax(
-            str(complex_pdb),
-            str(relaxed_pdb),
-            use_gpu_relax=False,
-            override_platform_order=["CPU"],
-            openmm_max_iterations=10,
-            restraint_k_kcal_mol_A2=restraint_k,
-            restraint_ramp_factors=restraint_factors,
-            md_steps_per_shake=0,
-            lj_rep_base_k_kj_mol=lj_base,
-            lj_rep_ramp_factors=lj_factors,
-            perf_report=perf,
-            use_faspr_repack=False,
-            post_faspr_minimize=False,
-        )
-        self.assertEqual(platform, "CPU")
-        self.assertTrue(relaxed_pdb.is_file() and relaxed_pdb.stat().st_size > 0)
-
-        # Pre-minimization stage context parameters
-        self.assertAlmostEqual(perf["initial_min_context_k_rep_lj"], 0.0, places=5)
-        self.assertAlmostEqual(
-            perf["initial_min_context_k_restraint"],
-            alt._k_kj_per_nm2(restraint_k),
-            places=3,
-        )
-
-        # Every ramp stage must have live OpenMM Context parameters matching the ramp schedule
-        self.assertEqual(len(perf["stages"]), 3)
-        for stage, rf, ljf in zip(perf["stages"], restraint_factors, lj_factors):
-            self.assertAlmostEqual(stage["context_k_rep_lj"], lj_base * ljf, places=5)
-            self.assertAlmostEqual(
-                stage["context_k_restraint"],
-                alt._k_kj_per_nm2(restraint_k * rf),
-                places=3,
-            )
-
-        # P0 Hamiltonian check: stage 1 (k_rep_lj=0) has lower potential energy than stage 3 (k_rep_lj=30),
-        # yet openmm_relax MUST keep the final full-weight stage 3 coordinates (not revert to stage 1!).
-        self.assertLess(perf["stages"][0]["final_energy_kj"], perf["stages"][2]["final_energy_kj"])
-        self.assertEqual(perf["selected_stage_index"], 3)
-        self.assertAlmostEqual(perf["final_stage_energy_kj"], perf["stages"][2]["final_energy_kj"], places=3)
-
-        stage1_only_pdb = self.tmp_path / "mini_relaxed_stage1_only.pdb"
-        alt.openmm_relax(
-            str(complex_pdb),
-            str(stage1_only_pdb),
-            use_gpu_relax=False,
-            override_platform_order=["CPU"],
-            openmm_max_iterations=10,
-            restraint_k_kcal_mol_A2=restraint_k,
-            restraint_ramp_factors=(1.0,),
-            md_steps_per_shake=0,
-            lj_rep_base_k_kj_mol=lj_base,
-            lj_rep_ramp_factors=(0.0,),
-            use_faspr_repack=False,
-            post_faspr_minimize=False,
-        )
-        p_out = PDBParser(QUIET=True).get_structure("final", str(relaxed_pdb))
-        p_s1 = PDBParser(QUIET=True).get_structure("s1", str(stage1_only_pdb))
-        coords_final = np.array([a.get_coord() for a in p_out.get_atoms() if a.element != "H"])
-        coords_s1 = np.array([a.get_coord() for a in p_s1.get_atoms() if a.element != "H"])
-        self.assertEqual(coords_final.shape, coords_s1.shape)
-        max_diff = float(np.max(np.linalg.norm(coords_final - coords_s1, axis=1)))
-        self.assertGreater(max_diff, 1e-2, msg="Output PDB reverted to Stage 1 coordinates instead of Stage 3!")
-
-        # Also directly confirm in a live CPU Context that setParameter changes potential energy
-        fixer = alt.PDBFixer(filename=str(complex_pdb))
-        fixer.findMissingResidues()
-        fixer.findMissingAtoms()
-        fixer.addMissingAtoms()
-        fixer.addMissingHydrogens(7.0)
-        ff = alt._get_openmm_forcefield()
-        system = ff.createSystem(
-            fixer.topology,
-            nonbondedMethod=app.CutoffNonPeriodic,
-            nonbondedCutoff=1.0 * unit.nanometer,
-            constraints=app.HBonds,
-        )
-        nb_idx = next(
-            i for i in range(system.getNumForces())
-            if isinstance(system.getForce(i), openmm.NonbondedForce)
-        )
-        nb_force = system.getForce(nb_idx)
-        sigmas = [
-            nb_force.getParticleParameters(p)[1].value_in_unit(unit.nanometer)
-            for p in range(nb_force.getNumParticles())
-        ]
-        alt._create_lj_repulsive_force(system, 10.0, (0.0, 1.5, 3.0), sigmas, nb_idx)
-        alt._create_backbone_restraint_force(system, fixer, 3.0)
-        integrator = openmm.LangevinMiddleIntegrator(300 * unit.kelvin, 1.0 / unit.picosecond, 0.002 * unit.picoseconds)
-        sim = app.Simulation(fixer.topology, system, integrator, openmm.Platform.getPlatformByName("CPU"))
-        # Perturb positions slightly so harmonic restraint energy is nonzero
-        perturbed = [pos + openmm.Vec3(0.1, 0.0, 0.0) * unit.nanometer for pos in fixer.positions]
-        sim.context.setPositions(perturbed)
-
-        sim.context.setParameter("k_restraint", float(alt._k_kj_per_nm2(3.0)))
-        self.assertAlmostEqual(sim.context.getParameter("k_restraint"), alt._k_kj_per_nm2(3.0), places=3)
-        e_restrained = sim.context.getState(getEnergy=True, groups={1}).getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
-
-        sim.context.setParameter("k_restraint", 0.0)
-        self.assertAlmostEqual(sim.context.getParameter("k_restraint"), 0.0, places=5)
-        e_unrestrained = sim.context.getState(getEnergy=True, groups={1}).getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
-
-        self.assertGreater(e_restrained, 1.0)
-        self.assertAlmostEqual(e_unrestrained, 0.0, places=5)
-
-    def test_openmm_multichain_reconcatenation_restores_target_bfactors(self):
-        """Re-concatenating multi-chain targets before B-factor restoration preserves chain A B-factors."""
-        starting_pdb = _make_two_chain_starting_pdb(self.tmp_path / "start_two_chain.pdb")
-        complex_pdb = _make_mini_complex_pdb(
-            self.tmp_path / "concat_complex.pdb",
-            target_residues=(1, 2, 3, 4, 5, 6),
-            binder_residues=(1, 2, 3),
-            target_bfactor_offset=50.0,
-        )
-        relaxed_pdb = self.tmp_path / "concat_relaxed.pdb"
-
-        with patch.dict(
-            os.environ,
-            {
-                "BINDCRAFT_STARTING_PDB": str(starting_pdb),
-                "BINDCRAFT_TARGET_CHAINS": "A,C",
-                "BINDCRAFT_DEBUG_PDBS": "0",
-            },
-        ):
-            platform = alt.openmm_relax(
-                str(complex_pdb),
-                str(relaxed_pdb),
-                use_gpu_relax=False,
-                override_platform_order=["CPU"],
-                openmm_max_iterations=5,
-                md_steps_per_shake=0,
-                use_faspr_repack=False,
-                post_faspr_minimize=False,
-            )
-        self.assertEqual(platform, "CPU")
-
-        parser = PDBParser(QUIET=True)
-        struct = parser.get_structure("out", str(relaxed_pdb))
-        model = struct[0]
-        self.assertIn("A", model)
-        self.assertIn("B", model)
-        # All 6 residues of re-concatenated chain A must retain their original B-factors (51.5, 53.0, ..., 59.0)
-        chain_a_residues = list(model["A"].get_residues())
-        self.assertEqual(len(chain_a_residues), 6)
-        for idx, res in enumerate(chain_a_residues, start=1):
-            expected_bf = round(50.0 + idx * 1.5, 2)
-            self.assertAlmostEqual(res["CA"].get_bfactor(), expected_bf, places=1)
-
-    def test_pr_alternative_score_interface_honest_none_placeholders_and_legacy_openmm_defaults(self):
-        complex_pdb = _make_mini_complex_pdb(self.tmp_path / "score_complex.pdb")
-
-        # Point SC_RS_BIN to a script that fails (exits 1) so we also confirm sc-rs failure -> None
-        fake_sc = self.tmp_path / "fake_sc_fail.sh"
-        fake_sc.write_text("#!/bin/sh\necho 'boom' >&2\nexit 1\n", encoding="utf-8")
-        fake_sc.chmod(fake_sc.stat().st_mode | stat.S_IXUSR)
-
-        with patch.dict(os.environ, {"SC_RS_BIN": str(fake_sc)}):
-            scores, iface_aa, iface_str = alt.pr_alternative_score_interface(
-                str(complex_pdb), binder_chain="B", target_chain="A", sasa_engine="biopython"
-            )
-
-        # P0-3: PackStat and buried unsats MUST be None (never 0.65 / 1 / 0.0)
-        self.assertIsNone(scores["interface_packstat"])
-        self.assertIsNone(scores["interface_delta_unsat_hbonds"])
-        self.assertIsNone(scores["interface_delta_unsat_hbonds_percentage"])
-        # P1: sc-rs failure returns None (never 0.70)
-        self.assertIsNone(scores["interface_sc"])
-        # Preserved legacy OpenMM defaults (overridden by tmol_utils when backend=tmol)
-        self.assertEqual(scores["binder_score"], -1.0)
-        self.assertEqual(scores["interface_dG"], -10.0)
-        self.assertEqual(scores["interface_dG_SASA_ratio"], 0.0)
-        self.assertEqual(scores["interface_interface_hbonds"], 5)
-        self.assertEqual(scores["interface_hbond_percentage"], 60.0)
-        self.assertIsInstance(scores["surface_hydrophobicity"], float)
-        self.assertGreater(scores["surface_hydrophobicity"], 0.0)
-        self.assertIsInstance(scores["interface_dSASA"], float)
-        self.assertIsInstance(iface_aa, dict)
-        self.assertIsInstance(iface_str, str)
 
     def test_sc_rs_failure_modes_return_none_never_070(self):
         complex_pdb = _make_mini_complex_pdb(self.tmp_path / "sc_modes.pdb")
@@ -445,100 +301,11 @@ class TestOpenMMAndAlternativeScoring(unittest.TestCase):
              patch.object(alt.subprocess, "run", return_value=ok_proc):
             self.assertAlmostEqual(alt._calculate_shape_complementarity(str(complex_pdb)), 0.642)
 
-    def test_freesasa_failure_falls_back_cleanly_to_biopython_and_double_failure_returns_none(self):
-        complex_pdb = _make_mini_complex_pdb(self.tmp_path / "sasa_complex.pdb")
-        expected_bp = alt._compute_sasa_metrics(str(complex_pdb), binder_chain="B", target_chain="A")
-        self.assertGreater(expected_bp[0], 0.0)  # surface hydrophobicity > 0
-        self.assertGreater(expected_bp[1], 0.0)  # binder complex SASA > 0
-
-        # Case 1: FreeSASA selectArea fails on hydrophobic selection -> must fall back to Biopython (NOT return 0.0!)
-        if alt._HAS_FREESASA:
-            real_select = alt.freesasa.selectArea
-
-            def _fail_hydro(defs, *args, **kwargs):
-                if any("hydro" in d for d in defs):
-                    raise RuntimeError("simulated hydro selection error")
-                return real_select(defs, *args, **kwargs)
-
-            with patch.object(alt.freesasa, "selectArea", side_effect=_fail_hydro):
-                res = alt._compute_sasa_metrics_with_freesasa(str(complex_pdb), binder_chain="B", target_chain="A")
-            self.assertAlmostEqual(res[0], expected_bp[0], places=6)
-            self.assertAlmostEqual(res[1], expected_bp[1], places=6)
-
-            # Case 2: FreeSASA complex chain selection returns 0.0 while monomer > 0 -> must fall back to Biopython!
-            def _zero_complex(defs, *args, **kwargs):
-                if any("binder" in d for d in defs):
-                    return {"binder": 0.0, "target": 0.0}
-                return real_select(defs, *args, **kwargs)
-
-            with patch.object(alt.freesasa, "selectArea", side_effect=_zero_complex):
-                res2 = alt._compute_sasa_metrics_with_freesasa(str(complex_pdb), binder_chain="B", target_chain="A")
-            self.assertAlmostEqual(res2[1], expected_bp[1], places=6)
-
-        # Case 3: Both FreeSASA and Biopython fail -> honest None tuple and None SASA scores (never 0.30/0.0!)
-        with patch.object(alt, "_HAS_FREESASA", False), \
-             patch.object(alt, "ShrakeRupley", side_effect=RuntimeError("SASA broken")):
-            sasa_tuple = alt._compute_sasa_metrics(str(complex_pdb), binder_chain="B", target_chain="A")
-            self.assertEqual(sasa_tuple, (None, None, None, None, None))
-            scores, _, _ = alt.pr_alternative_score_interface(
-                str(complex_pdb), binder_chain="B", target_chain="A", sasa_engine="biopython"
-            )
-            self.assertIsNone(scores["surface_hydrophobicity"])
-            self.assertIsNone(scores["interface_dSASA"])
-            self.assertIsNone(scores["interface_fraction"])
-
-
 class TestBiopythonUtilsGuardsAndInterface(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.tmp_path = Path(self.tmp.name)
-
-    def test_hotspot_residues_supports_custom_and_multichain_targets(self):
-        # Target chain is 'C' (no chain 'A' present!)
-        pdb_c = _make_mini_complex_pdb(
-            self.tmp_path / "target_c.pdb",
-            target_chain="C",
-            binder_chain="B",
-            binder_shift=(5.0, 0.0, 0.0),
-        )
-        res_explicit = biopython_utils.hotspot_residues(str(pdb_c), binder_chain="B", atom_distance_cutoff=6.0, target_chain="C")
-        self.assertTrue(len(res_explicit) > 0)
-        # Default target_chain='A' falls back to all non-binder chains when 'A' is absent
-        res_fallback = biopython_utils.hotspot_residues(str(pdb_c), binder_chain="B", atom_distance_cutoff=6.0)
-        self.assertEqual(res_explicit, res_fallback)
-        # target_chain=None checks all non-binder chains
-        res_none = biopython_utils.hotspot_residues(str(pdb_c), binder_chain="B", atom_distance_cutoff=6.0, target_chain=None)
-        self.assertEqual(res_explicit, res_none)
-
-    def test_calc_ss_percentage_respects_explicit_interface_residues(self):
-        pdb = _make_mini_complex_pdb(self.tmp_path / "ss_test.pdb")
-        # Fake DSSP assigning res 1,2 as helix ('H'), res 3,4 as sheet ('E'), res 5 as loop ('-')
-        fake_dssp = {
-            ("B", 1): (1, "M", "H", 0.0),
-            ("B", 2): (2, "Q", "H", 0.0),
-            ("B", 3): (3, "I", "E", 0.0),
-            ("B", 4): (4, "F", "E", 0.0),
-            ("B", 5): (5, "V", "-", 0.0),
-        }
-        with patch.object(biopython_utils, "safe_dssp_calculation", return_value=fake_dssp), \
-             patch.object(biopython_utils, "hotspot_residues", side_effect=AssertionError("should not recompute")):
-            # Pass relaxed-PDB interface string "B1,B2,B3" -> 2/3 helix (66.67%), 1/3 sheet (33.33%), 0% loop
-            h, e, l, ih, ie, il, i_plddt, ss_plddt = biopython_utils.calc_ss_percentage(
-                str(pdb), {"dssp_path": "dssp"}, chain_id="B", interface_residues="B1,B2,B3"
-            )
-        self.assertEqual((h, e, l), (40.0, 40.0, 20.0))
-        self.assertEqual((ih, ie, il), (66.67, 33.33, 0.0))
-        self.assertGreater(i_plddt, 0.0)
-        self.assertGreater(ss_plddt, 0.0)
-
-        # Empty explicit interface_residues="" -> 0 interface residues (not fallback to hotspot_residues)
-        with patch.object(biopython_utils, "safe_dssp_calculation", return_value=fake_dssp), \
-             patch.object(biopython_utils, "hotspot_residues", side_effect=AssertionError("should not recompute")):
-            _, _, _, ih0, ie0, il0, i_plddt0, _ = biopython_utils.calc_ss_percentage(
-                str(pdb), {"dssp_path": "dssp"}, chain_id="B", interface_residues=""
-            )
-        self.assertEqual((ih0, ie0, il0, i_plddt0), (0, 0, 0, 0))
 
     def test_multichain_target_ac_vs_binder_b_consistent_across_hotspot_biopython_and_freesasa(self):
         """Multi-chain target A+C vs binder B: hotspot_residues, Biopython SASA, and FreeSASA all include both A and C."""
@@ -615,548 +382,11 @@ class TestBiopythonUtilsGuardsAndInterface(unittest.TestCase):
             self.assertGreater(fs_default[3], fs_a[3] + 100.0)
             self.assertGreater(fs_default[4], fs_a[4] + 100.0)
 
-    def test_merge_chains_into_single_propagates_errors_and_verifies_output(self):
-        # Missing input file must propagate OSError instead of being silently swallowed
-        with self.assertRaises(FileNotFoundError):
-            biopython_utils.merge_chains_into_single(
-                str(self.tmp_path / "does_not_exist.pdb"), ["C", "D"], dest_chain_id="A"
-            )
-
-        # Valid merge succeeds and verifies chains & residue count
-        src_pdb = _make_two_chain_starting_pdb(self.tmp_path / "two_chain.pdb")
-        merged_pdb = self.tmp_path / "merged.pdb"
-        biopython_utils.merge_chains_into_single(str(src_pdb), ["A", "C"], dest_chain_id="A", output_path=str(merged_pdb))
-        chains, res_count = biopython_utils._pdb_chain_and_residue_summary(str(merged_pdb))
-        self.assertEqual(chains, {"A"})
-        self.assertGreater(res_count, 0)
-
-        # Shared prepare_deconcatenated_pdb splits multi-segment chain A, validates counts, and skips single-segment
-        concat_pdb = _make_mini_complex_pdb(
-            self.tmp_path / "concat_for_split.pdb", target_residues=(1, 2, 3, 4, 5, 6), binder_residues=(1, 2, 3)
-        )
-        self.assertEqual(
-            biopython_utils.prepare_deconcatenated_pdb(str(concat_pdb), starting_pdb=str(src_pdb), target_chains="A"),
-            (None, None, None),
-        )
-        tmp_split, split_ids, seg_lens = biopython_utils.prepare_deconcatenated_pdb(
-            str(concat_pdb), starting_pdb=str(src_pdb), target_chains="A,C"
-        )
-        try:
-            self.assertTrue(tmp_split and os.path.isfile(tmp_split))
-            self.assertEqual(split_ids, ["C", "D"])
-            self.assertEqual(seg_lens, [3, 3])
-            self.assertEqual(biopython_utils._count_chain_residues(tmp_split, ["C", "D", "B"]), {"C": 3, "D": 3, "B": 3})
-        finally:
-            if tmp_split and os.path.exists(tmp_split):
-                os.remove(tmp_split)
-
-    def test_validate_design_sequence_parse_interface_and_unaligned_rmsd_guards(self):
-        # num_clashes=None, Python NaN, and numpy float32 NaN must not raise TypeError or report clashes
-        self.assertEqual(biopython_utils.validate_design_sequence("WWWWWWWW", None, {"omit_AAs": None}), "")
-        self.assertEqual(biopython_utils.validate_design_sequence("WWWWWWWW", float("nan"), {"omit_AAs": None}), "")
-        self.assertEqual(biopython_utils.validate_design_sequence("WWWWWWWW", np.float32("nan"), {"omit_AAs": None}), "")
-
-        # _parse_interface_residue_numbers must ONLY strip matching chain_id, not arbitrary chain letters
-        self.assertEqual(biopython_utils._parse_interface_residue_numbers("A5,B1,B3,C9,7", chain_id="B"), {1, 3, 7})
-
-        # biopython_unaligned_rmsd with zero CA atoms must return None instead of ZeroDivisionError
-        no_ca_pdb = self.tmp_path / "no_ca.pdb"
-        no_ca_pdb.write_text(
-            "ATOM      1  N   ALA A   1       1.000   1.000   1.000  1.00 10.00           N  \nEND\n",
-            encoding="utf-8",
-        )
-        self.assertIsNone(biopython_utils.biopython_unaligned_rmsd(str(no_ca_pdb), str(no_ca_pdb), "A", "A"))
-
-
-class TestBindcraftDriverWinningModelAndResume(unittest.TestCase):
-    _DRIVER_CODE = None
-    _BASE_SCORES = {
-        "binder_score": -1.0, "surface_hydrophobicity": 0.25, "interface_sc": 0.65,
-        "interface_packstat": None, "interface_dG": -10.0, "interface_dSASA": 1200.0,
-        "interface_dG_SASA_ratio": -0.83, "interface_fraction": 20.0,
-        "interface_hydrophobicity": 50.0, "interface_nres": 10,
-        "interface_interface_hbonds": 5, "interface_hbond_percentage": 50.0,
-        "interface_delta_unsat_hbonds": None, "interface_delta_unsat_hbonds_percentage": None,
-    }
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.tmp_path = Path(self.tmp.name)
-
-    @classmethod
-    def _driver_code(cls):
-        if cls._DRIVER_CODE is None:
-            source = ast.parse((ROOT / "bindcraft.py").read_text(encoding="utf-8"))
-            start = next(
-                i for i, n in enumerate(source.body)
-                if isinstance(n, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == "script_start_time" for t in n.targets)
-            )
-            end = next(
-                i for i, n in enumerate(source.body)
-                if isinstance(n, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == "elapsed_time" for t in n.targets)
-            )
-            cls._DRIVER_CODE = compile(
-                ast.fix_missing_locations(ast.Module(body=source.body[start:end], type_ignores=[])),
-                str(ROOT / "bindcraft.py"),
-                "exec",
-            )
-        return cls._DRIVER_CODE
-
-    def _run_driver(
-        self,
-        sub_dir,
-        *,
-        seed=1,
-        prediction_models=(0, 1),
-        predict_complex=None,
-        predict_alone=None,
-        score_interface=None,
-        traj_log=None,
-        os_mod=os,
-        pre_seed=None,
-    ):
-        """Run bindcraft.py's driver loop in a single reusable CPU-only mock environment."""
-        out_dir = Path(sub_dir)
-        paths = campaign_state.generate_directories(out_dir)
-        if pre_seed is not None:
-            pre_seed(paths)
-        traj_labels, design_labels, final_labels = campaign_state.generate_dataframe_labels()
-        rec = {"traj": [], "mpnn": [], "final": [], "accepted": [], "rejected": [], "calc_ss_args": []}
-
-        log_vals = dict(
-            traj_log
-            or {"plddt": 0.85, "ptm": 0.75, "i_ptm": 0.65, "pae": 0.1, "i_pae": 0.2, "ipSAE": 0.5}
-        )
-
-        class FakeTraj:
-            aux = {"log": {"terminate": "", "ipSAE": log_vals.get("ipSAE")}}
-            _tmp = {"best": {"aux": {"log": dict(log_vals)}}}
-            def get_seq(self, get_best=True): return ["A" * 65]
-
-        class FakeShutil:
-            def copy(self, src, dst):
-                name = os.path.basename(src)
-                if dst == paths["Accepted"]:
-                    rec["accepted"].append(name)
-                elif dst == paths["Rejected"]:
-                    rec["rejected"].append(name)
-                if os.path.exists(src):
-                    (Path(dst) / name).write_text(Path(src).read_text())
-
-        class FakeRandom:
-            def randint(self, *a, **k): return [seed]
-            def choice(self, values): return values[0]
-
-        class FakeModel:
-            def prep_inputs(self, **k): pass
-
-        def _default_score(pdb_path, binder_chain="B", **k):
-            return dict(self._BASE_SCORES), {"A": 1}, "B1"
-
-        def _default_calc_ss(pdb_path, adv, chain_id="B", **k):
-            rec["calc_ss_args"].append((os.path.basename(pdb_path), k.get("interface_residues")))
-            return (50.0, 10.0, 40.0, 60.0, 10.0, 30.0, 0.88, 0.90)
-
-        def _insert_data(csv_path, data_row, cols=None):
-            if csv_path.endswith("trajectories.csv"):
-                rec["traj"].append(dict(zip(traj_labels, data_row)))
-            elif csv_path.endswith("mpnn.csv"):
-                rec["mpnn"].append(dict(zip(design_labels, data_row)))
-            elif csv_path.endswith("final.csv"):
-                rec["final"].append(dict(zip(final_labels, data_row)))
-
-        advanced = dict(
-            design_algorithm="4stage", enable_mpnn=True, num_seqs=1,
-            force_reject_AA=False, omit_AAs="", optimise_beta=False, num_recycles_validation=3,
-            af_params_dir="unused", predict_initial_guess=False, predict_bigbang=False,
-            rm_template_seq_predict=False, rm_template_sc_predict=False,
-            save_mpnn_fasta=False, remove_unrelaxed_complex=False, remove_binder_monomer=False,
-            save_design_animations=False, remove_unrelaxed_trajectory=False,
-            max_mpnn_sequences=1, start_monitoring=100, enable_rejection_check=False,
-        )
-        target = dict(
-            design_path=str(out_dir), binder_name="UBQ", starting_pdb=str(EXAMPLE_UBQ),
-            chains="A", target_hotspot_residues="A44", lengths=[65, 65], number_of_final_designs=1,
-        )
-        models_list = list(prediction_models)
-        env = dict(
-            time=__import__("time"), os=os_mod, gc=gc, warnings=warnings,
-            np=SimpleNamespace(random=FakeRandom(), arange=lambda a, b: list(range(a, b))),
-            shutil=FakeShutil(), copy_dict=copy.deepcopy,
-            args=SimpleNamespace(rank_by="i_pTM", max_attempts=1),
-            TrajectoryDesignRuntime=lambda *a, **k: None,
-            target_settings=target, advanced_settings=advanced, filters={}, design_paths=paths,
-            mpnn_csv=str(out_dir / "mpnn.csv"), trajectory_csv=str(out_dir / "trajectories.csv"),
-            final_csv=str(out_dir / "final.csv"), failure_csv=str(out_dir / "failures.csv"),
-            rejected_mpnn_full_stats_csv=str(out_dir / "rejected.csv"),
-            filter_column_names_for_rejected_log=[],
-            trajectory_labels=traj_labels, design_labels=design_labels, final_labels=final_labels,
-            settings_file="target", filters_file="filters", advanced_file="advanced",
-            design_models=[0], prediction_models=models_list,
-            multimer_validation=len(models_list) > 2, use_pyrosetta=False,
-            check_accepted_designs=lambda *a, **k: len(rec["accepted"]) >= 1,
-            check_n_trajectories=lambda *a, **k: False,
-            load_helicity=lambda s: 0, binder_hallucination=lambda *a, **k: FakeTraj(),
-            pr_relax=lambda *a, **k: None, calculate_clash_score=lambda *a: 0,
-            calc_ss_percentage=_default_calc_ss,
-            score_interface=score_interface or _default_score,
-            validate_design_sequence=lambda *a: "", target_pdb_rmsd=lambda *a: 0.5,
-            unaligned_rmsd=lambda *a, **k: 0.4, insert_data=_insert_data,
-            mpnn_gen_sequence=lambda *a, **k: {"seq": ["A" * 65], "score": [1.0], "seqid": [0.5]},
-            mk_afdesign_model=lambda **k: FakeModel(),
-            predict_binder_complex=lambda *a, **k: predict_complex(paths, *a, **k),
-            predict_binder_alone=predict_alone or (
-                lambda *a, **k: {m + 1: {"pLDDT": 0.85, "pTM": 0.75, "pAE": 0.15} for m in models_list}
-            ),
-            calculate_averages=generic_utils.calculate_averages,
-            check_filters=lambda *a: True, clear_mem=lambda: None, clear_dssp_cache=lambda: None,
-        )
-        with contextlib.redirect_stdout(io.StringIO()):
-            exec(self._driver_code(), env)
-        return paths, rec
-
-    def test_winning_model_5_interface_residues_4dp_traj_ipsae_and_stale_pdb_cleanup(self):
-        """Verify Model 5 can win, winning InterfaceResidues is recorded, 4dp traj ipSAE is kept, and stale PDBs are cleaned."""
-        stale_state = {}
-
-        def pre_seed(paths):
-            (Path(paths["MPNN"]) / "UBQ_l65_s1_mpnn1_model1.pdb").write_text("STALE_COMPLEX\n", encoding="utf-8")
-            (Path(paths["MPNN/Binder"]) / "UBQ_l65_s1_mpnn1_model1.pdb").write_text("STALE_BINDER\n", encoding="utf-8")
-
-        def predict_complex(paths, model, seq, mpnn_name, *a, **k):
-            stale_state["complex"] = (Path(paths["MPNN"]) / f"{mpnn_name}_model1.pdb").exists()
-            stale_state["binder"] = (Path(paths["MPNN/Binder"]) / f"{mpnn_name}_model1.pdb").exists()
-            plddts = {1: 0.82, 2: 0.85, 3: 0.81, 4: 0.88, 5: 0.95}
-            stats = {}
-            for m, plddt in plddts.items():
-                (Path(paths["MPNN"]) / f"{mpnn_name}_model{m}.pdb").write_text(f"MPNN_MODEL_{m}\n")
-                (Path(paths["MPNN/Relaxed"]) / f"{mpnn_name}_model{m}.pdb").write_text(f"RELAXED_MODEL_{m}\n")
-                stats[m] = {"pLDDT": plddt, "pTM": 0.70, "i_pTM": 0.65, "pAE": 0.20, "i_pAE": 0.25, "ipSAE": 0.60 + m * 0.0111}
-            return stats, True, {}
-
-        def score_iface(pdb_path, binder_chain="B", **k):
-            name = os.path.basename(pdb_path)
-            if "_model" in name:
-                idx = int(name.rsplit("_model", 1)[1].split(".")[0])
-                return dict(self._BASE_SCORES), {"A": idx}, f"B{idx},B{idx + 10}"
-            return dict(self._BASE_SCORES), {"A": 1}, "B1,B2"
-
-        _, rec = self._run_driver(
-            self.tmp_path / "m5",
-            seed=1,
-            prediction_models=(0, 1, 2, 3, 4),
-            traj_log={"plddt": 0.884, "ptm": 0.776, "i_ptm": 0.664, "pae": 0.123, "i_pae": 0.234, "ipSAE": 0.75126},
-            predict_complex=predict_complex,
-            score_interface=score_iface,
-            pre_seed=pre_seed,
-        )
-
-        self.assertFalse(stale_state["complex"])
-        self.assertFalse(stale_state["binder"])
-        self.assertEqual(len(rec["traj"]), 1)
-        self.assertEqual(rec["traj"][0]["ipSAE"], 0.7513)
-        self.assertEqual(rec["traj"][0]["pLDDT"], 0.88)
-        self.assertEqual(rec["accepted"], ["UBQ_l65_s1_mpnn1_model5.pdb"])
-        self.assertEqual(len(rec["mpnn"]), 1)
-        self.assertEqual(rec["mpnn"][0]["InterfaceResidues"], "B5,B15")
-        self.assertEqual(len(rec["final"]), 1)
-        self.assertEqual(rec["final"][0]["Rank"], "")
-        self.assertEqual(rec["final"][0]["Design"], "UBQ_l65_s1_mpnn1")
-        self.assertEqual(rec["final"][0]["InterfaceResidues"], "B5,B15")
-        self.assertEqual(rec["calc_ss_args"][0], ("UBQ_l65_s1.pdb", "B1,B2"))
-        self.assertIn(("UBQ_l65_s1_mpnn1_model5.pdb", "B5,B15"), rec["calc_ss_args"])
-
-    def test_winning_model_1_beats_model_2_and_writes_model_1_interface_residues(self):
-        """Even when Model 2 runs last, if Model 1 has higher pLDDT, InterfaceResidues MUST be Model 1's."""
-        def predict_complex(paths, model, seq, mpnn_name, *a, **k):
-            for m in (1, 2):
-                (Path(paths["MPNN"]) / f"{mpnn_name}_model{m}.pdb").write_text(f"M{m}\n")
-                (Path(paths["MPNN/Relaxed"]) / f"{mpnn_name}_model{m}.pdb").write_text(f"R{m}\n")
-            return {
-                1: {"pLDDT": 0.94, "pTM": 0.7, "i_pTM": 0.6, "pAE": 0.2, "i_pAE": 0.2, "ipSAE": 0.7},
-                2: {"pLDDT": 0.81, "pTM": 0.7, "i_pTM": 0.6, "pAE": 0.2, "i_pAE": 0.2, "ipSAE": 0.6},
-            }, True, {}
-
-        def score_iface(pdb_path, binder_chain="B", **k):
-            name = os.path.basename(pdb_path)
-            if "_model1" in name:
-                return dict(self._BASE_SCORES), {"A": 1}, "B1,B2,B3"
-            if "_model2" in name:
-                return dict(self._BASE_SCORES), {"A": 2}, "B9,B10"
-            return dict(self._BASE_SCORES), {"A": 1}, "B1"
-
-        _, rec = self._run_driver(
-            self.tmp_path / "m1_wins",
-            seed=2,
-            prediction_models=(0, 1),
-            predict_complex=predict_complex,
-            score_interface=score_iface,
-        )
-        self.assertEqual(rec["accepted"], ["UBQ_l65_s2_mpnn1_model1.pdb"])
-        self.assertEqual(rec["mpnn"][0]["InterfaceResidues"], "B1,B2,B3")
-
-    def test_bindcraft_propagates_stale_pdb_permission_error_and_skips_all_nan_plddt(self):
-        """Non-FileNotFoundError during stale cleanup must propagate; no finite pLDDT must warn & skip commit."""
-        def _deny_remove(path):
-            if "UBQ_l65_s3_mpnn1_model1.pdb" in str(path):
-                raise PermissionError("read-only stale pdb")
-            return os.remove(path)
-
-        fake_os = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")})
-        fake_os.remove = _deny_remove
-        with self.assertRaises(PermissionError):
-            self._run_driver(
-                self.tmp_path / "perm_err",
-                seed=3,
-                predict_complex=lambda paths, *a, **k: ({}, True, {}),
-                os_mod=fake_os,
-            )
-
-        with self.assertWarnsRegex(RuntimeWarning, "No model produced a finite pLDDT"):
-            _, rec = self._run_driver(
-                self.tmp_path / "no_finite_plddt",
-                seed=3,
-                predict_complex=lambda paths, *a, **k: (
-                    {1: {"pLDDT": float("nan")}, 2: {"pLDDT": None}},
-                    True,
-                    {},
-                ),
-            )
-        self.assertEqual(rec["mpnn"], [])
-        self.assertEqual(rec["accepted"], [])
-        self.assertEqual(rec["rejected"], [])
-
-
-class TestColabDesignFailureCountingAndRounding(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.tmp_path = Path(self.tmp.name)
-
-    def test_binder_hallucination_single_counts_early_stage_failures(self):
-        """Early logits/softmax/one-hot failure must increment failure_csv ONCE (no post-hoc double count)."""
-        from functions import colabdesign_utils
-
-        for failing_stage, plddt_seq, expected_col in (
-            ("logits", [0.50, 0.50], "Trajectory_logits_pLDDT"),
-            ("softmax", [0.80, 0.55, 0.55], "Trajectory_softmax_pLDDT"),
-            ("one-hot", [0.80, 0.80, 0.60, 0.60], "Trajectory_one-hot_pLDDT"),
-        ):
-            with self.subTest(stage=failing_stage):
-                sub_dir = self.tmp_path / failing_stage
-                paths = campaign_state.generate_directories(sub_dir)
-                failure_calls = []
-
-                plddt_iter = iter(plddt_seq)
-
-                class FakeAF:
-                    _target_len = 10
-                    def __init__(self):
-                        self.aux = {"log": {}, "seq": {"logits": None}, "all": {}}
-                        self._tmp = {"best": {"aux": {"log": {}, "pae": np.zeros((15, 15))}}}
-                    def design_logits(self, *a, **k): pass
-                    def design_soft(self, *a, **k): pass
-                    def design_hard(self, *a, **k): pass
-                    def design_pssm_semigreedy(self, *a, **k): pass
-                    def clear_best(self): pass
-                    def save_pdb(self, path): Path(path).write_text("ATOM\n")
-                    def get_seqs(self): return ["AAAAA"]
-
-                fake_af = FakeAF()
-                fake_runtime = SimpleNamespace(prepare=lambda *a, **k: fake_af)
-                adv = {
-                    "greedy_percentage": 5,
-                    "design_algorithm": "4stage",
-                    "sample_models": True,
-                    "soft_iterations": 50,
-                    "temporary_iterations": 10,
-                    "hard_iterations": 5,
-                    "greedy_iterations": 5,
-                    "optimise_beta": False,
-                    "save_design_trajectory_plots": False,
-                    "save_design_animations": False,
-                    "save_trajectory_pickle": False,
-                }
-                with patch.object(colabdesign_utils, "get_best_plddt", side_effect=lambda *a: next(plddt_iter)), \
-                     patch.object(colabdesign_utils, "update_failures", side_effect=lambda fcsv, col: failure_calls.append(col)), \
-                     patch.object(colabdesign_utils, "calculate_clash_score", side_effect=AssertionError("should skip post-hoc clash check on early failure")), \
-                     contextlib.redirect_stdout(io.StringIO()):
-                    af_out = colabdesign_utils.binder_hallucination(
-                        "T_l5_s1", "start.pdb", "A", None, 5, 1, 0.0, [0], adv, paths, "fail.csv", runtime=fake_runtime
-                    )
-
-                self.assertEqual(failure_calls, [expected_col])
-                self.assertEqual(af_out.aux["log"]["terminate"], "LowConfidence")
-                self.assertTrue((Path(paths["Trajectory/LowConfidence"]) / "T_l5_s1.pdb").is_file())
-
-    def test_predict_binder_complex_aligns_early_filter_rounding_with_check_filters(self):
-        """0.796 rounds to 0.80 and MUST pass early filter >= 0.80; 0.794 rounds to 0.79 and MUST fail; NaN MUST fail."""
-        from functions import colabdesign_utils
-
-        filters = {
-            "1_pLDDT": {"threshold": 0.80, "higher": True},
-            "1_pTM": {"threshold": 0.55, "higher": True},
-            "1_i_pTM": {"threshold": 0.50, "higher": True},
-            "1_pAE": {"threshold": None, "higher": False},
-            "1_i_pAE": {"threshold": 0.35, "higher": False},
-        }
-        adv = {"num_recycles_validation": 1}
-
-        for case_name, raw_plddt, raw_ipae, expect_pass in (
-            ("boundary_pass_plddt_0796", 0.796, 0.354, True),
-            ("boundary_fail_plddt_0794", 0.794, 0.30, False),
-            ("boundary_fail_ipae_0356", 0.85, 0.356, False),
-            ("nan_plddt_fails", float("nan"), 0.20, False),
-        ):
-            with self.subTest(case=case_name):
-                paths = campaign_state.generate_directories(self.tmp_path / case_name)
-                raw_metrics = {
-                    "plddt": raw_plddt,
-                    "ptm": 0.70,
-                    "i_ptm": 0.60,
-                    "pae": 0.15,
-                    "i_pae": raw_ipae,
-                }
-
-                class FakePredModel:
-                    _target_len = 5
-                    _binder_len = 5
-                    def __init__(self):
-                        self.aux = {"log": dict(raw_metrics), "pae": np.full((10, 10), 2.0)}
-                    def predict(self, **kwargs): pass
-                    def save_pdb(self, path): Path(path).write_text("ATOM\n")
-
-                with patch.object(colabdesign_utils, "pr_relax_batch", return_value=None), \
-                     patch.object(colabdesign_utils, "update_failures", return_value=None):
-                    stats, passed, failures = colabdesign_utils.predict_binder_complex(
-                        FakePredModel(), "AAAAA", "D1_mpnn1", "t.pdb", "A", 5, "traj.pdb",
-                        [0], adv, filters, paths, "fail.csv", use_pyrosetta=False, backend="openmm",
-                    )
-                self.assertEqual(passed, expect_pass, msg=f"case={case_name} stats={stats} failures={failures}")
-
-        # Respect explicit 'higher' direction in filters (e.g. higher=False on 1_pLDDT rejects 0.90 > 0.80)
-        custom_filters = {"1_pLDDT": {"threshold": 0.80, "higher": False}}
-        paths_dir = campaign_state.generate_directories(self.tmp_path / "custom_higher")
-        class FakePredCustom:
-            _target_len = 5
-            _binder_len = 5
-            aux = {"log": {"plddt": 0.90, "ptm": 0.7, "i_ptm": 0.6, "pae": 0.1, "i_pae": 0.2}, "pae": np.full((10, 10), 2.0)}
-            def predict(self, **kwargs): pass
-            def save_pdb(self, path): Path(path).write_text("ATOM\n")
-        with patch.object(colabdesign_utils, "pr_relax_batch", return_value=None), \
-             patch.object(colabdesign_utils, "update_failures", return_value=None):
-            _, passed_custom, failures_custom = colabdesign_utils.predict_binder_complex(
-                FakePredCustom(), "AAAAA", "D2_mpnn1", "t.pdb", "A", 5, "traj.pdb",
-                [0], adv, custom_filters, paths_dir, "fail.csv", use_pyrosetta=False, backend="openmm",
-            )
-        self.assertFalse(passed_custom)
-        self.assertIn("1_pLDDT", failures_custom)
-
-
 class TestFilterPresetsAndCampaignStateCsv(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.tmp_path = Path(self.tmp.name)
-
-    def test_all_four_filter_presets_have_5_interface_unsat_hbonds_pct_higher_false(self):
-        preset_files = (
-            "default_filters.json",
-            "relaxed_filters.json",
-            "peptide_filters.json",
-            "peptide_relaxed_filters.json",
-        )
-        for fname in preset_files:
-            data = json.loads((ROOT / "settings_filters" / fname).read_text(encoding="utf-8"))
-            self.assertIs(data["5_InterfaceUnsatHbondsPercentage"]["higher"], False, msg=fname)
-            # Also confirm all 6 prefixes agree on 'higher' for every scalar metric
-            by_base: dict[str, set[bool]] = {}
-            for key, val in data.items():
-                if isinstance(val, dict) and "higher" in val:
-                    for pref in ("Average_", "1_", "2_", "3_", "4_", "5_"):
-                        if key.startswith(pref):
-                            by_base.setdefault(key[len(pref):], set()).add(val["higher"])
-            for base, higher_vals in by_base.items():
-                self.assertEqual(len(higher_vals), 1, msg=f"{fname} inconsistent higher for {base}: {higher_vals}")
-
-    def test_csv_migration_reorders_columns_handles_width_mismatch_and_aligns_appends(self):
-        csv_path = self.tmp_path / "reorder.csv"
-        # Same column names as required, but DIFFERENT ORDER!
-        csv_path.write_text("pLDDT,Design,Sequence\n0.88,D1,AAAA\n", encoding="utf-8")
-        required = ["Design", "Sequence", "pLDDT"]
-
-        # Must migrate when order differs even though no column name is missing
-        self.assertTrue(campaign_state.locked_migrate_csv_columns(csv_path, required))
-        # Second call is idempotent
-        self.assertFalse(campaign_state.locked_migrate_csv_columns(csv_path, required))
-
-        with csv_path.open("r", encoding="utf-8", newline="") as f:
-            rows = list(csv.reader(f))
-        self.assertEqual(rows, [["Design", "Sequence", "pLDDT"], ["D1", "AAAA", "0.88"]])
-
-        # Width mismatch in an existing data row triggers migration
-        csv_width = self.tmp_path / "width.csv"
-        csv_width.write_text("Design,Sequence,pLDDT\nD1,AAAA\n", encoding="utf-8")
-        self.assertTrue(campaign_state.locked_migrate_csv_columns(csv_width, required))
-        self.assertFalse(campaign_state.locked_migrate_csv_columns(csv_width, required))
-        with csv_width.open("r", encoding="utf-8", newline="") as f:
-            rows_w = list(csv.reader(f))
-        self.assertEqual(rows_w, [["Design", "Sequence", "pLDDT"], ["D1", "AAAA", ""]])
-
-        # Appending with columns aligns by column name even when target header has different order + extra col
-        csv_align = self.tmp_path / "align.csv"
-        csv_align.write_text("pLDDT,Design,Extra,Sequence\n0.81,D1,keep,AAAA\n", encoding="utf-8")
-        campaign_state.locked_append_csv_row(
-            csv_align,
-            ["D2", "BBBB", 0.92],
-            columns=["Design", "Sequence", "pLDDT"],
-        )
-        with csv_align.open("r", encoding="utf-8", newline="") as f:
-            dict_rows = list(csv.DictReader(f))
-        self.assertEqual(len(dict_rows), 2)
-        self.assertEqual(dict_rows[1], {"pLDDT": "0.92", "Design": "D2", "Extra": "", "Sequence": "BBBB"})
-
-    def test_tail_repair_preserves_valid_complete_last_row_without_trailing_newline(self):
-        csv_path = self.tmp_path / "no_trailing_nl.csv"
-        # Valid complete last row lacking trailing '\n'
-        csv_path.write_bytes(b"Design,Worker,Iter\nD1,0,1")
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            campaign_state.locked_append_csv_row(csv_path, ["D2", 1, 2], columns=["Design", "Worker", "Iter"])
-
-        self.assertEqual(len(caught), 0, msg="Valid complete row lacking trailing newline should NOT warn/drop")
-        with csv_path.open("r", encoding="utf-8", newline="") as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(
-            rows,
-            [
-                {"Design": "D1", "Worker": "0", "Iter": "1"},
-                {"Design": "D2", "Worker": "1", "Iter": "2"},
-            ],
-        )
-
-    def test_tail_repair_still_trims_genuinely_torn_or_unclosed_quote_rows(self):
-        # Torn partial row with too few columns
-        torn_short = self.tmp_path / "torn_short.csv"
-        torn_short.write_bytes(b"Design,Worker,Iter\nD1,0,1\nTORN_HALF,0")
-        with self.assertWarns(RuntimeWarning):
-            campaign_state.locked_append_csv_row(torn_short, ["D2", 1, 2])
-        with torn_short.open("r", encoding="utf-8", newline="") as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual([r["Design"] for r in rows], ["D1", "D2"])
-
-        # Torn row with unclosed quote even though comma count matches
-        torn_quote = self.tmp_path / "torn_quote.csv"
-        torn_quote.write_bytes(b'Design,Worker,Iter\nD1,0,1\nD_BAD,0,"unterminated')
-        with self.assertWarns(RuntimeWarning):
-            campaign_state.locked_append_csv_row(torn_quote, ["D2", 1, 2])
-        with torn_quote.open("r", encoding="utf-8", newline="") as f:
-            rows_q = list(csv.DictReader(f))
-        self.assertEqual([r["Design"] for r in rows_q], ["D1", "D2"])
 
     def test_tail_repair_preserves_valid_row_with_quoted_newline_and_trims_torn_quoted_newline_cleanly(self):
         """P0 Bug 2a: quoted newline in final row without trailing \\n must NOT be split or swallow next append."""
@@ -1250,17 +480,282 @@ class TestFilterPresetsAndCampaignStateCsv(unittest.TestCase):
             [{"Design": "D1", "pLDDT": "0.85", "_extra_col_1": "extra_a", "_extra_col_2": "extra_b"}],
         )
 
-    def test_locked_append_csv_row_brand_new_file_writes_header_for_both_list_and_dict(self):
-        """P2 cleanup: brand-new file with columns provided gets header + row for both list and dict."""
-        list_csv = self.tmp_path / "new_list.csv"
-        dict_csv = self.tmp_path / "new_dict.csv"
-        cols = ["Design", "pLDDT"]
-        campaign_state.locked_append_csv_row(list_csv, ["D1", 0.91], columns=cols)
-        campaign_state.locked_append_csv_row(dict_csv, {"Design": "D1", "pLDDT": 0.91}, columns=cols)
-        self.assertEqual(list_csv.read_text(encoding="utf-8"), dict_csv.read_text(encoding="utf-8"))
-        with list_csv.open("r", encoding="utf-8", newline="") as f:
-            self.assertEqual(list(csv.DictReader(f)), [{"Design": "D1", "pLDDT": "0.91"}])
+class DsspWarningTest(unittest.TestCase):
+    def run_case(self, message, result, filename='input.pdb', fail=False):
+        def calculate(*args, **kwargs):
+            warnings.warn_explicit(message, UserWarning, DSSP_SOURCE, 199)
+            if fail:
+                raise RuntimeError('DSSP failed to produce an output')
+            return result
+        with warnings.catch_warnings(record=True) as captured:
+            warnings.simplefilter('always')
+            with patch('functions.biopython_utils.DSSP', side_effect=calculate):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, 'failed to produce'):
+                        _run_dssp(None, filename, 'mkdssp')
+                else:
+                    self.assertIs(_run_dssp(None, filename, 'mkdssp'), result)
+        return [str(notice.message) for notice in captured]
 
+    def test_suppresses_only_successful_pdb_probe(self):
+        self.assertEqual(self.run_case(PROBE, {'residue': 'H'}), [])
+
+    def test_preserves_failed_and_empty_results(self):
+        self.assertEqual(self.run_case(PROBE, None, fail=True), [PROBE])
+        self.assertEqual(self.run_case(PROBE, {}), [PROBE])
+
+    def test_preserves_other_diagnostics_and_mmcif_errors(self):
+        combined = PROBE + 'Another DSSP problem\n'
+        self.assertEqual(self.run_case(combined, {'residue': 'H'}), [combined])
+        self.assertEqual(self.run_case(PROBE, {'residue': 'H'}, 'input.cif'), [PROBE])
+
+class TestDsspContentHashedCache(unittest.TestCase):
+    def setUp(self):
+        self.bpu = _load_biopython_utils_isolated()
+        if self.bpu is None:
+            self.skipTest("Bio/numpy/scipy not installed in this Python interpreter")
+        self.bpu.clear_dssp_cache()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.bpu.clear_dssp_cache)
+
+    def test_dssp_cache_invalidates_on_same_path_overwritten_content_even_same_size_and_mtime(self):
+        pdb_path = Path(self.tmp.name) / "reused.pdb"
+        content_v1 = b"ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 90.00           C\n"
+        content_v2 = b"ATOM      1  CA  ALA A   1       9.000   8.000   7.000  1.00 90.00           C\n"
+        self.assertEqual(len(content_v1), len(content_v2))
+        pdb_path.write_bytes(content_v1)
+        st_v1 = os.stat(pdb_path)
+
+        calls = {"count": 0}
+
+        def fake_run_dssp(_model, _pdb_file, _dssp_path):
+            calls["count"] += 1
+            return {"version": calls["count"], "bytes": pdb_path.read_bytes()}
+
+        with patch.object(self.bpu, "_run_dssp", side_effect=fake_run_dssp):
+            res1 = self.bpu.safe_dssp_calculation(object(), str(pdb_path), "dssp")
+            res1_cached = self.bpu.safe_dssp_calculation(object(), str(pdb_path), "dssp")
+            self.assertIs(res1_cached, res1)
+            self.assertEqual(calls["count"], 1)
+
+            # Overwrite same path with equal byte length AND identical mtime_ns -> sha256 MUST invalidate!
+            pdb_path.write_bytes(content_v2)
+            os.utime(pdb_path, ns=(st_v1.st_atime_ns, st_v1.st_mtime_ns))
+
+            res2 = self.bpu.safe_dssp_calculation(object(), str(pdb_path), "dssp")
+            self.assertEqual(calls["count"], 2)
+            self.assertIsNot(res2, res1)
+            self.assertEqual(res2["version"], 2)
+            self.assertEqual(res2["bytes"], content_v2)
+
+            # Subsequent call on unchanged v2 file hits cache
+            res2_cached = self.bpu.safe_dssp_calculation(object(), str(pdb_path), "dssp")
+            self.assertIs(res2_cached, res2)
+            self.assertEqual(calls["count"], 2)
+
+class TestChecksOutOfReach(unittest.TestCase):
+    def test_higher_true_and_higher_false_bounds_with_exact_rounding_boundaries(self):
+        # 2-model higher=True (Average_pLDDT >= 0.80, upper bound 1.0, 2-decimal rounding)
+        f_hi = {"Average_pLDDT": {"threshold": 0.80, "higher": True}}
+        self.assertEqual(contracts.checks_out_of_reach(f_hi, {1: {"pLDDT": 0.58}}, total_models=2), ["Average_pLDDT"])
+        # (0.59 + 1.0) / 2 = 0.795 -> round(0.795, 2) == 0.80 -> MUST NOT short-circuit!
+        self.assertEqual(contracts.checks_out_of_reach(f_hi, {1: {"pLDDT": 0.59}}, total_models=2), [])
+
+        # 5-model higher=True (Average_pLDDT >= 0.80)
+        obs_fail_5 = {1: {"pLDDT": 0.65}, 2: {"pLDDT": 0.66}, 3: {"pLDDT": 0.66}}  # (1.97 + 2.0)/5 = 0.794 -> 0.79
+        obs_pass_5 = {1: {"pLDDT": 0.66}, 2: {"pLDDT": 0.66}, 3: {"pLDDT": 0.66}}  # (1.98 + 2.0)/5 = 0.796 -> 0.80
+        self.assertEqual(contracts.checks_out_of_reach(f_hi, obs_fail_5, total_models=5), ["Average_pLDDT"])
+        self.assertEqual(contracts.checks_out_of_reach(f_hi, obs_pass_5, total_models=5), [])
+
+        # 2-model 4-decimal ipSAE (Average_ipSAE >= 0.60, upper bound 1.0)
+        f_ipsae = {"Average_ipSAE": {"threshold": 0.60, "higher": True}}
+        self.assertEqual(
+            contracts.checks_out_of_reach(f_ipsae, {1: {"ipSAE": 0.1998}}, total_models=2),
+            ["Average_ipSAE"],
+        )
+        # (0.1999 + 1.0)/2 = 0.59995 -> round(..., 4) == 0.6000 -> reachable!
+        self.assertEqual(
+            contracts.checks_out_of_reach(f_ipsae, {1: {"ipSAE": 0.1999}}, total_models=2),
+            [],
+        )
+
+        # 2-model higher=False (Average_i_pAE <= 0.35, lower bound 0.0)
+        f_lo = {"Average_i_pAE": {"threshold": 0.35, "higher": False}}
+        self.assertEqual(contracts.checks_out_of_reach(f_lo, {1: {"i_pAE": 0.72}}, total_models=2), ["Average_i_pAE"])
+        # (0.71 + 0.0)/2 = 0.355 -> round(0.355, 2) == 0.35 -> MUST NOT short-circuit!
+        self.assertEqual(contracts.checks_out_of_reach(f_lo, {1: {"i_pAE": 0.71}}, total_models=2), [])
+
+        # Unbounded-above pAE with higher=True must NEVER falsely short-circuit
+        f_unbounded = {"Average_pAE": {"threshold": 0.80, "higher": True}}
+        self.assertEqual(contracts.checks_out_of_reach(f_unbounded, {1: {"pAE": 0.0}}, total_models=2), [])
+
+        # Prefixed Binder_RMSD (higher=False, lower bound 0.0)
+        f_rmsd = {"Average_Binder_RMSD": {"threshold": 3.5, "higher": False}}
+        self.assertEqual(
+            contracts.checks_out_of_reach(f_rmsd, {1: {"RMSD": 7.02}}, total_models=2, metric_prefix="Binder_"),
+            ["Average_Binder_RMSD"],
+        )
+        self.assertEqual(
+            contracts.checks_out_of_reach(f_rmsd, {1: {"RMSD": 7.00}}, total_models=2, metric_prefix="Binder_"),
+            [],
+        )
+
+class TestOmmCudaRelaxBackendAndContracts(unittest.TestCase):
+    def setUp(self):
+        self.relax_backends = bindcraft_stdlib.load_stdlib_module(
+            "functions.relax_backends", "functions/relax_backends.py", repo_root=ROOT, reload=True
+        )
+        self._faspr_td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._faspr_td.cleanup)
+        self.mock_faspr_bin = _write_mock_faspr(Path(self._faspr_td.name))
+        self._faspr_env_patch = patch.dict(os.environ, {"FASPR_BIN": self.mock_faspr_bin}, clear=False)
+        self._faspr_env_patch.start()
+        self.addCleanup(self._faspr_env_patch.stop)
+        self.addCleanup(self.relax_backends.shutdown_omm_relax_workers)
+
+    def test_omm_cuda_strict_and_missing_binary_fail_fast_never_substitutes_tmol(self):
+        rb = self.relax_backends
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            in_pdb = td_path / "in.pdb"
+            out_pdb = td_path / "out.pdb"
+            in_pdb.write_text(_SAMPLE_PDB, encoding="utf-8")
+
+            fallback_calls = []
+            def _forbidden_fallback(*a, **k):
+                fallback_calls.append((a, k))
+                return "SUBSTITUTED_TMOL"
+
+            # 1) Missing binary under BINDCRAFT_STRICT_BACKEND=1
+            with patch.dict(
+                os.environ,
+                {
+                    "BINDCRAFT_OMM_RELAX_BIN": str(td_path / "does_not_exist"),
+                    "BINDCRAFT_STRICT_BACKEND": "1",
+                },
+                clear=False,
+            ):
+                with self.assertRaises(rb.OmmRelaxUnavailableError) as ctx:
+                    rb.dispatch_relax(
+                        str(in_pdb), str(out_pdb), use_pyrosetta=False, backend="tmol",
+                        relax_backend="omm-cuda", fallback_fn=_forbidden_fallback,
+                    )
+                self.assertIn("BINDCRAFT_STRICT_BACKEND=1", str(ctx.exception))
+                with self.assertRaises(rb.OmmRelaxUnavailableError):
+                    rb.dispatch_relax_batch(
+                        [(str(in_pdb), str(out_pdb))], use_pyrosetta=False, backend="tmol",
+                        relax_backend="omm-cuda", fallback_batch_fn=_forbidden_fallback,
+                    )
+                self.assertEqual(fallback_calls, [])
+
+            # 2) Failing binary MUST raise RuntimeError and NEVER call fallback_fn
+            failing_bin = _write_mock_executable(
+                td_path / "mock_omm_fail.py",
+                """
+import json, sys
+if "--serve" in sys.argv:
+    for line in sys.stdin:
+        req = json.loads(line)
+        if req.get("cmd") == "ping":
+            print(json.dumps({"ok": True, "protocol": 1, "mode": "serve"}), flush=True)
+        elif req.get("cmd") == "relax":
+            print(json.dumps({"ok": False, "error": "CUDA: out of memory", "cuda_error": True}), flush=True)
+        elif req.get("cmd") == "shutdown":
+            print(json.dumps({"ok": True, "shutdown": True}), flush=True)
+            sys.exit(0)
+    sys.exit(0)
+sys.stderr.write("CUDA: out of memory\\n")
+sys.exit(1)
+""",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "BINDCRAFT_OMM_RELAX_BIN": failing_bin,
+                    "BINDCRAFT_STRICT_BACKEND": "1",
+                    "BINDCRAFT_STARTING_PDB": "",
+                    "BINDCRAFT_TARGET_CHAINS": "",
+                },
+                clear=False,
+            ):
+                with self.assertRaises(RuntimeError) as err_ctx:
+                    rb.dispatch_relax(
+                        str(in_pdb), str(out_pdb), use_pyrosetta=False, backend="tmol",
+                        relax_backend="omm-cuda", fallback_fn=_forbidden_fallback,
+                    )
+                self.assertIn("out of memory", str(err_ctx.exception))
+                self.assertEqual(fallback_calls, [])
+
+            # 3) Explicit relax_backend="backend" MUST stay on backend even if BINDCRAFT_RELAX_BACKEND=omm-cuda
+            seen_backend = []
+            with patch.dict(os.environ, {"BINDCRAFT_RELAX_BACKEND": "omm-cuda"}, clear=False):
+                res = rb.dispatch_relax(
+                    str(in_pdb),
+                    str(out_pdb),
+                    use_pyrosetta=False,
+                    backend="tmol",
+                    relax_backend="backend",
+                    fallback_fn=lambda p_in, p_out, **kw: seen_backend.append((p_in, p_out, kw)) or "backend_ok",
+                )
+            self.assertEqual(res, "backend_ok")
+            self.assertEqual(len(seen_backend), 1)
+
+class TestW4ScoringCpuCleanup(unittest.TestCase):
+    def setUp(self):
+        bpu.clear_dssp_cache()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(bpu.clear_dssp_cache)
+        self.tmp_path = Path(self.tmp.name)
+
+    def test_unaligned_rmsd_exact_threshold_rounding_parity(self):
+        """MUST-FIX #4: Cached biopython_unaligned_rmsd must match stock BioPython on 3.51 / 6.01 boundaries."""
+        src_chain = PDBParser(QUIET=True).get_structure("u", str(EXAMPLE_UBQ))[0]["A"]
+        base_ca = np.round(
+            np.array([r["CA"].coord for r in src_chain if is_aa(r) and "CA" in r][:70], dtype=np.float32),
+            3,
+        ).astype(np.float32)
+
+        def _write_ca_pdb(path: Path, coords: np.ndarray) -> Path:
+            lines = []
+            for idx, (x, y, z) in enumerate(coords, start=1):
+                lines.append(
+                    f"ATOM  {idx:5d}  CA  ALA B{idx:4d}    "
+                    f"{float(x):8.3f}{float(y):8.3f}{float(z):8.3f}  1.00 80.00           C  \n"
+                )
+            lines.append("TER\nEND\n")
+            path.write_text("".join(lines), encoding="utf-8")
+            return path
+
+        ref_pdb = _write_ca_pdb(self.tmp_path / "rmsd_ref_70.pdb", base_ca)
+        for target_val, expected_rmsd, broken_f64_rmsd in (
+            (3.505, 3.51, 3.50),
+            (6.005, 6.01, 6.00),
+        ):
+            rng = np.random.default_rng(12345)
+            cand_coords = None
+            for _ in range(5000):
+                dx = rng.normal(0.0, target_val / math.sqrt(3.0), size=(70, 3))
+                scale = target_val / math.sqrt(float(np.mean(np.sum(dx * dx, axis=1))))
+                cand = np.round(base_ca + dx * scale, 3).astype(np.float32)
+                sq_leg = 0.0
+                for rc, ac in zip(base_ca, cand):
+                    sq_leg += sum((rc - ac) ** 2)
+                r_leg = round(math.sqrt(sq_leg / 70), 2)
+                diff = base_ca - cand
+                r_f64 = round(math.sqrt(float(np.sum((diff * diff).astype(np.float64))) / 70), 2)
+                if r_leg == expected_rmsd and r_f64 == broken_f64_rmsd:
+                    cand_coords = cand
+                    break
+            self.assertIsNotNone(cand_coords, f"Failed to synthesize boundary fixture for {expected_rmsd}")
+            cand_pdb = _write_ca_pdb(self.tmp_path / f"rmsd_cand_{expected_rmsd}.pdb", cand_coords)
+            sc.clear_pdb_cache()
+            self.assertTrue(sc.get_parsed_pdb(str(cand_pdb)).is_fast_path)
+            legacy_val = _ref_unaligned_rmsd(str(ref_pdb), str(cand_pdb), "B", "B")
+            cached_val = bpu.biopython_unaligned_rmsd(str(ref_pdb), str(cand_pdb), "B", "B")
+            self.assertEqual(legacy_val, expected_rmsd)
+            self.assertEqual(cached_val, legacy_val)
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,7 +43,9 @@ results/
 .python/
 .micromamba/
 .metaljax-src/
-.claude/
+.worktrees/
+.claude/*
+!.claude/settings.json
 mosaic/
 remote_artifacts/
 bindcraft_out/

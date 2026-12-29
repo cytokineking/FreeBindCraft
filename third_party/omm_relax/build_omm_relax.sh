@@ -103,6 +103,89 @@ try_auto_nvcc() {
     return 1
 }
 
+PIP_NVIDIA_ROOT=""
+
+discover_pip_nvidia_root_for_omm() {
+    local roots=() cand="" py_bin="" root="" inc_dir="" lib_dir=""
+    local has_rt_h=0 has_cg_h=0 has_rt_lib=0
+    if [[ -n "${_OMM_RELAX_PIP_NVIDIA_ROOT:-}" ]]; then
+        IFS=':' read -r -a roots <<< "${_OMM_RELAX_PIP_NVIDIA_ROOT}"
+    else
+        if [[ -n "${CONDA_PREFIX:-}" ]]; then
+            for cand in "${CONDA_PREFIX}"/lib/python*/site-packages/nvidia; do
+                [[ -d "${cand}" ]] && roots+=("${cand}")
+            done
+        fi
+        for py_bin in "${CONDA_PREFIX:+${CONDA_PREFIX}/bin/python}" "$(command -v python 2>/dev/null || true)" "$(command -v python3 2>/dev/null || true)"; do
+            [[ -n "${py_bin}" && -x "${py_bin}" ]] || continue
+            while IFS= read -r cand; do
+                [[ -n "${cand}" && -d "${cand}" ]] && roots+=("${cand}")
+            done < <("${py_bin}" - <<'PY' 2>/dev/null || true
+import importlib.util, os
+spec = importlib.util.find_spec("nvidia")
+for loc in (getattr(spec, "submodule_search_locations", None) or ()):
+    if os.path.isdir(loc):
+        print(os.path.realpath(loc))
+PY
+)
+        done
+    fi
+    for root in "${roots[@]}"; do
+        [[ -n "${root}" && -d "${root}" ]] || continue
+        has_rt_h=0; has_cg_h=0; has_rt_lib=0
+        for inc_dir in "${root}"/*/include; do
+            [[ -d "${inc_dir}" ]] || continue
+            [[ -f "${inc_dir}/cuda_runtime.h" ]] && has_rt_h=1
+            [[ -f "${inc_dir}/cooperative_groups.h" ]] && has_cg_h=1
+        done
+        for lib_dir in "${root}"/*/lib; do
+            [[ -d "${lib_dir}" ]] || continue
+            if [[ -f "${lib_dir}/libcudart_static.a" || -f "${lib_dir}/libcudart.so" || -f "${lib_dir}/libcudart.so.12" || -f "${lib_dir}/libcudart.so.13" ]]; then
+                has_rt_lib=1
+            fi
+        done
+        if [[ "${has_rt_h}" -eq 1 && "${has_cg_h}" -eq 1 && "${has_rt_lib}" -eq 1 ]]; then
+            resolve_realpath "${root}" || printf '%s\n' "${root}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+discover_pip_cuda_nvcc() {
+    local nv_root="" path_rest="" dir="" cand=""
+    nv_root="$(discover_pip_nvidia_root_for_omm)" || return 1
+    # Pair pip nvidia headers/libs with any executable nvcc (e.g. conda-forge cuda-nvcc-tools)
+    path_rest="${PATH:-}"
+    while [[ -n "${path_rest}" ]]; do
+        if [[ "${path_rest}" == *:* ]]; then
+            dir="${path_rest%%:*}"
+            path_rest="${path_rest#*:}"
+        else
+            dir="${path_rest}"
+            path_rest=""
+        fi
+        [[ -n "${dir}" ]] || continue
+        if [[ -f "${dir}/nvcc" && -x "${dir}/nvcc" ]]; then
+            resolve_realpath "${dir}/nvcc"
+            return 0
+        fi
+    done
+    for cand in \
+        "${CONDA_PREFIX:+${CONDA_PREFIX}/bin/nvcc}" \
+        "${CUDA_HOME:+${CUDA_HOME}/bin/nvcc}" \
+        "${CUDA_PATH:+${CUDA_PATH}/bin/nvcc}" \
+        "${CUDA_SEARCH_ROOT}/cuda/bin/nvcc" \
+        "${nv_root}/cuda_nvcc/bin/nvcc"
+    do
+        if [[ -n "${cand}" && -f "${cand}" && -x "${cand}" ]]; then
+            resolve_realpath "${cand}"
+            return 0
+        fi
+    done
+    return 1
+}
+
 discover_nvcc() {
     if [[ -n "${EXPLICIT_NVCC}" ]]; then
         if [[ -f "${EXPLICIT_NVCC}" && -x "${EXPLICIT_NVCC}" ]]; then
@@ -174,6 +257,10 @@ discover_nvcc() {
         printf '%s\n' "${best_nvcc}"
         return 0
     fi
+    if resolved="$(discover_pip_cuda_nvcc)"; then
+        printf '%s\n' "${resolved}"
+        return 0
+    fi
     return 1
 }
 
@@ -181,7 +268,7 @@ if ! NVCC_BIN="$(discover_nvcc)"; then
     if [[ -n "${EXPLICIT_NVCC}" ]]; then
         echo "Error: CUDA compiler '${EXPLICIT_NVCC}' not found or not executable." >&2
     else
-        echo "Error: usable CUDA compiler 'nvcc' (with cuda_runtime.h headers) not found on PATH, CONDA_PREFIX, CUDA_HOME, or ${CUDA_SEARCH_ROOT}/cuda*." >&2
+        echo "Error: usable CUDA compiler 'nvcc' (with cuda_runtime.h headers) not found on PATH, CONDA_PREFIX, CUDA_HOME, ${CUDA_SEARCH_ROOT}/cuda*, or pip nvidia-cuda-nvcc-cu12." >&2
     fi
     echo "Install the CUDA toolkit (nvcc) or set OMM_RELAX_NVCC=/path/to/nvcc." >&2
     exit 1
@@ -190,6 +277,50 @@ fi
 if [[ "${PRINT_NVCC}" -eq 1 ]]; then
     printf '%s\n' "${NVCC_BIN}"
     exit 0
+fi
+
+PIP_INC_FLAGS=()
+PIP_LINK_FLAGS=()
+REAL_NVCC_BIN="$(resolve_realpath "${NVCC_BIN}" || printf '%s\n' "${NVCC_BIN}")"
+if ! nvcc_has_headers "${REAL_NVCC_BIN}"; then
+    # Headerless nvcc (e.g. conda-forge cuda-nvcc-tools) paired with pip nvidia/*/include and nvidia/*/lib.
+    CAND_NV_ROOT="$(discover_pip_nvidia_root_for_omm 2>/dev/null || true)"
+    if [[ -z "${CAND_NV_ROOT}" ]]; then
+        _maybe_root="$(dirname "$(dirname "$(dirname "${REAL_NVCC_BIN}")")")"
+        if [[ -d "${_maybe_root}/cuda_runtime/include" ]]; then
+            CAND_NV_ROOT="${_maybe_root}"
+        fi
+    fi
+    if [[ -n "${CAND_NV_ROOT}" && -d "${CAND_NV_ROOT}" ]]; then
+        PIP_NVIDIA_ROOT="${CAND_NV_ROOT}"
+        for inc_dir in "${PIP_NVIDIA_ROOT}"/*/include; do
+            [[ -d "${inc_dir}" ]] || continue
+            PIP_INC_FLAGS+=("-I${inc_dir}")
+            [[ -d "${inc_dir}/cccl" ]] && PIP_INC_FLAGS+=("-I${inc_dir}/cccl")
+        done
+        RT_LIB_DIR=""
+        RT_MODE=""
+        RT_SONAME=""
+        for lib_dir in "${PIP_NVIDIA_ROOT}/cuda_runtime/lib" "${PIP_NVIDIA_ROOT}"/*/lib; do
+            [[ -d "${lib_dir}" ]] || continue
+            if [[ -f "${lib_dir}/libcudart_static.a" ]]; then
+                RT_LIB_DIR="${lib_dir}"; RT_MODE="static"; break
+            elif [[ -f "${lib_dir}/libcudart.so" ]]; then
+                RT_LIB_DIR="${lib_dir}"; RT_MODE="shared"; break
+            elif [[ -f "${lib_dir}/libcudart.so.13" ]]; then
+                RT_LIB_DIR="${lib_dir}"; RT_MODE="soname"; RT_SONAME="libcudart.so.13"; break
+            elif [[ -f "${lib_dir}/libcudart.so.12" ]]; then
+                RT_LIB_DIR="${lib_dir}"; RT_MODE="soname"; RT_SONAME="libcudart.so.12"; break
+            fi
+        done
+        if [[ "${RT_MODE}" == "static" ]]; then
+            PIP_LINK_FLAGS+=("-L${RT_LIB_DIR}")
+        elif [[ "${RT_MODE}" == "shared" ]]; then
+            PIP_LINK_FLAGS+=("-cudart" "shared" "-L${RT_LIB_DIR}" "-Xlinker" "-rpath,${RT_LIB_DIR}")
+        elif [[ "${RT_MODE}" == "soname" ]]; then
+            PIP_LINK_FLAGS+=("-cudart" "none" "-L${RT_LIB_DIR}" "-Xlinker" "-rpath,${RT_LIB_DIR}" "-l:${RT_SONAME}")
+        fi
+    fi
 fi
 
 NVCC_VER="$("${NVCC_BIN}" --version 2>&1 | tr '\n' ' ')"
@@ -315,7 +446,8 @@ SOURCES_SHA256="$({
 } | hash_cmd | awk '{print $1}')"
 
 BUILD_STAMP="$({
-    printf 'nvcc=%s\nflags=%s\nsources=%s\n' "${NVCC_VER}" "${GENCODE_FLAGS[*]}" "${SOURCES_SHA256}"
+    printf 'nvcc=%s\nflags=%s\npip_inc=%s\npip_link=%s\nsources=%s\n' \
+        "${NVCC_VER}" "${GENCODE_FLAGS[*]}" "${PIP_INC_FLAGS[*]:-}" "${PIP_LINK_FLAGS[*]:-}" "${SOURCES_SHA256}"
 } | hash_cmd | awk '{print $1}')"
 
 STAMP_FILE="${OUT_BIN}.sha256"
@@ -352,13 +484,15 @@ echo "Building omm-relax -> ${OUT_BIN} (${GENCODE_FLAGS[*]})"
     -O3 \
     -std=c++17 \
     "${GENCODE_FLAGS[@]}" \
+    "${PIP_INC_FLAGS[@]}" \
     -I"${SCRIPT_DIR}" \
     -o "${TMP_BIN}" \
     "${SCRIPT_DIR}/relax_main.cu" \
-    "${SCRIPT_DIR}/lbfgs/lbfgs.cpp"
+    "${SCRIPT_DIR}/lbfgs/lbfgs.cpp" \
+    "${PIP_LINK_FLAGS[@]}"
 
 chmod +x "${TMP_BIN}"
-"${TMP_BIN}" --help >/dev/null
+env -u LD_LIBRARY_PATH "${TMP_BIN}" --help >/dev/null
 printf '%s\n' "${BUILD_STAMP}" > "${TMP_STAMP}"
 write_meta "${TMP_META}"
 mv -f "${TMP_BIN}" "${OUT_BIN}"

@@ -2,7 +2,7 @@
 # NOTE: Built images download AlphaFold2 parameters (CC-BY-4.0) and NVIDIA proprietary
 # CUDA / cuEquivariance wheels. Redistribute an image containing PyRosetta only if your
 # applicable PyRosetta agreement expressly permits that distribution.
-# See /app/LICENSE and /app/THIRD_PARTY_LICENSES.md.
+# See /app/LICENSE, /app/AGENTS.md, /app/CLAUDE.md, /app/LICENSES/, and /app/THIRD_PARTY_LICENSES.md.
 FROM nvidia/cuda:12.9.1-base-ubuntu22.04 AS repo-src
 ARG WITH_PYROSETTA=false
 COPY . /src
@@ -24,9 +24,13 @@ FROM nvidia/cuda:12.9.1-base-ubuntu22.04
 LABEL org.opencontainers.image.vendor="Ariax Bio, LLC"
 LABEL org.opencontainers.image.source="https://github.com/cytokineking/FreeBindCraft"
 LABEL org.opencontainers.image.description="FreeBindCraft GPU runtime"
-LABEL bio.ariax.freebindcraft.license="LicenseRef-AriaxBio-SAL-1.0" \
+LABEL bio.ariax.freebindcraft.license="LicenseRef-AriaxBio-SAL-1.2" \
       bio.ariax.freebindcraft.license-file="/app/LICENSE" \
-      bio.ariax.freebindcraft.third-party-notices="/app/THIRD_PARTY_LICENSES.md"
+      bio.ariax.freebindcraft.agents-policy-file="/app/AGENTS.md" \
+      bio.ariax.freebindcraft.claude-policy-file="/app/CLAUDE.md" \
+      bio.ariax.freebindcraft.licenses-dir="/app/LICENSES" \
+      bio.ariax.freebindcraft.third-party-notices="/app/LICENSES/THIRD_PARTY_NOTICES.md" \
+      bio.ariax.freebindcraft.third-party-licenses="/app/THIRD_PARTY_LICENSES.md"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Etc/UTC
@@ -50,7 +54,8 @@ RUN apt-get update && \
 
 # Install Miniforge (Conda) at /miniforge3
 ENV CONDA_DIR=/miniforge3
-RUN wget -q https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O /tmp/miniforge.sh && \
+RUN curl -fLsS --retry 5 --retry-delay 3 --connect-timeout 30 --speed-time 30 --speed-limit 10240 \
+      https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -o /tmp/miniforge.sh && \
     bash /tmp/miniforge.sh -b -p ${CONDA_DIR} && \
     rm -f /tmp/miniforge.sh
 
@@ -78,13 +83,19 @@ RUN chmod +x /app/functions/dssp || true && \
 # Allow toggling PyRosetta install at build-time
 ARG WITH_PYROSETTA=false
 ARG WITH_TMOL=true
+ARG WITH_ARIAX_FORMERS=true
+ARG ARIAX_FORMERS_SPEC="ariax-formers>=0.1.0"
 ENV WITH_PYROSETTA=${WITH_PYROSETTA} \
-    WITH_TMOL=${WITH_TMOL}
-RUN bash -lc 'source ${CONDA_DIR}/etc/profile.d/conda.sh && \
-    EXTRA=""; \
-    if [ "${WITH_PYROSETTA}" != "true" ]; then EXTRA="--no-pyrosetta"; fi; \
-    if [ "${WITH_TMOL}" != "true" ]; then EXTRA="${EXTRA} --no-tmol"; fi; \
-    bash /app/install_bindcraft.sh --pkg_manager conda --skip-gpu-check ${EXTRA} && \
+    WITH_TMOL=${WITH_TMOL} \
+    WITH_ARIAX_FORMERS=${WITH_ARIAX_FORMERS} \
+    FREEBINDCRAFT_ARIAX_FORMERS_SPEC=${ARIAX_FORMERS_SPEC}
+RUN bash -lc 'source "${CONDA_DIR}/etc/profile.d/conda.sh" && \
+    EXTRA_ARGS=(); \
+    if [ "${WITH_PYROSETTA}" != "true" ]; then EXTRA_ARGS+=(--no-pyrosetta); fi; \
+    if [ "${WITH_TMOL}" != "true" ]; then EXTRA_ARGS+=(--no-tmol); fi; \
+    if [ "${WITH_ARIAX_FORMERS}" != "true" ]; then EXTRA_ARGS+=(--no-ariax-formers); \
+    elif [ -n "${FREEBINDCRAFT_ARIAX_FORMERS_SPEC}" ]; then EXTRA_ARGS+=(--ariax-formers "${FREEBINDCRAFT_ARIAX_FORMERS_SPEC}"); fi; \
+    bash /app/install_bindcraft.sh --pkg_manager conda --cuda-profile --skip-gpu-check "${EXTRA_ARGS[@]}" && \
     conda clean -afy && rm -rf /root/.cache/pip'
 
 # Default environment

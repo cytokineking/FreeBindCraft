@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Typed repository contracts, backend capabilities, and schema validators.
 
@@ -52,6 +52,11 @@ MOL1_SCORE_COLUMNS: tuple[str, ...] = (
     "Mol1_Pose_Pass",
     "Mol1_Interface_ipTM",
     "Mol1_Best_Interface_ipTM",
+    "Mol1_iB_RMSD",
+    "Mol1_Epitope_RMSD",
+    "Mol1_Fnat",
+    "Mol1_Contact_Precision",
+    "Mol1_Ref_Contacts",
     "Mol1_Binder_RMSD",
     "Mol1_Binder_Chain_ipTM",
     "Mol1_Chain_Pair_ipTM",
@@ -90,7 +95,7 @@ def resolve_rank_by_column(rank_by: str) -> str:
 
 
 def is_mol1_rank_by(rank_by: str | None) -> bool:
-    """Return True iff ``rank_by`` selects Mol-1 3-tier ranking."""
+    """Return True iff ``rank_by`` selects Mol-1 4-tier ranking."""
     return isinstance(rank_by, str) and rank_by.strip() in ("mol1", "Mol1_Interface_ipTM")
 
 
@@ -115,11 +120,14 @@ def parse_finite_float(val: object) -> float | None:
 
 
 def mol1_rank_sort_key(row: Mapping[str, object]) -> tuple[int, int, float, float, float, str]:
-    """Canonical strict 3-tier sort key for Mol-1 ranked designs.
+    """Canonical strict 4-tier sort key for Mol-1 ranked designs.
 
     - Tier 0 (qualified): ``Mol1_Status == "ok"`` with finite ``Mol1_Interface_ipTM``.
-    - Tier 1 (disqualified): ``pose_mismatch`` (sub-tier 0) strictly before ``clash`` (sub-tier 1).
-    - Tier 2 (failed / unscored): ranked by ``Average_i_pTM`` descending, then ``Design``.
+    - Tier 1 (unverified pose): ``Mol1_Status == "unverified_pose"`` with finite
+      ``Mol1_Interface_ipTM`` (clash-free, but sparse/degenerate interface or
+      unresolved large-homomer symmetry).
+    - Tier 2 (disqualified): ``pose_mismatch`` (sub-tier 0) strictly before ``clash`` (sub-tier 1).
+    - Tier 3 (failed / unscored): ranked by ``Average_i_pTM`` descending, then ``Design``.
     """
     raw_status = row.get("Mol1_Status")
     status = "" if raw_status is None else str(raw_status).strip()
@@ -142,9 +150,18 @@ def mol1_rank_sort_key(row: Mapping[str, object]) -> tuple[int, int, float, floa
             -(af2_iptm if af2_iptm is not None else float("-inf")),
             design,
         )
-    if status in ("pose_mismatch", "clash"):
+    if status == "unverified_pose" and iface is not None:
         return (
             1,
+            0,
+            -iface,
+            -(best_iface if best_iface is not None else float("-inf")),
+            -(af2_iptm if af2_iptm is not None else float("-inf")),
+            design,
+        )
+    if status in ("pose_mismatch", "clash"):
+        return (
+            2,
             0 if status == "pose_mismatch" else 1,
             -(iface if iface is not None else float("-inf")),
             -(best_iface if best_iface is not None else float("-inf")),
@@ -152,7 +169,7 @@ def mol1_rank_sort_key(row: Mapping[str, object]) -> tuple[int, int, float, floa
             design,
         )
     return (
-        2,
+        3,
         0,
         -(af2_iptm if af2_iptm is not None else float("-inf")),
         0.0,

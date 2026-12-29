@@ -1,6 +1,6 @@
 # Portions Copyright (c) 2024 Martin Pacesa (MIT License; see THIRD_PARTY_LICENSES.md).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 
 ####################################
 ############## ColabDesign functions
@@ -324,7 +324,16 @@ def build_validation_fori_fn(model, *, use_lean_prev=True):
             aux["prev"] = mask_padded_prev(aux["prev"], shared_inputs["seq_mask"])
         return loss, aux
 
-    return jax.jit(_fori_predict)
+    from . import ariax_formers_bridge
+
+    return ariax_formers_bridge.wrap_af2_jitted_callable(
+        _fori_predict,
+        cfg=getattr(model, "_cfg", None),
+        stopped_recycle=False,
+        model_params_idx=1,
+        inputs_idx=2,
+        jax_mod=jax,
+    )
 
 
 def _all_loss_callbacks_prev_readonly(model):
@@ -431,6 +440,22 @@ def _clear_metal_cache():
         clear_metal_cache()
     except Exception:
         pass
+
+
+def _clear_metal_val_cache(model=None):
+    """Clear compiled batched-validation vmap caches on evicted/reset models."""
+    if model is not None and "_fbc_metal_vmap_val_cache" not in getattr(model, "__dict__", {}):
+        return 0
+    mbv = sys.modules.get("functions.metal_batched_val")
+    if mbv is not None and hasattr(mbv, "clear_metal_val_cache"):
+        return mbv.clear_metal_val_cache(model)
+    if model is not None:
+        cache = getattr(model, "__dict__", {}).pop("_fbc_metal_vmap_val_cache", None)
+        if isinstance(cache, dict):
+            n = len(cache)
+            cache.clear()
+            return n
+    return 0
 
 
 def _tree_has_deleted_array(tree):
@@ -540,14 +565,34 @@ def _resolve_backend_pad_limits(
     eff_upper = upper_limit
     eff_disallow = disallow_above_limit
     if eff_backend == "metal":
-        m_lim, m_up, m_disallow = af2_padding.resolve_metal_pad_limits()
+        if validation_only:
+            m_lim, m_up, m_disallow = af2_padding.resolve_metal_pad_limits(validation_only=True)
+            lim = m_lim if cuda_limit is None else cuda_limit
+            if int(lim) == m_lim:
+                if eff_upper is None:
+                    eff_upper = m_up
+                if eff_disallow is None:
+                    eff_disallow = m_disallow
+            return eff_backend, lim, lim, eff_upper, eff_disallow
+        m_lim, m_up, m_disallow = af2_padding.resolve_metal_pad_limits(validation_only=False)
+        m_vlim = af2_padding.resolve_metal_pad_limits(validation_only=True)[0]
         lim = m_lim if cuda_limit is None else cuda_limit
-        vlim = lim if validation_only else (m_lim if cuda_val_limit is None else cuda_val_limit)
-        if int(lim) == m_lim and int(vlim) == m_lim:
+        vlim = m_vlim if cuda_val_limit is None else cuda_val_limit
+        if int(lim) == m_lim:
             if eff_upper is None:
                 eff_upper = m_up
             if eff_disallow is None:
                 eff_disallow = m_disallow
+        return eff_backend, lim, vlim, eff_upper, eff_disallow
+
+    if eff_backend == "tpu":
+        from . import tpu_utils
+
+        if validation_only:
+            lim = tpu_utils.tpu_unchunked_max_len(validation_only=True) if cuda_limit is None else cuda_limit
+            return eff_backend, lim, lim, eff_upper, eff_disallow
+        lim = tpu_utils.tpu_unchunked_max_len(validation_only=False) if cuda_limit is None else cuda_limit
+        vlim = tpu_utils.tpu_unchunked_max_len(validation_only=True) if cuda_val_limit is None else cuda_val_limit
         return eff_backend, lim, vlim, eff_upper, eff_disallow
 
     if validation_only:
@@ -656,7 +701,8 @@ class TrajectoryDesignRuntime:
         if not ok_cfg:
             return None, length_i, False
         lrange = self._effective_length_range()
-        if mode == "auto" and lrange is None:
+        allow_tpu_align = eff_backend == "tpu" and af2_padding.tpu_align32_enabled()
+        if mode == "auto" and lrange is None and not allow_tpu_align:
             return None, length_i, False
         t_len = self._get_target_len(starting_pdb, chain, target_key=target_key)
         if t_len is None:
@@ -689,7 +735,12 @@ class TrajectoryDesignRuntime:
             effective_total=max_tot if max_tot is not None else (t_len + length_i),
             effective_vram_gib=eff_vram,
         )
-        if mode == "auto" and lrange is not None and (lrange[1] - lrange[0] + 1) <= eff_slots:
+        if (
+            mode == "auto"
+            and lrange is not None
+            and (lrange[1] - lrange[0] + 1) <= eff_slots
+            and not allow_tpu_align
+        ):
             return None, length_i, False
         cap, active = af2_padding.resolve_design_capacity(
             t_len + length_i,
@@ -736,6 +787,7 @@ class TrajectoryDesignRuntime:
                 self.model = self.initial_opt = self._warm_snapshot = None
                 self._active_cache_key = None
             _release_af_model_state(model)
+            _clear_metal_val_cache(model)
             if hasattr(model, "_fbc_zero_prev_cache"):
                 delattr(model, "_fbc_zero_prev_cache")
 
@@ -818,6 +870,7 @@ class TrajectoryDesignRuntime:
         """
         from . import runtime_lifecycle
         for model in [self.model] + [entry[0] for entry in self._length_cache.values()]:
+            _clear_metal_val_cache(model)
             if hasattr(model, "_fbc_zero_prev_cache"):
                 delattr(model, "_fbc_zero_prev_cache")
         del model
@@ -933,13 +986,14 @@ class TrajectoryDesignRuntime:
                 prev_model = self.model if self.model is not cached_model else None
                 self.model = self.initial_opt = self._warm_snapshot = None
                 self._active_cache_key = None
+                _clear_metal_val_cache(cached_model)
                 runtime_lifecycle.release_transient_buffers(
-                    prev_model, cached_model, drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                    prev_model, cached_model, drop_prev_cache=True, clear_jax_caches=False, force_metal_cache_clear=True, cdu_mod=cdu_mod
                 )
             else:
                 if self.model is not None and self.model is not cached_model:
                     runtime_lifecycle.release_transient_buffers(
-                        self.model, clear_jax_caches=False, cdu_mod=cdu_mod
+                        self.model, clear_jax_caches=False, force_metal_cache_clear=True, cdu_mod=cdu_mod
                     )
                 self.model, self.initial_opt, self._warm_snapshot = cached_model, cached_opt, cached_snap
         elif self.max_cached_lengths > 1 and self._length_cache:
@@ -953,7 +1007,7 @@ class TrajectoryDesignRuntime:
                 or runtime_lifecycle.should_hard_reset_on_pressure(cdu_mod)
             )
             runtime_lifecycle.release_transient_buffers(
-                clear_jax_caches=hard_reset, cdu_mod=cdu_mod
+                clear_jax_caches=hard_reset, force_metal_cache_clear=True, cdu_mod=cdu_mod
             )
         elif self.model is not None:
             # CUDA prep chooses its subbatch regime on construction across both gradient and forward caps.
@@ -1213,9 +1267,24 @@ class ValidationModelRuntime:
         if mode == "off":
             return None, length_i, False
         lrange = self._effective_length_range()
-        if mode == "auto" and lrange is None:
+        eff_backend_hint = (
+            str(backend).lower()
+            if backend is not None
+            else (
+                str(jax.default_backend()).lower()
+                if hasattr(jax, "default_backend")
+                else "cpu"
+            )
+        )
+        allow_tpu_align = eff_backend_hint == "tpu" and af2_padding.tpu_align32_enabled()
+        if mode == "auto" and lrange is None and not allow_tpu_align:
             return None, length_i, False
-        if mode == "auto" and (lrange[1] - lrange[0] + 1) <= self.max_complex_lengths:
+        if (
+            mode == "auto"
+            and lrange is not None
+            and (lrange[1] - lrange[0] + 1) <= self.max_complex_lengths
+            and not allow_tpu_align
+        ):
             return None, length_i, False
         t_len = self._get_target_len(starting_pdb, chain, target_key=target_key)
         if t_len is None:
@@ -1348,6 +1417,7 @@ class ValidationModelRuntime:
             self._binder_cache.clear()
             for model in retired:
                 _release_af_model_state(model)
+                _clear_metal_val_cache(model)
                 if hasattr(model, "_fbc_zero_prev_cache"):
                     delattr(model, "_fbc_zero_prev_cache")
             del retired, model
@@ -1467,6 +1537,7 @@ class ValidationModelRuntime:
                     self.complex_model = self.complex_signature = None
                     self._complex_cache.clear()
                     _release_af_model_state(old_model)
+                    _clear_metal_val_cache(old_model)
                     if hasattr(old_model, "_fbc_zero_prev_cache"):
                         delattr(old_model, "_fbc_zero_prev_cache")
                     del old_model
@@ -1491,18 +1562,19 @@ class ValidationModelRuntime:
                         if self.complex_model is cached_model:
                             self.complex_model = self.complex_signature = None
                         _release_af_model_state(cached_model)
+                        _clear_metal_val_cache(cached_model)
                         if hasattr(cached_model, "_fbc_zero_prev_cache"):
                             delattr(cached_model, "_fbc_zero_prev_cache")
                         del cached_model, cached_sig, cached
                         cached = None
                         runtime_lifecycle.release_transient_buffers(
-                            drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                            drop_prev_cache=True, clear_jax_caches=False, force_metal_cache_clear=True, cdu_mod=cdu_mod
                         )
                     else:
                         self._complex_cache.move_to_end(cache_key)
                         if self.complex_model is not None and self.complex_model is not cached_model:
                             runtime_lifecycle.release_transient_buffers(
-                                self.complex_model, reset_tmp_schema=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                                self.complex_model, reset_tmp_schema=True, clear_jax_caches=False, force_metal_cache_clear=True, cdu_mod=cdu_mod
                             )
                         self._sync_active_length(
                             length_i, complex_key=cache_key, binder_key=binder_key_for_len
@@ -1513,6 +1585,7 @@ class ValidationModelRuntime:
                     while len(self._complex_cache) >= self.max_complex_lengths:
                         _, (ev_model, _) = self._complex_cache.popitem(last=False)
                         _release_af_model_state(ev_model)
+                        _clear_metal_val_cache(ev_model)
                         if hasattr(ev_model, "_fbc_zero_prev_cache"):
                             delattr(ev_model, "_fbc_zero_prev_cache")
                         evicted.append(ev_model)
@@ -1528,7 +1601,7 @@ class ValidationModelRuntime:
                     if had_eviction:
                         hard_reset = runtime_lifecycle.should_hard_reset_on_pressure(cdu_mod)
                         runtime_lifecycle.release_transient_buffers(
-                            drop_prev_cache=True, clear_jax_caches=hard_reset, cdu_mod=cdu_mod
+                            drop_prev_cache=True, clear_jax_caches=hard_reset, force_metal_cache_clear=True, cdu_mod=cdu_mod
                         )
 
             fresh = self.complex_model is None
@@ -1638,6 +1711,7 @@ class ValidationModelRuntime:
                 self.complex_model = self.complex_signature = None
                 self._complex_cache.pop(cache_key, None)
                 _release_af_model_state(failed)
+                _clear_metal_val_cache(failed)
                 if failed is not None and hasattr(failed, "_fbc_zero_prev_cache"):
                     delattr(failed, "_fbc_zero_prev_cache")
                 del failed
@@ -1695,6 +1769,7 @@ class ValidationModelRuntime:
                     self.binder_model = self.binder_signature = None
                     self._binder_cache.clear()
                     _release_af_model_state(old_model)
+                    _clear_metal_val_cache(old_model)
                     if hasattr(old_model, "_fbc_zero_prev_cache"):
                         delattr(old_model, "_fbc_zero_prev_cache")
                     del old_model
@@ -1711,18 +1786,19 @@ class ValidationModelRuntime:
                         if self.binder_model is cached_model:
                             self.binder_model = self.binder_signature = None
                         _release_af_model_state(cached_model)
+                        _clear_metal_val_cache(cached_model)
                         if hasattr(cached_model, "_fbc_zero_prev_cache"):
                             delattr(cached_model, "_fbc_zero_prev_cache")
                         del cached_model, cached_sig, cached
                         cached = None
                         runtime_lifecycle.release_transient_buffers(
-                            drop_prev_cache=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                            drop_prev_cache=True, clear_jax_caches=False, force_metal_cache_clear=True, cdu_mod=cdu_mod
                         )
                     else:
                         self._binder_cache.move_to_end(cache_key)
                         if self.binder_model is not None and self.binder_model is not cached_model:
                             runtime_lifecycle.release_transient_buffers(
-                                self.binder_model, reset_tmp_schema=True, clear_jax_caches=False, cdu_mod=cdu_mod
+                                self.binder_model, reset_tmp_schema=True, clear_jax_caches=False, force_metal_cache_clear=True, cdu_mod=cdu_mod
                             )
                         self._sync_active_length(
                             length_i,
@@ -1735,6 +1811,7 @@ class ValidationModelRuntime:
                     while len(self._binder_cache) >= self.max_binder_lengths:
                         _, (ev_model, _) = self._binder_cache.popitem(last=False)
                         _release_af_model_state(ev_model)
+                        _clear_metal_val_cache(ev_model)
                         if hasattr(ev_model, "_fbc_zero_prev_cache"):
                             delattr(ev_model, "_fbc_zero_prev_cache")
                         evicted.append(ev_model)
@@ -1752,7 +1829,7 @@ class ValidationModelRuntime:
                     if had_eviction:
                         hard_reset = runtime_lifecycle.should_hard_reset_on_pressure(cdu_mod)
                         runtime_lifecycle.release_transient_buffers(
-                            drop_prev_cache=True, clear_jax_caches=hard_reset, cdu_mod=cdu_mod
+                            drop_prev_cache=True, clear_jax_caches=hard_reset, force_metal_cache_clear=True, cdu_mod=cdu_mod
                         )
 
             fresh = self.binder_model is None
@@ -1819,6 +1896,7 @@ class ValidationModelRuntime:
                 self.binder_model = self.binder_signature = None
                 self._binder_cache.pop(cache_key, None)
                 _release_af_model_state(failed)
+                _clear_metal_val_cache(failed)
                 if failed is not None and hasattr(failed, "_fbc_zero_prev_cache"):
                     delattr(failed, "_fbc_zero_prev_cache")
                 del failed
@@ -2024,7 +2102,15 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
         vprint(f"[AF2] Stage 1 logits in {time.time()-t_logits:.2f}s")
 
         # determine pLDDT of best iteration according to lowest 'loss' value
-        initial_plddt = get_best_plddt(af_model, length)
+        if (not _ee_aborted_4s) and (not _has_valid_best_aux(af_model)):
+            _ee_aborted_4s = True
+            early_stage_failed = True
+            natural_exit_gate = "NONFINITE_GRAD"
+            update_failures(failure_csv, "Trajectory_NonFinite_Grad")
+            print("[NonFiniteGrad] Stage 1 produced no finite optimization step; aborting trajectory.")
+            initial_plddt = 0.0
+        else:
+            initial_plddt = get_best_plddt(af_model, length) if _has_valid_best_aux(af_model) else 0.0
         s1_passed = (not _ee_aborted_4s) and bool(initial_plddt > 0.65)
         if (not _ee_aborted_4s) and (not s1_passed):
             stock_s1_failed = True
@@ -2112,9 +2198,18 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
                         telemetry.add_sub("af2_s1b_logits_s", time.monotonic() - t_s1b_mono)
                     vprint(f"[AF2] Additional logits in {time.time()-t_logits2:.2f}s")
                     if not _ee_aborted_4s:
-                        af_model._tmp["seq_logits"] = af_model.aux["seq"]["logits"]
-                        logit_plddt = get_best_plddt(af_model, length)
-                        print("Optimised logit trajectory pLDDT: "+str(logit_plddt))
+                        if not _has_valid_best_aux(af_model):
+                            _ee_aborted_4s = True
+                            early_stage_failed = True
+                            natural_exit_gate = "NONFINITE_GRAD"
+                            update_failures(failure_csv, "Trajectory_NonFinite_Grad")
+                            print("[NonFiniteGrad] Stage 1b produced no finite optimization step; aborting trajectory.")
+                            logit_plddt = 0.0
+                        else:
+                            if isinstance(getattr(af_model, "aux", None), dict) and "seq" in af_model.aux:
+                                af_model._tmp["seq_logits"] = af_model.aux["seq"]["logits"]
+                            logit_plddt = get_best_plddt(af_model, length)
+                            print("Optimised logit trajectory pLDDT: "+str(logit_plddt))
                 else:
                     logit_plddt = initial_plddt
 
@@ -2139,7 +2234,15 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
                         telemetry.add_sub("af2_s2_soft_s", time.monotonic() - t_s2_mono)
                     vprint(f"[AF2] Softmax stage in {time.time()-t_soft:.2f}s")
                     if not _ee_aborted_4s:
-                        softmax_plddt = get_best_plddt(af_model, length)
+                        if not _has_valid_best_aux(af_model):
+                            _ee_aborted_4s = True
+                            early_stage_failed = True
+                            natural_exit_gate = "NONFINITE_GRAD"
+                            update_failures(failure_csv, "Trajectory_NonFinite_Grad")
+                            print("[NonFiniteGrad] Stage 2 produced no finite optimization step; aborting trajectory.")
+                            softmax_plddt = 0.0
+                        else:
+                            softmax_plddt = get_best_plddt(af_model, length)
                 else:
                     softmax_plddt = logit_plddt
 
@@ -2164,15 +2267,22 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
                         if telemetry is not None:
                             telemetry.add_sub("af2_s3_hard_s", time.monotonic() - t_s3_mono)
                         vprint(f"[AF2] One-hot stage in {time.time()-t_hard:.2f}s")
-                        onehot_plddt = get_best_plddt(af_model, length)
+                        if not _has_valid_best_aux(af_model):
+                            early_stage_failed = True
+                            natural_exit_gate = "NONFINITE_GRAD"
+                            update_failures(failure_csv, "Trajectory_NonFinite_Grad")
+                            print("[NonFiniteGrad] Stage 3 produced no finite optimization step; aborting trajectory.")
+                            onehot_plddt = 0.0
+                        else:
+                            onehot_plddt = get_best_plddt(af_model, length)
                     else:
                         onehot_plddt = softmax_plddt
 
-                    s3_passed = bool(onehot_plddt > 0.65)
+                    s3_passed = (not early_stage_failed) and bool(onehot_plddt > 0.65)
                     if (not s3_passed) and natural_exit_gate is None:
                         natural_exit_gate = "S3_125"
 
-                    if s3_passed or bypass_gates:
+                    if (not early_stage_failed) and (s3_passed or bypass_gates):
                         # perform greedy mutation optimisation
                         if s3_passed:
                             print("One-hot trajectory pLDDT good, continuing: "+str(onehot_plddt))
@@ -2191,7 +2301,7 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
                                 telemetry.record_step_durations("s4", s4_durs or [])
                             vprint(f"[AF2] PSSM semigreedy in {time.time()-t_pssm:.2f}s")
 
-                    else:
+                    elif not early_stage_failed:
                         early_stage_failed = True
                         update_failures(failure_csv, 'Trajectory_one-hot_pLDDT')
                         print("One-hot trajectory pLDDT too low to continue: "+str(onehot_plddt))
@@ -2214,6 +2324,25 @@ def binder_hallucination(design_name, starting_pdb, chain, target_hotspot_residu
     ### save trajectory PDB atomically via hidden sibling temp file so an abrupt kill
     ### mid-write never leaves a partial canonical trajectory PDB on disk
     t_post_mono = time.monotonic()
+    if not _has_valid_best_aux(af_model):
+        if not early_stage_failed:
+            early_stage_failed = True
+            natural_exit_gate = natural_exit_gate or "NONFINITE_GRAD"
+            update_failures(failure_csv, "Trajectory_NonFinite_Grad")
+            print("[NonFiniteGrad] Trajectory produced no finite best structure; skipping PDB save and MPNN.")
+        exit_gate = natural_exit_gate or "NONFINITE_GRAD"
+        if not isinstance(getattr(af_model, "aux", None), dict):
+            af_model.aux = {}
+        if not isinstance(af_model.aux.get("log"), dict):
+            af_model.aux["log"] = {}
+        af_model.aux["log"]["terminate"] = "LowConfidence"
+        af_model.aux["log"]["exit_gate"] = exit_gate
+        if telemetry is not None:
+            telemetry.add_sub("af2_traj_post_s", time.monotonic() - t_post_mono)
+            telemetry.exit_gate = exit_gate
+            telemetry.natural_exit_gate = natural_exit_gate or exit_gate
+        return af_model
+
     final_plddt = get_best_plddt(af_model, length)
     t_save = time.time()
     tmp_traj_pdb = os.path.join(
@@ -2371,6 +2500,144 @@ def relax_binder_complex(mpnn_design_name, prediction_models, design_paths, *, u
     return relax_pairs
 
 
+def _evaluate_complex_model_filters(
+    prediction_metrics,
+    model_num,
+    idx_m,
+    total_models,
+    prediction_stats,
+    filters,
+    pass_af2_filters,
+    filter_failures,
+    *,
+    early_prune,
+    save_all,
+):
+    """Build rounded complex stats dict and evaluate per-model + optional early-prune filters."""
+    raw_iptm_val = float(prediction_metrics['i_ptm'])
+    stats = {
+        'pLDDT': round(prediction_metrics['plddt'], 2),
+        'pTM': round(prediction_metrics['ptm'], 2),
+        'i_pTM': round(prediction_metrics['i_ptm'], 2),
+        'pAE': round(prediction_metrics['pae'], 2),
+        'i_pAE': round(prediction_metrics['i_pae'], 2),
+        'ipSAE': None,
+    }
+    prediction_stats[model_num + 1] = stats
+
+    filter_conditions = [
+        (f"{model_num+1}_pLDDT", 'pLDDT', True),
+        (f"{model_num+1}_pTM", 'pTM', True),
+        (f"{model_num+1}_i_pTM", 'i_pTM', True),
+        (f"{model_num+1}_pAE", 'pAE', False),
+        (f"{model_num+1}_i_pAE", 'i_pAE', False),
+    ]
+
+    for filter_name, stats_key, default_higher in filter_conditions:
+        filter_cfg = filters.get(filter_name, {})
+        threshold = filter_cfg.get("threshold")
+        if threshold is not None:
+            higher = filter_cfg.get("higher", default_higher)
+            metric_val = stats[stats_key]
+            if isinstance(metric_val, (float, np.floating)) and not math.isfinite(float(metric_val)):
+                pass_af2_filters = False
+                filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+            elif higher and metric_val < threshold:
+                pass_af2_filters = False
+                filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+            elif (not higher) and metric_val > threshold:
+                pass_af2_filters = False
+                filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+
+    if early_prune and pass_af2_filters and not save_all and (idx_m + 1) < total_models:
+        unreachable = checks_out_of_reach(
+            filters,
+            prediction_stats,
+            total_models=total_models,
+            allowed_metrics=("pLDDT", "pTM", "i_pTM", "pAE", "i_pAE"),
+            save_all=save_all,
+        )
+        if unreachable:
+            pass_af2_filters = False
+            for filter_name in unreachable:
+                filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+
+    return stats, raw_iptm_val, pass_af2_filters
+
+
+def _record_complex_ipsae(stats, pae_matrix, target_len, binder_len, *, raw_iptm_val, telemetry=None):
+    """Attach raw i_pTM and calculated ipSAE scores to a passing/saved complex stats dict."""
+    if math.isfinite(raw_iptm_val):
+        stats['_raw_i_ptm'] = raw_iptm_val
+    t_ipsae = time.monotonic()
+    try:
+        try:
+            ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len, return_raw=True)
+        except TypeError:
+            ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len)
+        ipsae_score = ipsae_result['ipSAE']
+        ipsae_raw_score = ipsae_result.get('ipSAE_raw', ipsae_score)
+    except Exception:
+        ipsae_score = None
+        ipsae_raw_score = None
+    if telemetry is not None:
+        telemetry.add_sub("ipsae_val_s", time.monotonic() - t_ipsae)
+    stats['ipSAE'] = ipsae_score
+    if isinstance(ipsae_raw_score, (int, float, np.floating)) and not isinstance(ipsae_raw_score, bool):
+        raw_ipsae_val = float(ipsae_raw_score)
+        if math.isfinite(raw_ipsae_val):
+            stats['_raw_ipSAE'] = raw_ipsae_val
+
+
+def _should_prune_monomer_after_model(stats, model_num, idx_m, total_models, binder_stats, filters, *, active_filters, save_all):
+    """Return True when remaining monomer models can be short-circuited safely."""
+    if not (active_filters and (idx_m + 1) < total_models):
+        return False
+    for stat_key, default_higher in (("pLDDT", True), ("pTM", True), ("pAE", False)):
+        f_cfg = filters.get(f"{model_num+1}_Binder_{stat_key}", {})
+        thr = f_cfg.get("threshold") if isinstance(f_cfg, dict) else None
+        if thr is not None and filter_value_fails(
+            stats[stat_key], float(thr), bool(f_cfg.get("higher", default_higher))
+        ):
+            return True
+    return bool(
+        checks_out_of_reach(
+            filters,
+            binder_stats,
+            total_models=total_models,
+            metric_prefix="Binder_",
+            allowed_metrics=("pLDDT", "pTM", "pAE"),
+            save_all=save_all,
+        )
+    )
+
+
+def _normalize_batch_candidates(candidates):
+    """Normalize candidate dicts or ``(seq, name)`` pairs into ``[(clean_seq, name), ...]``."""
+    normalized = []
+    for item in candidates:
+        if isinstance(item, dict):
+            seq_raw = item.get("seq") if "seq" in item else item["sequence"]
+            name = item.get("name") if "name" in item else item["design_name"]
+        else:
+            seq_raw, name = item
+        normalized.append((re.sub("[^A-Z]", "", str(seq_raw).upper()), str(name)))
+    return normalized
+
+
+def _build_batch_model_keys(prediction_model, key_gens, indices, num_recycles):
+    """Draw exact per-candidate ``(cycles, ...)`` key arrays matching scalar ``predict``."""
+    cycles = max(1, int(num_recycles) + 1)
+    keys_list = []
+    for idx in indices:
+        kgen = key_gens[idx]
+        if kgen is not None:
+            keys_list.append(jnp.stack([kgen() for _ in range(cycles)], axis=0))
+        else:
+            keys_list.append(jnp.stack([prediction_model.key() for _ in range(cycles)], axis=0))
+    return keys_list
+
+
 def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, target_pdb, chain, length, trajectory_pdb, prediction_models, advanced_settings, filters, design_paths, failure_csv, seed=None, use_pyrosetta=True, backend=None, telemetry=None, relax_backend=None, *, run_relax=True):
     prediction_stats = {}
 
@@ -2403,93 +2670,22 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
                 else:
                     telemetry.add_sub("af2_complex_m2plus_s", pred_s)
 
-            # Extract the five cheap AF2 statistics and evaluate early filters BEFORE
-            # serializing PDBs or running calculate_ipsae so rejected candidates skip
-            # discarded I/O and PAE postprocessing (unless save_all is explicitly enabled).
-            prediction_metrics = copy_dict(prediction_model.aux["log"]) # contains plddt, ptm, i_ptm, pae, i_pae
-            _raw_iptm_val = float(prediction_metrics['i_ptm'])
-            stats = {
-                'pLDDT': round(prediction_metrics['plddt'], 2), 
-                'pTM': round(prediction_metrics['ptm'], 2), 
-                'i_pTM': round(prediction_metrics['i_ptm'], 2), 
-                'pAE': round(prediction_metrics['pae'], 2), 
-                'i_pAE': round(prediction_metrics['i_pae'], 2),
-                'ipSAE': None,
-            }
-            prediction_stats[model_num+1] = stats
-
-            # List of filter conditions and corresponding rounded stats keys (aligned with check_filters)
-            filter_conditions = [
-                (f"{model_num+1}_pLDDT", 'pLDDT', True),
-                (f"{model_num+1}_pTM", 'pTM', True),
-                (f"{model_num+1}_i_pTM", 'i_pTM', True),
-                (f"{model_num+1}_pAE", 'pAE', False),
-                (f"{model_num+1}_i_pAE", 'i_pAE', False),
-            ]
-
-            # perform initial AF2 values filtering to determine whether to skip PDB/ipSAE/relaxation
-            for filter_name, stats_key, default_higher in filter_conditions:
-                filter_cfg = filters.get(filter_name, {})
-                threshold = filter_cfg.get("threshold")
-                if threshold is not None:
-                    higher = filter_cfg.get("higher", default_higher)
-                    metric_val = stats[stats_key]
-                    if isinstance(metric_val, (float, np.floating)) and not math.isfinite(float(metric_val)):
-                        pass_af2_filters = False
-                        filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
-                    elif higher and metric_val < threshold:
-                        pass_af2_filters = False
-                        filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
-                    elif (not higher) and metric_val > threshold:
-                        pass_af2_filters = False
-                        filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
-
-            # Short-circuit remaining complex models ONLY when opt-in early pruning is
-            # explicitly enabled (--early-filter-prune / BINDCRAFT_EARLY_FILTER_PRUNE=1),
-            # never under save_all=True or no_filters.json, preserving default CSV contracts.
-            if early_prune and pass_af2_filters and not save_all and (idx_m + 1) < len(prediction_models):
-                unreachable = checks_out_of_reach(
-                    filters,
-                    prediction_stats,
-                    total_models=len(prediction_models),
-                    allowed_metrics=("pLDDT", "pTM", "i_pTM", "pAE", "i_pAE"),
-                    save_all=save_all,
-                )
-                if unreachable:
-                    pass_af2_filters = False
-                    for filter_name in unreachable:
-                        filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
-
-            if idx_m == 0 and pass_af2_filters and telemetry is not None:
-                telemetry.counts["n_mpnn_m1_passed"] = telemetry.counts.get("n_mpnn_m1_passed", 0) + 1
-
-            if pass_af2_filters or save_all:
-                if math.isfinite(_raw_iptm_val):
-                    stats['_raw_i_ptm'] = _raw_iptm_val
-                prediction_model.save_pdb(complex_pdb)
-
-                # Calculate ipSAE from full PAE matrix
-                t_ipsae = time.monotonic()
-                try:
-                    pae_matrix = np.array(prediction_model.aux["pae"])
-                    target_len = prediction_model._target_len
-                    binder_len = prediction_model._binder_len
-                    try:
-                        ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len, return_raw=True)
-                    except TypeError:
-                        ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len)
-                    ipsae_score = ipsae_result['ipSAE']
-                    ipsae_raw_score = ipsae_result.get('ipSAE_raw', ipsae_score)
-                except Exception:
-                    ipsae_score = None
-                    ipsae_raw_score = None
-                if telemetry is not None:
-                    telemetry.add_sub("ipsae_val_s", time.monotonic() - t_ipsae)
-                stats['ipSAE'] = ipsae_score
-                if isinstance(ipsae_raw_score, (int, float, np.floating)) and not isinstance(ipsae_raw_score, bool):
-                    _raw_ipsae_val = float(ipsae_raw_score)
-                    if math.isfinite(_raw_ipsae_val):
-                        stats['_raw_ipSAE'] = _raw_ipsae_val
+            pass_af2_filters = _score_and_filter_complex_model(
+                prediction_model=prediction_model,
+                cand_aux=prediction_model.aux,
+                model_num=model_num,
+                idx_m=idx_m,
+                total_models=len(prediction_models),
+                complex_pdb=complex_pdb,
+                prediction_stats=prediction_stats,
+                pass_af2_filters=pass_af2_filters,
+                filter_failures=filter_failures,
+                filters=filters,
+                early_prune=early_prune,
+                save_all=save_all,
+                telemetry=telemetry,
+                save_pdb_fn=lambda path: prediction_model.save_pdb(path),
+            )
 
             if not pass_af2_filters:
                 break
@@ -2521,6 +2717,168 @@ def predict_binder_complex(prediction_model, binder_sequence, mpnn_design_name, 
                 os.remove(complex_pdb)
 
     return prediction_stats, pass_af2_filters, filter_failures
+
+
+def _predict_binder_complex_batch_metal(prediction_model, candidates, target_pdb, chain, length, trajectory_pdb, prediction_models, advanced_settings, filters, design_paths, failure_csv, seed=None, use_pyrosetta=True, backend=None, telemetry=None, relax_backend=None, *, run_relax=True, batch_size=None, max_batch_size=None):
+    """Metal ``metal_batched_val`` implementation for :func:`predict_binder_complex_batch`."""
+    from . import metal_batched_val
+
+    norm_cands = _normalize_batch_candidates(candidates)
+    n_cands = len(norm_cands)
+    if n_cands == 0:
+        return []
+
+    if batch_size is None:
+        total_len = metal_batched_val.get_model_total_len(prediction_model, fallback_len=length)
+        eff_batch = metal_batched_val.resolve_metal_val_batch_size(
+            total_len,
+            is_monomer=False,
+            subbatch_size=metal_batched_val.get_model_subbatch_size(prediction_model),
+        )
+    else:
+        eff_batch = max(1, int(batch_size))
+    if max_batch_size is not None:
+        eff_batch = min(eff_batch, max(1, int(max_batch_size)))
+
+    if (
+        eff_batch <= 1
+        or n_cands <= 1
+        or not metal_batched_val.supports_batched_af2_validation(prediction_model)
+    ):
+        return [
+            predict_binder_complex(
+                prediction_model,
+                seq_s,
+                name_s,
+                target_pdb,
+                chain,
+                length,
+                trajectory_pdb,
+                prediction_models,
+                advanced_settings,
+                filters,
+                design_paths,
+                failure_csv,
+                seed=seed,
+                use_pyrosetta=use_pyrosetta,
+                backend=backend,
+                telemetry=telemetry,
+                relax_backend=relax_backend,
+                run_relax=run_relax,
+            )
+            for seq_s, name_s in norm_cands
+        ]
+
+    save_all = bool(advanced_settings.get("save_all", False))
+    early_prune = early_filter_prune_enabled(advanced_settings.get("early_filter_prune"))
+    num_recycles = int(advanced_settings["num_recycles_validation"])
+    total_models = len(prediction_models)
+
+    states = [
+        {
+            "seq": seq_s,
+            "name": name_s,
+            "stats": {},
+            "pass": True,
+            "failures": {},
+            "active": True,
+            "pending_stats": None,
+            "pending_raw_iptm": None,
+            "key_gen": metal_batched_val.make_candidate_validation_key_gen(seed, name_s, "complex"),
+        }
+        for seq_s, name_s in norm_cands
+    ]
+    key_gens = [st["key_gen"] for st in states]
+
+    for idx_m, model_num in enumerate(prediction_models):
+        active_idxs = [
+            i for i, st in enumerate(states)
+            if st["active"]
+            and not os.path.exists(os.path.join(design_paths["MPNN"], f"{st['name']}_model{model_num+1}.pdb"))
+        ]
+        if not active_idxs:
+            continue
+        active_seqs = [states[i]["seq"] for i in active_idxs]
+        active_keys = _build_batch_model_keys(prediction_model, key_gens, active_idxs, num_recycles)
+
+        def _want_arrays(local_i, log_i, _idx_m=idx_m, _mnum=model_num, _aidxs=active_idxs):
+            st = states[_aidxs[local_i]]
+            cur_stats, raw_iptm_val, passed = _evaluate_complex_model_filters(
+                log_i,
+                _mnum,
+                _idx_m,
+                total_models,
+                st["stats"],
+                filters,
+                st["pass"],
+                st["failures"],
+                early_prune=early_prune,
+                save_all=save_all,
+            )
+            st["pass"] = passed
+            st["pending_stats"] = cur_stats
+            st["pending_raw_iptm"] = raw_iptm_val
+            if _idx_m == 0 and passed and telemetry is not None:
+                telemetry.counts["n_mpnn_m1_passed"] = telemetry.counts.get("n_mpnn_m1_passed", 0) + 1
+            return bool(passed or save_all)
+
+        def _on_cand(local_i, _log_i, aux_i, _mnum=model_num, _aidxs=active_idxs):
+            st = states[_aidxs[local_i]]
+            if (st["pass"] or save_all) and aux_i is not None:
+                complex_pdb = os.path.join(design_paths["MPNN"], f"{st['name']}_model{_mnum+1}.pdb")
+                metal_batched_val.save_validation_pdb(prediction_model, complex_pdb, aux_i)
+                _record_complex_ipsae(
+                    st["pending_stats"],
+                    np.array(aux_i["pae"]),
+                    prediction_model._target_len,
+                    prediction_model._binder_len,
+                    raw_iptm_val=st["pending_raw_iptm"],
+                    telemetry=telemetry,
+                )
+            st["pending_stats"] = None
+            st["pending_raw_iptm"] = None
+            if not st["pass"]:
+                st["active"] = False
+
+        metal_batched_val.run_batched_validation_model(
+            prediction_model,
+            active_seqs,
+            model_num=model_num,
+            num_recycles=num_recycles,
+            keys_per_candidate=active_keys,
+            batch_size=eff_batch,
+            want_arrays_fn=_want_arrays,
+            on_candidate=_on_cand,
+            telemetry=telemetry,
+            telemetry_sub_key=("af2_complex_m1_s" if idx_m == 0 else "af2_complex_m2plus_s"),
+            telemetry_iter0_key=("val_m1_iter0_s" if idx_m == 0 else None),
+        )
+
+    results = []
+    for st in states:
+        if st["failures"]:
+            update_failures(failure_csv, st["failures"])
+        if st["pass"]:
+            if telemetry is not None:
+                telemetry.counts["n_mpnn_af2_passed"] = telemetry.counts.get("n_mpnn_af2_passed", 0) + 1
+            if run_relax:
+                relax_binder_complex(
+                    st["name"],
+                    prediction_models,
+                    design_paths,
+                    use_pyrosetta=use_pyrosetta,
+                    backend=backend,
+                    telemetry=telemetry,
+                    relax_backend=relax_backend,
+                )
+        elif not save_all:
+            for model_num in prediction_models:
+                complex_pdb = os.path.join(design_paths["MPNN"], f"{st['name']}_model{model_num+1}.pdb")
+                if os.path.exists(complex_pdb):
+                    os.remove(complex_pdb)
+        results.append((st["stats"], st["pass"], st["failures"]))
+    return results
+
 
 # run prediction for binder alone
 def predict_binder_alone(prediction_model, binder_sequence, mpnn_design_name, length, trajectory_pdb, binder_chain, prediction_models, advanced_settings, design_paths, seed=None, use_pyrosetta=True, backend=None, telemetry=None, filters=None):
@@ -2571,27 +2929,605 @@ def predict_binder_alone(prediction_model, binder_sequence, mpnn_design_name, le
             # Short-circuit remaining monomer models when a per-model or Average_Binder_*
             # filter is already guaranteed to fail (strictly disabled under save_all=True
             # or no_filters.json). Skipped later models emit None in mpnn_design_stats.csv.
-            if active_filters and (idx_m + 1) < total_models:
-                per_model_failed = False
-                for stat_key, default_higher in (("pLDDT", True), ("pTM", True), ("pAE", False)):
-                    f_cfg = filters.get(f"{model_num+1}_Binder_{stat_key}", {})
-                    thr = f_cfg.get("threshold") if isinstance(f_cfg, dict) else None
-                    if thr is not None and filter_value_fails(
-                        stats[stat_key], float(thr), bool(f_cfg.get("higher", default_higher))
-                    ):
-                        per_model_failed = True
-                        break
-                if per_model_failed or checks_out_of_reach(
-                    filters,
-                    binder_stats,
-                    total_models=total_models,
-                    metric_prefix="Binder_",
-                    allowed_metrics=("pLDDT", "pTM", "pAE"),
-                    save_all=save_all,
-                ):
-                    break
+            if _should_prune_monomer_after_model(
+                stats, model_num, idx_m, total_models, binder_stats, filters,
+                active_filters=active_filters, save_all=save_all,
+            ):
+                break
 
     return binder_stats
+
+
+def _resolve_batched_validation_backend(
+    *,
+    val_backend: str | None = None,
+    max_batch_size: int | None = None,
+    max_batch_cap: int | None = None,
+) -> str:
+    """Resolve ``'metal'`` vs ``'cuda'`` batched validation backend deterministically."""
+    if val_backend is not None:
+        norm = str(val_backend).strip().lower()
+        if norm in ("metal", "cuda"):
+            return norm
+    try:
+        active_backend = str(jax.default_backend()).strip().lower()
+    except Exception:
+        active_backend = ""
+    if active_backend == "metal":
+        return "metal"
+    if active_backend in ("gpu", "cuda"):
+        return "cuda"
+    if max_batch_size is not None and max_batch_cap is None:
+        return "metal"
+    if max_batch_cap is not None and max_batch_size is None:
+        return "cuda"
+    metal_env = bool(
+        str(os.environ.get("FREEBINDCRAFT_METAL_VAL_BATCH_SIZE", "")).strip()
+        or str(os.environ.get("FREEBINDCRAFT_METAL_VAL_COMPLEX_BATCH_SIZE", "")).strip()
+    )
+    cuda_env = bool(str(os.environ.get("FREEBINDCRAFT_CUDA_VAL_BATCH_SIZE", "")).strip())
+    if metal_env and not cuda_env:
+        return "metal"
+    return "cuda"
+
+
+def _predict_binder_complex_batch_cuda(
+    prediction_model,
+    candidates,
+    target_pdb,
+    chain,
+    length,
+    trajectory_pdb,
+    prediction_models,
+    advanced_settings,
+    filters,
+    design_paths,
+    failure_csv,
+    seed=None,
+    use_pyrosetta=True,
+    backend=None,
+    telemetry=None,
+    relax_backend=None,
+    *,
+    run_relax=True,
+    batch_size=None,
+    max_batch_cap=None,
+):
+    """CUDA ``cuda_batched_val`` implementation for :func:`predict_binder_complex_batch`."""
+    norm_cands = _normalize_batch_candidates(candidates)
+    n_cands = len(norm_cands)
+    if n_cands == 0:
+        return []
+
+    from . import cuda_batched_val
+
+    cdu_mod = sys.modules.get(__name__)
+    num_recycles = int(advanced_settings["num_recycles_validation"])
+    use_traj_tmpl = bool(
+        advanced_settings.get("predict_initial_guess", False)
+        or advanced_settings.get("predict_bigbang", False)
+    )
+    pad_len = cuda_batched_val.model_padded_length(prediction_model)
+    if batch_size is None:
+        eff_bs = cuda_batched_val.cuda_val_batch_size(n_cands, padded_len=pad_len)
+    else:
+        eff_bs = max(1, min(cuda_batched_val.MAX_EXPLICIT_BATCH_SIZE, int(batch_size)))
+    if max_batch_cap is not None and int(max_batch_cap) >= 1:
+        eff_bs = min(eff_bs, int(max_batch_cap))
+
+    eligible = (
+        (not use_traj_tmpl)
+        and n_cands >= 2
+        and eff_bs > 1
+        and cuda_batched_val.supports_batched_validation(
+            prediction_model,
+            num_recycles=num_recycles,
+            require_io_methods=True,
+            cdu_mod=cdu_mod,
+        )[0]
+    )
+    if not eligible:
+        return [
+            predict_binder_complex(
+                prediction_model,
+                seq_i,
+                name_i,
+                target_pdb,
+                chain,
+                length,
+                trajectory_pdb,
+                prediction_models,
+                advanced_settings,
+                filters,
+                design_paths,
+                failure_csv,
+                seed=seed,
+                use_pyrosetta=use_pyrosetta,
+                backend=backend,
+                telemetry=telemetry,
+                relax_backend=relax_backend,
+                run_relax=run_relax,
+            )
+            for seq_i, name_i in norm_cands
+        ]
+
+    dev = jax.devices()[0]
+    seq_params_list = [
+        cuda_batched_val.encode_candidate_seq_params(prediction_model, seq_i, dev=dev, cdu_mod=cdu_mod)
+        for seq_i, _name_i in norm_cands
+    ]
+    key_fns = [
+        cuda_batched_val.make_candidate_key_fn(prediction_model, seed, name_i, "complex", cdu_mod=cdu_mod)
+        for _seq_i, name_i in norm_cands
+    ]
+
+    all_stats = [{} for _ in range(n_cands)]
+    pass_list = [True] * n_cands
+    failures_list = [{} for _ in range(n_cands)]
+    save_all = bool(advanced_settings.get("save_all", False))
+    early_prune = early_filter_prune_enabled(advanced_settings.get("early_filter_prune"))
+    total_models = len(prediction_models)
+    cycles = max(1, num_recycles + 1)
+
+    for idx_m, model_num in enumerate(prediction_models):
+        run_indices = [
+            i
+            for i in range(n_cands)
+            if pass_list[i]
+            and not os.path.exists(
+                os.path.join(design_paths["MPNN"], f"{norm_cands[i][1]}_model{model_num+1}.pdb")
+            )
+        ]
+        if not run_indices:
+            continue
+
+        keys_for_run = [
+            jnp.stack([key_fns[i]() for _ in range(cycles)], axis=0)
+            for i in run_indices
+        ]
+        t_pred = time.monotonic()
+        batch_outputs = cuda_batched_val.run_batched_validation_model(
+            prediction_model,
+            [seq_params_list[i] for i in run_indices],
+            model_num,
+            keys_for_run,
+            num_recycles=num_recycles,
+            batch_size=eff_bs,
+            max_batch_cap=max_batch_cap,
+            cdu_mod=cdu_mod,
+        )
+        pred_s = time.monotonic() - t_pred
+        if telemetry is not None:
+            if idx_m == 0:
+                telemetry.add_sub("af2_complex_m1_s", pred_s)
+                if telemetry.step_stats.get("val_m1_iter0_s") is None:
+                    telemetry.step_stats["val_m1_iter0_s"] = round(pred_s, 6)
+            else:
+                telemetry.add_sub("af2_complex_m2plus_s", pred_s)
+
+        for i, (loss_i, aux_i) in zip(run_indices, batch_outputs):
+            mpnn_design_name = norm_cands[i][1]
+            complex_pdb = os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb")
+            cand_aux = cuda_batched_val.materialize_colabdesign_aux(
+                prediction_model,
+                loss_i,
+                aux_i,
+                model_num=model_num,
+                num_recycles=num_recycles,
+            )
+            pass_list[i] = _score_and_filter_complex_model(
+                prediction_model=prediction_model,
+                cand_aux=cand_aux,
+                model_num=model_num,
+                idx_m=idx_m,
+                total_models=total_models,
+                complex_pdb=complex_pdb,
+                prediction_stats=all_stats[i],
+                pass_af2_filters=pass_list[i],
+                filter_failures=failures_list[i],
+                filters=filters,
+                early_prune=early_prune,
+                save_all=save_all,
+                telemetry=telemetry,
+                save_pdb_fn=lambda path, _aux=cand_aux: cuda_batched_val.save_model_pdb_from_aux(
+                    prediction_model, path, _aux
+                ),
+            )
+
+    results = []
+    for i, (_seq_i, mpnn_design_name) in enumerate(norm_cands):
+        if failures_list[i]:
+            update_failures(failure_csv, failures_list[i])
+        if pass_list[i]:
+            if telemetry is not None:
+                telemetry.counts["n_mpnn_af2_passed"] = telemetry.counts.get("n_mpnn_af2_passed", 0) + 1
+            if run_relax:
+                relax_binder_complex(
+                    mpnn_design_name,
+                    prediction_models,
+                    design_paths,
+                    use_pyrosetta=use_pyrosetta,
+                    backend=backend,
+                    telemetry=telemetry,
+                    relax_backend=relax_backend,
+                )
+        elif not save_all:
+            for model_num in prediction_models:
+                complex_pdb = os.path.join(design_paths["MPNN"], f"{mpnn_design_name}_model{model_num+1}.pdb")
+                if os.path.exists(complex_pdb):
+                    os.remove(complex_pdb)
+        results.append((all_stats[i], pass_list[i], failures_list[i]))
+
+    return results
+
+
+def predict_binder_complex_batch(
+    prediction_model,
+    candidates,
+    target_pdb,
+    chain,
+    length,
+    trajectory_pdb,
+    prediction_models,
+    advanced_settings,
+    filters,
+    design_paths,
+    failure_csv,
+    seed=None,
+    use_pyrosetta=True,
+    backend=None,
+    telemetry=None,
+    relax_backend=None,
+    *,
+    run_relax=True,
+    batch_size=None,
+    max_batch_size=None,
+    max_batch_cap=None,
+    val_backend=None,
+):
+    """Run T-batched complex AF2 validation across ``candidates`` with exact scalar fallback.
+
+    Dispatches to ``metal_batched_val`` on Apple Metal and ``cuda_batched_val`` on NVIDIA CUDA,
+    preserving per-candidate PRNG keys, PDB files, padded-length cropping, early-filter pruning
+    with model-outer survivor compaction, ``save_all`` semantics, failure cleanup, and telemetry.
+    """
+    eff_cap = max_batch_cap
+    if max_batch_size is not None:
+        eff_cap = int(max_batch_size) if eff_cap is None else min(int(eff_cap), int(max_batch_size))
+    target_val_backend = _resolve_batched_validation_backend(
+        val_backend=val_backend,
+        max_batch_size=max_batch_size,
+        max_batch_cap=max_batch_cap,
+    )
+    if target_val_backend == "metal":
+        return _predict_binder_complex_batch_metal(
+            prediction_model,
+            candidates,
+            target_pdb,
+            chain,
+            length,
+            trajectory_pdb,
+            prediction_models,
+            advanced_settings,
+            filters,
+            design_paths,
+            failure_csv,
+            seed=seed,
+            use_pyrosetta=use_pyrosetta,
+            backend=backend,
+            telemetry=telemetry,
+            relax_backend=relax_backend,
+            run_relax=run_relax,
+            batch_size=batch_size,
+            max_batch_size=eff_cap,
+        )
+    return _predict_binder_complex_batch_cuda(
+        prediction_model,
+        candidates,
+        target_pdb,
+        chain,
+        length,
+        trajectory_pdb,
+        prediction_models,
+        advanced_settings,
+        filters,
+        design_paths,
+        failure_csv,
+        seed=seed,
+        use_pyrosetta=use_pyrosetta,
+        backend=backend,
+        telemetry=telemetry,
+        relax_backend=relax_backend,
+        run_relax=run_relax,
+        batch_size=batch_size,
+        max_batch_cap=eff_cap,
+    )
+
+
+def predict_binders_alone_batch(
+    prediction_model,
+    candidates,
+    length,
+    trajectory_pdb,
+    binder_chain,
+    prediction_models,
+    advanced_settings,
+    design_paths,
+    seed=None,
+    use_pyrosetta=True,
+    backend=None,
+    telemetry=None,
+    filters=None,
+    *,
+    batch_size=None,
+    max_batch_cap=None,
+):
+    """CUDA ``jax.vmap`` counterpart to :func:`predict_binder_alone` for ``N <= 128`` monomers.
+
+    Preserves exact per-candidate PRNG keys, PDB files (``MPNN/Binder/{name}_model{m+1}.pdb``),
+    PDB alignment to ``trajectory_pdb``, rounded ``pLDDT``/``pTM``/``pAE`` stats,
+    per-model and ``checks_out_of_reach`` early-filter pruning with model-outer survivor
+    compaction, ``save_all``, and telemetry. Falls back cleanly to serial
+    :func:`predict_binder_alone` whenever batching is disabled, ``N > 128`` in auto mode,
+    or the model is ineligible.
+    """
+    norm_cands = _normalize_batch_candidates(candidates)
+    n_cands = len(norm_cands)
+    if n_cands == 0:
+        return []
+
+    from . import cuda_batched_val
+
+    cdu_mod = sys.modules.get(__name__)
+    num_recycles = int(advanced_settings["num_recycles_validation"])
+    pad_len = cuda_batched_val.model_padded_length(prediction_model)
+    if pad_len is None:
+        pad_len = int(length)
+    if batch_size is None:
+        eff_bs = cuda_batched_val.cuda_val_batch_size(n_cands, padded_len=pad_len)
+    else:
+        eff_bs = max(1, min(cuda_batched_val.MAX_EXPLICIT_BATCH_SIZE, int(batch_size)))
+    if max_batch_cap is not None and int(max_batch_cap) >= 1:
+        eff_bs = min(eff_bs, int(max_batch_cap))
+
+    eligible = (
+        n_cands >= 2
+        and eff_bs > 1
+        and cuda_batched_val.supports_batched_validation(
+            prediction_model,
+            num_recycles=num_recycles,
+            require_io_methods=True,
+            cdu_mod=cdu_mod,
+        )[0]
+    )
+    if not eligible:
+        return [
+            predict_binder_alone(
+                prediction_model,
+                seq_i,
+                name_i,
+                length,
+                trajectory_pdb,
+                binder_chain,
+                prediction_models,
+                advanced_settings,
+                design_paths,
+                seed=seed,
+                use_pyrosetta=use_pyrosetta,
+                backend=backend,
+                telemetry=telemetry,
+                filters=filters,
+            )
+            for seq_i, name_i in norm_cands
+        ]
+
+    dev = jax.devices()[0]
+    seq_params_list = [
+        cuda_batched_val.encode_candidate_seq_params(prediction_model, seq_i, dev=dev, cdu_mod=cdu_mod)
+        for seq_i, _name_i in norm_cands
+    ]
+    key_fns = [
+        cuda_batched_val.make_candidate_key_fn(prediction_model, seed, name_i, "monomer", cdu_mod=cdu_mod)
+        for _seq_i, name_i in norm_cands
+    ]
+
+    all_stats = [{} for _ in range(n_cands)]
+    active = [True] * n_cands
+    save_all = bool(advanced_settings.get("save_all", False))
+    early_prune = early_filter_prune_enabled(advanced_settings.get("early_filter_prune"))
+    active_filters = bool(early_prune and (not save_all) and filters and has_active_filters(filters))
+    total_models = len(prediction_models)
+    cycles = max(1, num_recycles + 1)
+
+    for idx_m, model_num in enumerate(prediction_models):
+        run_indices = [
+            i
+            for i in range(n_cands)
+            if active[i]
+            and not os.path.exists(
+                os.path.join(design_paths["MPNN/Binder"], f"{norm_cands[i][1]}_model{model_num+1}.pdb")
+            )
+        ]
+        if not run_indices:
+            continue
+
+        keys_for_run = [
+            jnp.stack([key_fns[i]() for _ in range(cycles)], axis=0)
+            for i in run_indices
+        ]
+        t_pred = time.monotonic()
+        batch_outputs = cuda_batched_val.run_batched_validation_model(
+            prediction_model,
+            [seq_params_list[i] for i in run_indices],
+            model_num,
+            keys_for_run,
+            num_recycles=num_recycles,
+            batch_size=eff_bs,
+            max_batch_cap=max_batch_cap,
+            cdu_mod=cdu_mod,
+        )
+        pred_s = time.monotonic() - t_pred
+        if telemetry is not None:
+            telemetry.add_sub("af2_monomer_s", pred_s)
+            if telemetry.step_stats.get("val_mono_iter0_s") is None:
+                telemetry.step_stats["val_mono_iter0_s"] = round(pred_s, 6)
+
+        for i, (loss_i, aux_i) in zip(run_indices, batch_outputs):
+            mpnn_design_name = norm_cands[i][1]
+            binder_alone_pdb = os.path.join(
+                design_paths["MPNN/Binder"], f"{mpnn_design_name}_model{model_num+1}.pdb"
+            )
+            cand_aux = cuda_batched_val.materialize_colabdesign_aux(
+                prediction_model,
+                loss_i,
+                aux_i,
+                model_num=model_num,
+                num_recycles=num_recycles,
+            )
+            cuda_batched_val.save_model_pdb_from_aux(prediction_model, binder_alone_pdb, cand_aux)
+            prediction_metrics = copy_dict(cand_aux["log"])
+
+            t_aln = time.monotonic()
+            align_pdbs(
+                trajectory_pdb,
+                binder_alone_pdb,
+                binder_chain,
+                "A",
+                use_pyrosetta=use_pyrosetta,
+                backend=backend,
+            )
+            if telemetry is not None:
+                telemetry.add_sub("monomer_align_rmsd_s", time.monotonic() - t_aln)
+
+            stats = {
+                "pLDDT": round(prediction_metrics["plddt"], 2),
+                "pTM": round(prediction_metrics["ptm"], 2),
+                "pAE": round(prediction_metrics["pae"], 2),
+            }
+            all_stats[i][model_num + 1] = stats
+
+            if _should_prune_monomer_after_model(
+                stats, model_num, idx_m, total_models, all_stats[i], filters,
+                active_filters=active_filters, save_all=save_all,
+            ):
+                active[i] = False
+
+    return all_stats
+
+
+def predict_binder_alone_batch(prediction_model, candidates, length, trajectory_pdb, binder_chain, prediction_models, advanced_settings, design_paths, seed=None, use_pyrosetta=True, backend=None, telemetry=None, filters=None, *, batch_size=None, max_batch_size=None):
+    """Metal T-batched monomer AF2 validation across ``candidates`` with exact scalar fallback.
+
+    Returns ``[binder_stats, ...]`` aligned 1:1 with ``candidates``.
+    """
+    from . import metal_batched_val
+
+    norm_cands = _normalize_batch_candidates(candidates)
+    n_cands = len(norm_cands)
+    if n_cands == 0:
+        return []
+
+    if batch_size is None:
+        total_len = metal_batched_val.get_model_total_len(prediction_model, fallback_len=length)
+        eff_batch = metal_batched_val.resolve_metal_val_batch_size(
+            total_len,
+            is_monomer=True,
+            subbatch_size=metal_batched_val.get_model_subbatch_size(prediction_model),
+        )
+    else:
+        eff_batch = max(1, int(batch_size))
+    if max_batch_size is not None:
+        eff_batch = min(eff_batch, max(1, int(max_batch_size)))
+
+    if (
+        eff_batch <= 1
+        or n_cands <= 1
+        or not metal_batched_val.supports_batched_af2_validation(prediction_model)
+    ):
+        return [
+            predict_binder_alone(
+                prediction_model,
+                seq_s,
+                name_s,
+                length,
+                trajectory_pdb,
+                binder_chain,
+                prediction_models,
+                advanced_settings,
+                design_paths,
+                seed=seed,
+                use_pyrosetta=use_pyrosetta,
+                backend=backend,
+                telemetry=telemetry,
+                filters=filters,
+            )
+            for seq_s, name_s in norm_cands
+        ]
+
+    save_all = bool(advanced_settings.get("save_all", False))
+    early_prune = early_filter_prune_enabled(advanced_settings.get("early_filter_prune"))
+    active_filters = bool(early_prune and (not save_all) and filters and has_active_filters(filters))
+    num_recycles = int(advanced_settings["num_recycles_validation"])
+    total_models = len(prediction_models)
+
+    states = [
+        {
+            "seq": seq_s,
+            "name": name_s,
+            "stats": {},
+            "active": True,
+            "key_gen": metal_batched_val.make_candidate_validation_key_gen(seed, name_s, "monomer"),
+        }
+        for seq_s, name_s in norm_cands
+    ]
+    key_gens = [st["key_gen"] for st in states]
+
+    for idx_m, model_num in enumerate(prediction_models):
+        active_idxs = [
+            i for i, st in enumerate(states)
+            if st["active"]
+            and not os.path.exists(os.path.join(design_paths["MPNN/Binder"], f"{st['name']}_model{model_num+1}.pdb"))
+        ]
+        if not active_idxs:
+            continue
+        active_seqs = [states[i]["seq"] for i in active_idxs]
+        active_keys = _build_batch_model_keys(prediction_model, key_gens, active_idxs, num_recycles)
+
+        def _on_cand(local_i, log_i, aux_i, _idx_m=idx_m, _mnum=model_num, _aidxs=active_idxs):
+            st = states[_aidxs[local_i]]
+            binder_alone_pdb = os.path.join(design_paths["MPNN/Binder"], f"{st['name']}_model{_mnum+1}.pdb")
+            if aux_i is not None:
+                metal_batched_val.save_validation_pdb(prediction_model, binder_alone_pdb, aux_i)
+                t_aln = time.monotonic()
+                align_pdbs(trajectory_pdb, binder_alone_pdb, binder_chain, "A", use_pyrosetta=use_pyrosetta, backend=backend)
+                if telemetry is not None:
+                    telemetry.add_sub("monomer_align_rmsd_s", time.monotonic() - t_aln)
+            stats = {
+                'pLDDT': round(log_i['plddt'], 2),
+                'pTM': round(log_i['ptm'], 2),
+                'pAE': round(log_i['pae'], 2),
+            }
+            st["stats"][_mnum + 1] = stats
+            if _should_prune_monomer_after_model(
+                stats, _mnum, _idx_m, total_models, st["stats"], filters,
+                active_filters=active_filters, save_all=save_all,
+            ):
+                st["active"] = False
+
+        metal_batched_val.run_batched_validation_model(
+            prediction_model,
+            active_seqs,
+            model_num=model_num,
+            num_recycles=num_recycles,
+            keys_per_candidate=active_keys,
+            batch_size=eff_batch,
+            on_candidate=_on_cand,
+            telemetry=telemetry,
+            telemetry_sub_key="af2_monomer_s",
+            telemetry_iter0_key="val_mono_iter0_s",
+        )
+
+    return [st["stats"] for st in states]
 
 _MPNN_RNG_LOCK = threading.RLock()
 
@@ -2697,6 +3633,114 @@ def mpnn_gen_sequence(trajectory_pdb, binder_chain, trajectory_interface_residue
     mpnn_sequences = mpnn_model.sample(temperature=advanced_settings["sampling_temp"], num=1, batch=advanced_settings["num_seqs"]) 
 
     return mpnn_sequences
+
+def _has_valid_best_aux(af_model) -> bool:
+    """Return True iff ``af_model._tmp['best']['aux']`` holds a valid optimization result."""
+    tmp = getattr(af_model, "_tmp", None)
+    if not isinstance(tmp, dict):
+        return False
+    best = tmp.get("best")
+    return isinstance(best, dict) and isinstance(best.get("aux"), dict)
+
+
+def _score_and_filter_complex_model(
+    *,
+    prediction_model,
+    cand_aux,
+    model_num: int,
+    idx_m: int,
+    total_models: int,
+    complex_pdb: str,
+    prediction_stats: dict,
+    pass_af2_filters: bool,
+    filter_failures: dict,
+    filters: dict,
+    early_prune: bool,
+    save_all: bool,
+    telemetry,
+    save_pdb_fn,
+) -> bool:
+    """Shared per-model complex AF2 scoring, early filtering, PDB write, and ipSAE computation."""
+    prediction_metrics = copy_dict(cand_aux["log"])
+    _raw_iptm_val = float(prediction_metrics["i_ptm"])
+    stats = {
+        "pLDDT": round(prediction_metrics["plddt"], 2),
+        "pTM": round(prediction_metrics["ptm"], 2),
+        "i_pTM": round(prediction_metrics["i_ptm"], 2),
+        "pAE": round(prediction_metrics["pae"], 2),
+        "i_pAE": round(prediction_metrics["i_pae"], 2),
+        "ipSAE": None,
+    }
+    prediction_stats[model_num + 1] = stats
+
+    filter_conditions = (
+        (f"{model_num+1}_pLDDT", "pLDDT", True),
+        (f"{model_num+1}_pTM", "pTM", True),
+        (f"{model_num+1}_i_pTM", "i_pTM", True),
+        (f"{model_num+1}_pAE", "pAE", False),
+        (f"{model_num+1}_i_pAE", "i_pAE", False),
+    )
+    for filter_name, stats_key, default_higher in filter_conditions:
+        filter_cfg = filters.get(filter_name, {})
+        threshold = filter_cfg.get("threshold")
+        if threshold is not None:
+            higher = filter_cfg.get("higher", default_higher)
+            metric_val = stats[stats_key]
+            if isinstance(metric_val, (float, np.floating)) and not math.isfinite(float(metric_val)):
+                pass_af2_filters = False
+                filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+            elif higher and metric_val < threshold:
+                pass_af2_filters = False
+                filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+            elif (not higher) and metric_val > threshold:
+                pass_af2_filters = False
+                filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+
+    if early_prune and pass_af2_filters and not save_all and (idx_m + 1) < total_models:
+        unreachable = checks_out_of_reach(
+            filters,
+            prediction_stats,
+            total_models=total_models,
+            allowed_metrics=("pLDDT", "pTM", "i_pTM", "pAE", "i_pAE"),
+            save_all=save_all,
+        )
+        if unreachable:
+            pass_af2_filters = False
+            for filter_name in unreachable:
+                filter_failures[filter_name] = filter_failures.get(filter_name, 0) + 1
+
+    if idx_m == 0 and pass_af2_filters and telemetry is not None:
+        telemetry.counts["n_mpnn_m1_passed"] = telemetry.counts.get("n_mpnn_m1_passed", 0) + 1
+
+    if pass_af2_filters or save_all:
+        if math.isfinite(_raw_iptm_val):
+            stats["_raw_i_ptm"] = _raw_iptm_val
+        save_pdb_fn(complex_pdb)
+
+        t_ipsae = time.monotonic()
+        try:
+            pae_matrix = np.array(cand_aux["pae"])
+            target_len = prediction_model._target_len
+            binder_len = prediction_model._binder_len
+            try:
+                ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len, return_raw=True)
+            except TypeError:
+                ipsae_result = calculate_ipsae(pae_matrix, target_len, binder_len)
+            ipsae_score = ipsae_result["ipSAE"]
+            ipsae_raw_score = ipsae_result.get("ipSAE_raw", ipsae_score)
+        except Exception:
+            ipsae_score = None
+            ipsae_raw_score = None
+        if telemetry is not None:
+            telemetry.add_sub("ipsae_val_s", time.monotonic() - t_ipsae)
+        stats["ipSAE"] = ipsae_score
+        if isinstance(ipsae_raw_score, (int, float, np.floating)) and not isinstance(ipsae_raw_score, bool):
+            _raw_ipsae_val = float(ipsae_raw_score)
+            if math.isfinite(_raw_ipsae_val):
+                stats["_raw_ipSAE"] = _raw_ipsae_val
+
+    return pass_af2_filters
+
 
 # Get pLDDT of best model
 def get_best_plddt(af_model, length):
