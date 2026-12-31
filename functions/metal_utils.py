@@ -4022,6 +4022,12 @@ def enable_metal_fast_kernels() -> dict:
     enabled = {}
     if jax.default_backend().lower() != 'metal':
         return enabled
+    # Defensively unpatch any pre-existing ariax-formers colabdesign .pth hook
+    # BEFORE applying FreeBindCraft's own Metal/graph patches so unpatch() never
+    # clobbers patches layered on top of ColabDesignPlugin.
+    from . import ariax_formers_bridge
+
+    ariax_formers_bridge.unpatch_colabdesign_plugin_if_active()
     has_plugin = metal_plugin_has_fbc_kernels()
     flash_info = _resolve_flash_eligibility()
     if has_plugin and _env_enabled('FREEBINDCRAFT_METAL_THREEFRY', '1'):
@@ -4096,4 +4102,9 @@ def enable_metal_fast_kernels() -> dict:
         # paths (non-empty extra_msa or monomer templates) never mix EvoPostOp with native trunk.
         if not afm_metal_active and evo_post_op_enabled():
             enabled['evo_post_op'] = enable_metal_evo_post_op()
+    else:
+        from . import ariax_formers_bridge
+
+        ariax_formers_bridge.set_metal_ariax_active(False, "fast_kernels_disabled")
+        ariax_formers_bridge.unpatch_colabdesign_plugin_if_active()
     return {k: v for k, v in enabled.items() if v}

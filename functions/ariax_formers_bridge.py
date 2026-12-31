@@ -509,6 +509,26 @@ def resolve_policy_signature_token(
 # ---------------------------------------------------------------------------
 
 
+def unpatch_colabdesign_plugin_if_active() -> bool:
+    """Defensively unpatch ``ariax-formers``'s ``colabdesign`` plugin if already loaded and active.
+
+    Pure ``sys.modules`` check (zero eager imports of ``ariax_formers`` or JAX).
+    Handles pre-1.1.0 ``ariax-formers`` ``.pth`` autoloaders or scripts that import
+    ``colabdesign`` before ``functions``.
+    """
+    plugins_mod = sys.modules.get("ariax_formers.plugins")
+    if plugins_mod is None:
+        return False
+    try:
+        cd_plugin = plugins_mod.get_plugin("colabdesign")
+        if getattr(cd_plugin, "active", False):
+            cd_plugin.unpatch()
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def activate_cuda_ariax_formers(
     *,
     cc: tuple[int, int] | None = None,
@@ -528,6 +548,8 @@ def activate_cuda_ariax_formers(
 
     if choice != "ariax" or reason not in ("auto_ariax_cuda", "explicit_ariax"):
         set_cuda_ariax_active(False, reason)
+        if choice != "ariax":
+            unpatch_colabdesign_plugin_if_active()
         if explicit_ariax and choice == "ariax":
             raise RuntimeError(
                 f"--kernel-backend ariax requested on CUDA, but ariax-formers is unavailable ({reason}). "
@@ -1054,6 +1076,8 @@ def activate_tpu_ariax_formers(
 
     if choice != "ariax" or reason not in ("auto_ariax_tpu", "explicit_ariax"):
         set_tpu_ariax_active(False, reason)
+        if choice != "ariax":
+            unpatch_colabdesign_plugin_if_active()
         if explicit_ariax and choice == "ariax":
             raise RuntimeError(
                 f"--kernel-backend ariax requested on Cloud TPU, but ariax-formers[tpu] is unavailable ({reason})."
@@ -1170,6 +1194,7 @@ def activate_metal_ariax_formers(
     choice, reason = resolve_metal_kernel_backend(caps=caps, environ=env)
     if choice != "ariax":
         set_metal_ariax_active(False, reason)
+        unpatch_colabdesign_plugin_if_active()
         if strict and parse_kernel_backend(environ=env) == "ariax":
             warnings.warn(
                 f"ariax-formers Metal M7/M8 full-trunk requires metaljax caps >= 0x4000 "

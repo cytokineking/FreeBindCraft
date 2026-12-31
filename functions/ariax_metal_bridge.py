@@ -1216,6 +1216,10 @@ def install_metal_ariax_hooks(*, caps: int) -> dict[str, Any]:
     if not backend.is_eligible("evo_trunk", caps=caps):
         return {"active": False, "reason": f"metal_trunk_disabled_caps_0x{int(caps):x}"}
 
+    from . import ariax_formers_bridge
+
+    ariax_formers_bridge.unpatch_colabdesign_plugin_if_active()
+
     ops: list[str] = []
     if _install_metal_get_model_hook():
         ops.append("metal_slab_injector")

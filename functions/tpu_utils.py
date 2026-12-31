@@ -929,6 +929,13 @@ def enable_tpu_fast_kernels() -> dict:
     if not is_tpu_backend():
         return enabled
 
+    # Defensively unpatch any pre-existing ariax-formers colabdesign .pth hook
+    # BEFORE applying FreeBindCraft's own TPU/graph patches so unpatch() never
+    # clobbers patches layered on top of ColabDesignPlugin.
+    from . import ariax_formers_bridge
+
+    ariax_formers_bridge.unpatch_colabdesign_plugin_if_active()
+
     # Always configure persistent XLA disk cache BEFORE any qualification JITs
     cache_dir = enable_tpu_compilation_cache()
     if cache_dir:
@@ -942,6 +949,7 @@ def enable_tpu_fast_kernels() -> dict:
         from . import ariax_formers_bridge, val_scan
 
         ariax_formers_bridge.set_tpu_ariax_active(False, "fast_kernels_disabled")
+        ariax_formers_bridge.unpatch_colabdesign_plugin_if_active()
         val_scan.set_val_single_trunk_scan_active(False)
         enable_tpu_unchunked_prep(max_len=384, val_max_len=512)
         return enabled

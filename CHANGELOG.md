@@ -5,6 +5,30 @@ For detailed hardware benchmarks, methodology, caveats, and raw provenance, see
 [benchmark methods and campaign data](performance_data/README.md) and the
 [benchmark record](performance_data/provenance/benchmark-record.md).
 
+## v3.0.1 (2026-12-31)
+
+Prevents `ariax-formers` `.pth` autoloader (`ariax-formers activate`) double-patching when
+running FreeBindCraft inside an activated virtualenv across Apple Silicon Metal, Cloud TPU,
+and NVIDIA CUDA:
+
+- **Explicit-API `.pth` autoloader target declaration (`functions/__init__.py`):**
+  - Declares `__ariax_formers_explicit_api_targets__ = ("colabdesign", "custom_design")`
+    immediately after `__ariax_formers_explicit_api__ = 1` (before importing `colabdesign`),
+    allowing `ariax-formers >= 1.1.0` `sitecustomize.py` to yield cleanly on `colabdesign`
+    while preserving pre-PJRT Metal setup and FreeBindCraft's explicit CUDA
+    `get_plugin("colabdesign").patch()` call.
+- **Pure-`sys.modules` defensive `ColabDesignPlugin` unpatch (`functions/ariax_formers_bridge.py`, `functions/ariax_metal_bridge.py`, `functions/ariax_tpu_bridge.py`, `functions/metal_utils.py`, `functions/tpu_utils.py`, `functions/cuda_utils.py`):**
+  - Adds zero-eager-import `unpatch_colabdesign_plugin_if_active()` to protect users on
+    pre-`1.1.0` `ariax-formers` `.pth` hooks or scripts that import `colabdesign` before
+    `functions`, running before Metal/TPU/graph patches are installed so `unpatch()` never
+    clobbers `af2_graph_patches` (`InvariantPointAttention`), as well as on non-`ariax`
+    (`--kernel-backend legacy|off`, `--no-fast-kernels`) early returns.
+- **Verification (`tests/test_ariax_formers_bridge.py`):**
+  - Verified live on Apple Silicon M5 Max (`MetalJAX 0.11.9+fbc8`, PyPI `ariax-formers==1.1.0`)
+    with `ariax-formers activate` enabled across normal import, adversarial `colabdesign`-first
+    import, `--no-fast-kernels`, and full `extras/check_apple_installation.py` (`0` NaNs, `0`
+    `UnexpectedTracerError`), plus expanded unit and AST hygiene tests.
+
 ## v3.0.0 (2026-12-29)
 
 Integrates the standalone [**`ariax-formers`**](https://github.com/cytokineking/ariax-formers) AlphaFold2 engine across all three

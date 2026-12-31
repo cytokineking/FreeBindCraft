@@ -2379,6 +2379,7 @@ def enable_cuda_fast_kernels() -> dict:
         from . import af2_kernels_pallas, ariax_formers_bridge, val_scan
 
         ariax_formers_bridge.set_cuda_ariax_active(False, "fast_kernels_disabled")
+        ariax_formers_bridge.unpatch_colabdesign_plugin_if_active()
         _CUDA_ACTIVE_FLASH_BACKEND = None
         af2_kernels_pallas.reset_pallas_validation_state()
         val_scan.set_val_single_trunk_scan_active(False)

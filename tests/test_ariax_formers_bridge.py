@@ -332,10 +332,13 @@ class TestAriaxFormersPolicyMatrix(unittest.TestCase):
             "Found private ariax_formers.*._* imports in functions/:\n" + "\n".join(violations),
         )
 
-        # Verify functions/__init__.py sets __ariax_formers_explicit_api__ = 1 BEFORE submodule imports
+        # Verify functions/__init__.py sets __ariax_formers_explicit_api__ = 1 and
+        # __ariax_formers_explicit_api_targets__ = ("colabdesign", "custom_design") BEFORE submodule imports
         init_path = functions_dir / "__init__.py"
         init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
         flag_lineno: int | None = None
+        targets_lineno: int | None = None
+        targets_value: tuple[object, ...] | None = None
         first_submod_import_lineno: int | None = None
         for stmt in init_tree.body:
             if isinstance(stmt, ast.Assign):
@@ -343,15 +346,32 @@ class TestAriaxFormersPolicyMatrix(unittest.TestCase):
                     if isinstance(target, ast.Name) and target.id == "__ariax_formers_explicit_api__":
                         if isinstance(stmt.value, ast.Constant) and stmt.value.value == 1:
                             flag_lineno = stmt.lineno
+                    elif isinstance(target, ast.Name) and target.id == "__ariax_formers_explicit_api_targets__":
+                        if isinstance(stmt.value, ast.Tuple) and all(
+                            isinstance(elt, ast.Constant) for elt in stmt.value.elts
+                        ):
+                            targets_lineno = stmt.lineno
+                            targets_value = tuple(elt.value for elt in stmt.value.elts)
             elif isinstance(stmt, ast.ImportFrom) and stmt.level >= 1:
                 if first_submod_import_lineno is None:
                     first_submod_import_lineno = stmt.lineno
         self.assertIsNotNone(flag_lineno, "functions/__init__.py must set __ariax_formers_explicit_api__ = 1")
+        self.assertEqual(
+            targets_value,
+            ("colabdesign", "custom_design"),
+            "functions/__init__.py must set __ariax_formers_explicit_api_targets__ = ('colabdesign', 'custom_design')",
+        )
+        self.assertIsNotNone(targets_lineno)
         if first_submod_import_lineno is not None:
             self.assertLess(
                 flag_lineno,
                 first_submod_import_lineno,
                 "__ariax_formers_explicit_api__ = 1 must precede relative submodule imports in functions/__init__.py",
+            )
+            self.assertLess(
+                targets_lineno,
+                first_submod_import_lineno,
+                "__ariax_formers_explicit_api_targets__ must precede relative submodule imports in functions/__init__.py",
             )
 
         # Verify ariax-formers honors __ariax_formers_explicit_api__ == 1 when installed
@@ -368,6 +388,10 @@ class TestAriaxFormersPolicyMatrix(unittest.TestCase):
         target_pkg = prior_functions if prior_functions is not None else fake_pkg
         if prior_functions is not None:
             self.assertEqual(getattr(prior_functions, "__ariax_formers_explicit_api__", None), 1)
+            self.assertEqual(
+                getattr(prior_functions, "__ariax_formers_explicit_api_targets__", None),
+                ("colabdesign", "custom_design"),
+            )
         with mock.patch.dict(sys.modules, {"functions": target_pkg}):
             self.assertTrue(afm_env.package_uses_explicit_api("functions"))
             for backend_name in ("cuda", "metal", "tpu", "auto"):
@@ -404,6 +428,240 @@ class TestAriaxFormersPolicyMatrix(unittest.TestCase):
         self.assertNotEqual(tag_cuda_default, tag_cuda_tape0)
         self.assertTrue(tag_tpu.startswith("afm-"))
         self.assertTrue(tag_metal.startswith("afm-"))
+
+    def test_unpatch_colabdesign_plugin_if_active_and_early_return_paths(self):
+        # 1. Absent from sys.modules -> False without triggering any import
+        with mock.patch.dict(sys.modules, {}, clear=False):
+            sys.modules.pop("ariax_formers.plugins", None)
+            self.assertFalse(bridge.unpatch_colabdesign_plugin_if_active())
+            self.assertNotIn("ariax_formers.plugins", sys.modules)
+
+        # 2. Loaded but inactive -> False and unpatch() not called
+        unpatched: list[str] = []
+        inactive_plugin = types.SimpleNamespace(
+            active=False, unpatch=lambda: unpatched.append("inactive")
+        )
+        fake_plugins_inactive = types.SimpleNamespace(
+            get_plugin=lambda name: inactive_plugin if name == "colabdesign" else None
+        )
+        with mock.patch.dict(sys.modules, {"ariax_formers.plugins": fake_plugins_inactive}):
+            self.assertFalse(bridge.unpatch_colabdesign_plugin_if_active())
+            self.assertEqual(unpatched, [])
+
+        # 3. Loaded and active -> calls unpatch() and returns True
+        class _ActivePlugin:
+            def __init__(self) -> None:
+                self.active = True
+                self.calls = 0
+
+            def unpatch(self) -> None:
+                self.calls += 1
+                self.active = False
+
+        active_plugin = _ActivePlugin()
+        fake_plugins_active = types.SimpleNamespace(
+            get_plugin=lambda name: active_plugin if name == "colabdesign" else None
+        )
+        with mock.patch.dict(sys.modules, {"ariax_formers.plugins": fake_plugins_active}):
+            self.assertTrue(bridge.unpatch_colabdesign_plugin_if_active())
+            self.assertEqual(active_plugin.calls, 1)
+            self.assertFalse(active_plugin.active)
+            # Second call is a clean no-op
+            self.assertFalse(bridge.unpatch_colabdesign_plugin_if_active())
+
+            # Early-return choice != "ariax" paths on CUDA/TPU/Metal defensively unpatch
+            for fn, kwargs in (
+                (
+                    bridge.activate_cuda_ariax_formers,
+                    {"cc": (12, 0), "environ": {"FREEBINDCRAFT_KERNEL_BACKEND": "legacy"}},
+                ),
+                (
+                    bridge.activate_cuda_ariax_formers,
+                    {"cc": (12, 0), "environ": {"FREEBINDCRAFT_KERNEL_BACKEND": "off"}},
+                ),
+                (
+                    bridge.activate_cuda_ariax_formers,
+                    {"cc": (12, 0), "environ": {"FREEBINDCRAFT_NO_FAST_KERNELS": "1"}},
+                ),
+                (
+                    bridge.activate_tpu_ariax_formers,
+                    {"chip_version": "v6e", "environ": {"FREEBINDCRAFT_KERNEL_BACKEND": "legacy"}},
+                ),
+                (
+                    bridge.activate_metal_ariax_formers,
+                    {"caps": 0x3FF, "environ": {}},
+                ),
+            ):
+                active_plugin.active = True
+                prev_calls = active_plugin.calls
+                res = fn(**kwargs)
+                self.assertFalse(res["active"])
+                self.assertEqual(active_plugin.calls, prev_calls + 1)
+                self.assertFalse(active_plugin.active)
+
+        # 4. Failing get_plugin/unpatch fails open cleanly
+        broken_plugins = types.SimpleNamespace(
+            get_plugin=lambda _name: (_ for _ in ()).throw(RuntimeError("boom"))
+        )
+        with mock.patch.dict(sys.modules, {"ariax_formers.plugins": broken_plugins}):
+            self.assertFalse(bridge.unpatch_colabdesign_plugin_if_active())
+
+    def test_metal_and_tpu_hook_installers_unpatch_before_hooking(self):
+        # Verify install_metal_ariax_hooks unpatches colabdesign plugin BEFORE _install_metal_get_model_hook
+        # and install_tpu_ariax_hooks unpatches BEFORE installing TPU Mosaic hooks.
+        import importlib
+
+        try:
+            metal_bridge = importlib.import_module("functions.ariax_metal_bridge")
+            tpu_bridge = importlib.import_module("functions.ariax_tpu_bridge")
+            afm_bridge = importlib.import_module("functions.ariax_formers_bridge")
+        except Exception:
+            self.skipTest("functions package dependencies unavailable in current interpreter")
+
+        # Confirm functions/__init__.py exports the exact explicit-API targets tuple at runtime
+        import functions as fbc_pkg
+
+        self.assertEqual(getattr(fbc_pkg, "__ariax_formers_explicit_api__", None), 1)
+        self.assertEqual(
+            getattr(fbc_pkg, "__ariax_formers_explicit_api_targets__", None),
+            ("colabdesign", "custom_design"),
+        )
+
+        # Metal ordering check
+        metal_events: list[str] = []
+        fake_metal_backend = types.SimpleNamespace(
+            is_eligible=lambda *_a, **_kw: True,
+            describe_hardware=lambda **_kw: {"caps_v2": 0},
+        )
+        fake_metal_ops = types.SimpleNamespace(
+            metal_plugin_capabilities_v2=lambda: 0,
+            CAP_M7_LOWERCACHE=1,
+            CAP_M8_POOL_RNG=2,
+            enable_metal_jax_persistent_cache=lambda: False,
+        )
+        fake_afm_metal = types.SimpleNamespace(
+            get_metal_af2_backend=lambda: fake_metal_backend,
+            metal_ops=fake_metal_ops,
+        )
+        with (
+            mock.patch.dict(sys.modules, {"ariax_formers.metal": fake_afm_metal}),
+            mock.patch.object(metal_bridge, "_HOOKS_INSTALLED", False),
+            mock.patch.object(metal_bridge, "_INSTALLED_OPS", ()),
+            mock.patch.object(
+                afm_bridge,
+                "unpatch_colabdesign_plugin_if_active",
+                side_effect=lambda: (metal_events.append("unpatch"), True)[1],
+            ),
+            mock.patch.object(
+                metal_bridge,
+                "_install_metal_get_model_hook",
+                side_effect=lambda: (metal_events.append("metal_get_model"), True)[1],
+            ),
+            mock.patch.object(metal_bridge, "_install_metal_layer_stack_hook", return_value=False),
+            mock.patch.object(metal_bridge, "_install_metal_flash_ipa_hooks", return_value=False),
+        ):
+            res_m = metal_bridge.install_metal_ariax_hooks(caps=0xC000)
+            self.assertTrue(res_m["active"])
+            self.assertEqual(metal_events, ["unpatch", "metal_get_model"])
+
+        # TPU ordering check
+        tpu_events: list[str] = []
+        with (
+            mock.patch.object(tpu_bridge, "_HOOKS_INSTALLED", False),
+            mock.patch.object(tpu_bridge, "_INSTALLED_OPS", ()),
+            mock.patch.object(
+                afm_bridge,
+                "unpatch_colabdesign_plugin_if_active",
+                side_effect=lambda: (tpu_events.append("unpatch"), True)[1],
+            ),
+            mock.patch.object(
+                tpu_bridge,
+                "_ensure_colabdesign_tpu_compat",
+                side_effect=lambda: tpu_events.append("tpu_compat"),
+            ),
+            mock.patch.object(
+                tpu_bridge,
+                "_install_tpu_layernorm_patch",
+                side_effect=lambda: (tpu_events.append("tpu_ln"), True)[1],
+            ),
+            mock.patch.object(tpu_bridge, "_install_tpu_dropout_wrapper_patch", return_value=False),
+            mock.patch.object(tpu_bridge, "_install_tpu_opm_patch", return_value=False),
+            mock.patch.object(tpu_bridge, "_install_tpu_msa_row_patch", return_value=False),
+            mock.patch.object(tpu_bridge, "_install_tpu_triattn_patch", return_value=False),
+            mock.patch.object(tpu_bridge, "_install_tpu_trimul_patch", return_value=False),
+            mock.patch.object(tpu_bridge, "_install_tpu_transition_patch", return_value=False),
+            mock.patch.object(tpu_bridge, "_install_tpu_evoformer_iter_patch", return_value=False),
+            mock.patch.object(tpu_bridge, "_install_tpu_fast_ipa_hooks", return_value=False),
+            mock.patch.object(tpu_bridge, "_install_tpu_w3_remat_layer_stack_hook", return_value=False),
+        ):
+            res_t = tpu_bridge.install_tpu_ariax_hooks()
+            self.assertTrue(res_t["active"])
+            self.assertEqual(tpu_events, ["unpatch", "tpu_compat", "tpu_ln"])
+
+        # Top-level entrypoints must unpatch ColabDesignPlugin BEFORE applying any
+        # FreeBindCraft Metal/TPU/graph patches so unpatch() never clobbers IPA/graph hooks.
+        metal_utils = importlib.import_module("functions.metal_utils")
+        tpu_utils = importlib.import_module("functions.tpu_utils")
+        import functions.af2_graph_patches as af2_gp
+
+        top_metal_events: list[str] = []
+        with (
+            mock.patch.object(metal_utils.jax, "default_backend", return_value="metal"),
+            mock.patch.object(metal_utils, "metal_plugin_has_fbc_kernels", return_value=False),
+            mock.patch.object(metal_utils, "_resolve_flash_eligibility", return_value={"eligible": False}),
+            mock.patch.object(metal_utils, "metal_fast_kernels_enabled", return_value=True),
+            mock.patch.object(metal_utils, "enable_metal_fast_transition", return_value=False),
+            mock.patch.object(metal_utils, "enable_metal_fast_opm", return_value=False),
+            mock.patch.object(metal_utils, "metal_extra_msa_skip_policy", return_value=(True, {})),
+            mock.patch.object(metal_utils, "enable_metal_persistent_cache", return_value=None),
+            mock.patch.object(metal_utils, "metal_plugin_capabilities", return_value=0),
+            mock.patch.object(metal_utils, "evo_post_op_enabled", return_value=False),
+            mock.patch.object(
+                afm_bridge,
+                "unpatch_colabdesign_plugin_if_active",
+                side_effect=lambda: (top_metal_events.append("unpatch"), True)[1],
+            ),
+            mock.patch.object(
+                af2_gp,
+                "enable_af2_graph_patches",
+                side_effect=lambda **_kw: (top_metal_events.append("graph_patches"), {})[1],
+            ),
+            mock.patch.object(
+                afm_bridge,
+                "activate_metal_ariax_formers",
+                side_effect=lambda **_kw: (top_metal_events.append("activate_metal"), {"active": False})[1],
+            ),
+        ):
+            metal_utils.enable_metal_fast_kernels()
+            self.assertEqual(top_metal_events, ["unpatch", "graph_patches", "activate_metal"])
+
+        top_tpu_events: list[str] = []
+        with (
+            mock.patch.object(tpu_utils, "is_tpu_backend", return_value=True),
+            mock.patch.object(tpu_utils, "enable_tpu_compilation_cache", return_value=None),
+            mock.patch.object(tpu_utils, "enable_tpu_prev_layernorm_barrier", return_value=False),
+            mock.patch.object(tpu_utils, "enable_tpu_selective_remat", return_value=False),
+            mock.patch.object(tpu_utils, "enable_tpu_flash_attention", return_value=False),
+            mock.patch.object(tpu_utils, "tpu_device_info", return_value={"chip_version": "v6e"}),
+            mock.patch.object(tpu_utils, "enable_tpu_unchunked_prep", return_value=384),
+            mock.patch.object(
+                afm_bridge,
+                "unpatch_colabdesign_plugin_if_active",
+                side_effect=lambda: (top_tpu_events.append("unpatch"), True)[1],
+            ),
+            mock.patch.object(
+                af2_gp,
+                "enable_af2_graph_patches",
+                side_effect=lambda **_kw: (top_tpu_events.append("graph_patches"), {})[1],
+            ),
+            mock.patch.object(
+                afm_bridge,
+                "activate_tpu_ariax_formers",
+                side_effect=lambda **_kw: (top_tpu_events.append("activate_tpu"), {"active": False})[1],
+            ),
+        ):
+            tpu_utils.enable_tpu_fast_kernels()
+            self.assertEqual(top_tpu_events, ["unpatch", "graph_patches", "activate_tpu"])
 
     def test_cli_kernel_backend_validation_and_stdlib_help(self):
         proc = subprocess.run(

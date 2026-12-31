@@ -1516,6 +1516,9 @@ def install_tpu_ariax_hooks() -> dict[str, Any]:
     if _HOOKS_INSTALLED:
         return {"active": True, "ops": _INSTALLED_OPS}
 
+    from . import ariax_formers_bridge
+
+    ariax_formers_bridge.unpatch_colabdesign_plugin_if_active()
     _ensure_colabdesign_tpu_compat()
     ops: list[str] = []
     if _install_tpu_layernorm_patch():

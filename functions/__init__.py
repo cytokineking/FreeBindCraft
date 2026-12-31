@@ -7,8 +7,10 @@
 
 # Declare explicit Tier-1 ariax-formers API ownership before loading any
 # submodules so ariax-accel / .pth auto-hooks yield cleanly to FreeBindCraft
-# v3.0+ instead of double-patching via FreeBindCraftPlugin.
+# v3.0+ instead of double-patching colabdesign on Metal/TPU while still
+# allowing FreeBindCraft's explicit CUDA colabdesign plugin .patch() call.
 __ariax_formers_explicit_api__ = 1
+__ariax_formers_explicit_api_targets__ = ("colabdesign", "custom_design")
 
 import os, re, shutil, time, json, gc
 import argparse
